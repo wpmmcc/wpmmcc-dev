@@ -36,8 +36,9 @@ use crate::{
         next_ledger_id,
     },
     templates::{
-        NewTemplateRecord, NewTemplateVersionRecord, TemplateCatalogItem, TemplateListFilters,
-        TemplateVersionTarget,
+        NewTemplateRecord, NewTemplateVersionRecord, PromoteGrayVersionResult, TemplateCatalogItem,
+        TemplateListFilters, TemplateVersionTarget, ensure_semver_not_downgrade,
+        semver_without_build,
     },
 };
 
@@ -75,6 +76,8 @@ pub const PG_MIGRATION_0017: &str =
     include_str!("../migrations/0017_perf02_template_list_keyset.sql");
 pub const PG_MIGRATION_0018: &str =
     include_str!("../migrations/0018_pub09_cdn_download_nonces.sql");
+pub const PG_MIGRATION_0019: &str =
+    include_str!("../migrations/0019_disable_template_invite_code.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -95,7 +98,12 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0016", PG_MIGRATION_0016),
     ("0017", PG_MIGRATION_0017),
     ("0018", PG_MIGRATION_0018),
+    ("0019", PG_MIGRATION_0019),
 ];
+
+const TEMPLATE_VERSION_EXISTS_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM template_versions
+     WHERE template_id = $1 AND split_part(version, '+', 1) = $2)";
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
 pub const PG_LOCK_USER_PROJECTS_SQL: &str =
@@ -3018,15 +3026,12 @@ impl PgMirrorStore {
         tpl_id: &str,
         version: &str,
     ) -> Result<bool, CloudError> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM template_versions WHERE template_id = $1 AND version = $2)",
-        )
-        .bind(tpl_id)
-        .bind(version)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| map_pg_err("校验模板版本号唯一性失败", e))?;
-        Ok(exists)
+        sqlx::query_scalar(TEMPLATE_VERSION_EXISTS_SQL)
+            .bind(tpl_id)
+            .bind(semver_without_build(version))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("校验模板版本号唯一性失败", e))
     }
 
     pub async fn publish_template_version(
@@ -3034,14 +3039,14 @@ impl PgMirrorStore {
         rec: &NewTemplateVersionRecord<'_>,
     ) -> Result<(), CloudError> {
         let mut tx = self.begin_tx().await?;
-        let cur_status: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        let target: Option<(String, String)> = sqlx::query_as(
+            "SELECT status, latest_version FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
         )
         .bind(rec.tpl_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_pg_err("锁定目标模板状态失败", e))?;
-        let Some(cur_status) = cur_status else {
+        let Some((cur_status, latest)) = target else {
             return Err(CloudError::NotFound("模板不存在".to_string()));
         };
         if rec.admin_actor.is_none() && matches!(cur_status.as_str(), "suspended" | "banned") {
@@ -3049,6 +3054,18 @@ impl PgMirrorStore {
                 "该模板已被平台管理员下架封禁，作者无法通过发布新版本自行恢复，请联系管理员申诉解封。"
                     .to_string(),
             ));
+        }
+
+        // Recheck under the template row lock: a concurrent upload may have committed since scan.
+        ensure_semver_not_downgrade(&latest, rec.version)?;
+        let exists: bool = sqlx::query_scalar(TEMPLATE_VERSION_EXISTS_SQL)
+            .bind(rec.tpl_id)
+            .bind(semver_without_build(rec.version))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("校验模板版本号唯一性失败", e))?;
+        if exists {
+            return Err(CloudError::Conflict(format!("模板版本 `{}` 已存在", rec.version)));
         }
 
         sqlx::query(
@@ -3136,6 +3153,83 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("提交发布模板新版本事务失败", e))?;
         Ok(())
+    }
+
+    /// PUB-07: promote an existing version row to `templates.latest_version` (sqlite twin).
+    pub async fn promote_template_version_to_latest(
+        &self,
+        tpl_id: &str,
+        version: &str,
+    ) -> Result<PromoteGrayVersionResult, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT latest_version FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("锁定模板以提升版本失败", e))?;
+        let Some(previous_latest) = latest else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+
+        let ver_row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT version, file_path, package_sha256 FROM template_versions
+             WHERE template_id = $1 AND split_part(version, '+', 1) = $2
+             LIMIT 1",
+        )
+        .bind(tpl_id)
+        .bind(semver_without_build(version))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询待提升模板版本失败", e))?;
+        let Some((stored_version, file_path, package_sha256)) = ver_row else {
+            return Err(CloudError::NotFound(format!(
+                "模板版本 `{version}` 不存在"
+            )));
+        };
+
+        ensure_semver_not_downgrade(&previous_latest, &stored_version)?;
+
+        let res = sqlx::query(
+            "UPDATE templates
+             SET latest_version = $2,
+                 file_path = $3,
+                 package_sha256 = $4
+             WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(tpl_id)
+        .bind(&stored_version)
+        .bind(&file_path)
+        .bind(&package_sha256)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("提升模板 latest_version 失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        }
+
+        let grantee_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT grantee_user_id FROM template_grants
+             WHERE template_id = $1 AND revoked_at IS NULL
+             ORDER BY grantee_user_id",
+        )
+        .bind(tpl_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("列举模板授权用户失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交模板版本提升事务失败", e))?;
+
+        Ok(PromoteGrayVersionResult {
+            template_id: tpl_id.to_string(),
+            version: stored_version.clone(),
+            previous_latest_version: previous_latest,
+            latest_version: stored_version,
+            grantee_ids,
+        })
     }
 
     pub async fn grant_csv(
@@ -3277,6 +3371,29 @@ impl PgMirrorStore {
         Ok(())
     }
 
+    pub async fn deactivate_invite_code(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+        code_hash: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+        let res = sqlx::query(
+            "UPDATE template_invite_codes SET disabled_at = COALESCE(disabled_at, NOW())
+             WHERE template_id = $1 AND code_hash = $2",
+        )
+        .bind(tpl_id)
+        .bind(code_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("停用模板兑换码失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("兑换码无效".to_string()));
+        }
+        tx.commit().await.map_err(|e| map_pg_err("提交停用邀请码事务失败", e))
+    }
+
     pub async fn redeem_invite_code(
         &self,
         user_id: &str,
@@ -3292,7 +3409,7 @@ impl PgMirrorStore {
         let row = sqlx::query(
             "SELECT template_id, max_uses::BIGINT, used_count::BIGINT,
                     (expires_at IS NOT NULL AND expires_at < NOW())
-             FROM template_invite_codes WHERE code_hash = $1 FOR UPDATE",
+             FROM template_invite_codes WHERE code_hash = $1 AND disabled_at IS NULL FOR UPDATE",
         )
         .bind(code_hash)
         .fetch_optional(&mut *tx)
@@ -7039,12 +7156,10 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that migrations `0001` through `0013`
+/// Offline parity validation checking that the registered migrations
 /// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
-    let combined = format!(
-        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}\n{PG_MIGRATION_0011}\n{PG_MIGRATION_0012}\n{PG_MIGRATION_0013}"
-    );
+    let combined = MIGRATIONS.iter().map(|(_, sql)| *sql).collect::<Vec<_>>().join("\n");
     let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
         return Err("PostgreSQL 迁移文件不得包含 SQLite PRAGMA 语法".to_string());
@@ -7236,7 +7351,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 15);
+        assert_eq!(MIGRATIONS.len(), 19);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

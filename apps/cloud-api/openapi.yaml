@@ -74,11 +74,24 @@ paths:
   /v1/meta/template-public-key:
     get:
       tags: [Meta]
-      summary: Get Ed25519 public key used to verify template package signatures
+      summary: Get Ed25519 public keys used to verify template package signatures
       operationId: getTemplatePublicKey
+      parameters:
+        - name: kind
+          in: query
+          required: false
+          description: >
+            Optional selector for `public_key_b64` only. `community` (default) or
+            `official`. Response always includes both `community_public_key_b64`
+            and `official_public_key_b64`.
+          schema:
+            type: string
+            enum: [community, official]
       responses:
         "200":
-          description: Base64-encoded Ed25519 template registry public key
+          description: >
+            Base64-encoded Ed25519 template signing public keys. Compat:
+            `public_key_b64` is the community key unless `?kind=official`.
           content:
             application/json:
               schema:
@@ -117,6 +130,10 @@ paths:
                 $ref: "#/components/schemas/RegistryBundleResp"
         "304":
           description: Bundle unchanged for supplied ETag
+          headers:
+            x-wpmmcc-registry-timing:
+              description: JSON object mapping every asset filename to [issued_at, expires_at] from its signed envelope. Compare with verified cached metadata; this does not renew trust.
+              schema: { type: string }
 
   /v1/meta/registry/{asset}:
     get:
@@ -143,6 +160,10 @@ paths:
                 $ref: "#/components/schemas/SignedRegistryEnvelope"
         "304":
           description: Asset unchanged for supplied ETag
+          headers:
+            x-wpmmcc-registry-timing:
+              description: JSON object mapping the asset filename to [issued_at, expires_at] from its signed envelope.
+              schema: { type: string }
         "404":
           $ref: "#/components/responses/ErrorNotFound"
 
@@ -1037,6 +1058,8 @@ paths:
         Pre-body gate runs authenticate → paid membership → publish-upload rate-limit →
         **template ownership** before buffering the body (PUB-02-OWN). Non-owners receive 401
         without consuming a declared Content-Length body (Expect: 100-continue).
+        A version matching latest or any stored version (including gray releases) after
+        ignoring SemVer build metadata returns 409 Conflict.
       security:
         - BearerAuth: []
       parameters:
@@ -1112,6 +1135,7 @@ paths:
       tags: [Templates]
       summary: Redeem an invite code to gain access to a designated-paid template
       operationId: redeemTemplateInviteCode
+      description: An explicitly deactivated code is treated as unknown (404), even for an existing grantee.
       security:
         - BearerAuth: []
       requestBody:
@@ -1311,6 +1335,48 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/templates/{id}/invite-codes/deactivate:
+    post:
+      tags: [Templates]
+      summary: Deactivate one invite code as its template's author
+      operationId: deactivateTemplateInviteCode
+      description: Idempotent. Stops future redemptions without revoking existing grants or disabling other codes.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RedeemCodeReq"
+      responses:
+        "200":
+          description: The code is disabled (idempotent if already disabled)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, template_id, disabled]
+                properties:
+                  ok:
+                    type: boolean
+                  template_id:
+                    type: string
+                  disabled:
+                    type: boolean
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
   /v1/templates/{id}/grants/webhook:
     post:
       tags: [Templates]
@@ -1398,6 +1464,10 @@ paths:
       tags: [Templates]
       summary: Download signed template `.tplpkg` archive from local CDN endpoint
       operationId: cdnDownloadTemplate
+      description: >
+        Local downloads have a process-local 60-second window per client IP and,
+        for authenticated acquires, per signed uid. A 429 consumes the one-time
+        nonce; wait for Retry-After, then acquire a fresh download URL.
       parameters:
         - name: id
           in: path
@@ -1473,6 +1543,8 @@ paths:
           $ref: "#/components/responses/ErrorQuotaExceeded"
         "404":
           $ref: "#/components/responses/ErrorNotFound"
+        "429":
+          $ref: "#/components/responses/ErrorRateLimited"
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
@@ -2057,6 +2129,79 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/admin/templates/{id}/versions/{version}/promote:
+    post:
+      tags: [Admin]
+      summary: Promote a stored gray template version to latest
+      operationId: adminPromoteTemplateVersion
+      description: |
+        PUB-07: sets `latest_version` to an already-stored SemVer (gray→full).
+        SemVer downgrade vs current latest returns 409. Missing version returns 404.
+        Response includes notify dry-run recipient samples; does not send mail.
+        Scheduler/cron auto-promote remains out of scope for this route.
+      security:
+        - AdminSecretAuth: []
+        - AdminSecretAuth: []
+          AdminTotpAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: version
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: gray_sample_percent
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 100
+            default: 10
+        - name: gray_sample_seed
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+            default: 0
+      responses:
+        "200":
+          description: Version promoted to latest
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, template_id, version, latest_version]
+                properties:
+                  ok:
+                    type: boolean
+                  template_id:
+                    type: string
+                  version:
+                    type: string
+                  previous_latest_version:
+                    type: string
+                  latest_version:
+                    type: string
+                  notify_dry_run:
+                    type: object
+                    description: Preview recipient samples only; no mail is sent
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "409":
+          $ref: "#/components/responses/ErrorConflict"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
   /v1/admin/templates/{id}/versions:
     post:
       tags: [Admin]
@@ -2066,6 +2211,7 @@ paths:
         The raw or Base64-decoded package limit is 64 MiB. The full JSON request may be at most 90,527,064 bytes.
         Pre-body gate authenticates admin and rejects oversized Content-Length before buffering.
         Community paid-membership / published-template quota is intentionally skipped.
+        Versions matching latest or any stored version after ignoring SemVer build metadata return 409 Conflict.
       security:
         - AdminSecretAuth: []
         - AdminSecretAuth: []
@@ -3085,14 +3231,29 @@ components:
 
     TemplatePublicKeyResponse:
       type: object
-      required: [ok, algorithm, public_key_b64]
+      required:
+        - ok
+        - algorithm
+        - public_key_b64
+        - community_public_key_b64
+        - official_public_key_b64
       properties:
         ok:
           type: boolean
         algorithm:
           type: string
+          description: Always `ed25519`
         public_key_b64:
           type: string
+          description: >
+            Compat field — community key by default; set to the official key when
+            `?kind=official`.
+        community_public_key_b64:
+          type: string
+          description: Community package signing public key (WPMMCC_TEMPLATE_SIGNING_*)
+        official_public_key_b64:
+          type: string
+          description: Official package signing public key (WPMMCC_OFFICIAL_TEMPLATE_SIGNING_*)
 
     RegistryPublicKeyResponse:
       type: object

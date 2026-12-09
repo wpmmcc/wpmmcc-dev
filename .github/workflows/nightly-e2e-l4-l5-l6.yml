@@ -65,6 +65,12 @@ jobs:
       - name: 6-Platform Cross-OS Live Verification Runner (PLAT-01..PLAT-07)
         run: python scripts/verify-6platform-runner.py --bin-dir target/debug
 
+      - name: Q04 OS Keyring smoke (soft-skip when keyring unavailable; never plaintext fallback)
+        env:
+          # Soft-skip on runners without a usable keyring; set REQUIRE=1 only when deps proven.
+          WPMMCC_Q04_REQUIRE_KEYRING: "0"
+        run: python scripts/verify-q04-keyring-smoke.py
+
       - name: Beginner Workflow & Hardening E2E Suite (T1..T8, P1..P9, F1..F9, D1..D10, A1..A4, S1..S3)
         run: python scripts/verify-beginner-workflow-e2e.py --bin-dir target/debug
 

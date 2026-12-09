@@ -753,6 +753,8 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
             self._send_bytes(404, b"")
 
         def do_PUT(self) -> None:
+            if self._apply_fault_switch():
+                return
             parsed = urllib.parse.urlsplit(self.path)
             body = self._read_body()
             if parsed.path.startswith(f"/{S3_BUCKET}/"):

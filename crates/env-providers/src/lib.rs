@@ -5569,7 +5569,11 @@ echo "ok"
         let recorded = fs::read_to_string(&args_log).unwrap();
         assert!(recorded.contains("exec -T api sh -lc echo hello"), "recorded={recorded}");
         assert!(recorded.contains("--profile * config --format json --no-env-resolution"));
-        assert!(recorded.contains("up -d api"), "recorded={recorded}");
+        // RUN-02 stdin up path may insert `--no-build` between `-d` and the service name.
+        assert!(
+            recorded.contains("up -d api") || recorded.contains("up -d --no-build api"),
+            "recorded={recorded}"
+        );
         assert!(recorded.contains("stop api"), "recorded={recorded}");
         assert!(recorded.contains("rm -f -s api"), "recorded={recorded}");
         assert!(recorded.contains("stop db"), "recorded={recorded}");

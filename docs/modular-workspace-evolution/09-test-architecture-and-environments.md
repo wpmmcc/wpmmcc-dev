@@ -41,7 +41,7 @@
 | **TA-04** | [SSH 客户端](../../crates/remote-deploy/src/ssh.rs#L55)在未保存期望指纹时接受任何主机密钥；[目标登记](../../crates/core-bus/src/lib.rs#L5598)的指纹可省略。实验机只部署过一次 nginx，首次回滚因无上一版本没有实际执行。 | 服务器工作台的「首次信任」「指纹变化」没有测试支撑；口令可能发给未核实的主机。 | 产品：未钉扎时只取指纹、不认证，人确认后再保存并认证（T11）。测试：CI 用本地 sshd 靶机跑 v1 → v2 → 回滚、换主机密钥、错误口令和无 Docker 权限（Q03）。 |
 | **TA-05** | 实验计划与记录显示：三台机同时是另一套 HA 集群的 etcd/Patroni 成员；cloud-api `:8787` 与门户 `:8080` 以 `WPMMCC_ENV=production` 走公网明文 HTTP，B 的 Mock 在 `:443` 上也是明文 HTTP；CORS 默认 `*`；为完成部署把 `docker.sock` 改成 `666`；使用口令认证；文档写入公网地址；密码轮换要求前后矛盾。 | 结果可能受另一系统影响；明文链路证明不了 TLS；`666` 等于把宿主 root 交给任意本地账号。 | 加固前不把实验室结果计入 T12（Q05）：撤销 `666` 并查明会话缺组的原因；改用 WireGuard 内网或 SSH 隧道，确需公网时上 TLS；密钥认证；文档只写主机代号；统一轮换策略；优先换成不承载其他集群法定人数的独立机器。 |
 | **TA-06** | 实验记录把「同一台 Mac 不要并跑 batch2 与 beginner」写成跑测规则。 | 正是 T01/T02 要解决的多项目并发问题。 | 当缺陷复现：两套隔离 Profile 同时跑，记录卡住的锁或进程，修复后加入 R1/R2 回归（Q06）。 |
-| **TA-07** | 宿主端口台账[读失败回落空表](../../crates/pm-engine/src/index.rs#L121)，写入用[固定 `.tmp` 名和 `File::create`](../../crates/pm-engine/src/index.rs#L148)而非仓库要求的 `fs_atomic`；TTL [36 小时](../../crates/pm-engine/src/index.rs#L32)，只在[登记时刷新](../../crates/pm-engine/src/index.rs#L193)。 | 运行超过 36 小时的环境可能被回收端口登记。 | T01 增加损坏文件、部分写入、时钟回拨、运行 37 小时的实例四个用例，并改用 `fs_atomic`。 |
+| **TA-07** | **已收敛（2026-12-09）**：损坏/未来 schema Fail-Closed（不覆写空表）；写入走 `fs_atomic`；TTL 36h 登记时刷新；台账绑 `{profile_home}/.wpmmcc-dev-host`（非 ambient `$HOME`）。单测 `t01_host_port_*` / `r05_*`。 | 仍须关注：跨真实 Owner 长跑 37h+、时钟回拨夹具是否进 CI；旧文档勿再按「空表回落」重开缺陷。 | 保留 TTL/时钟夹具回归；操作者矩阵验证多 Profile 同机。 |
 | **TA-08** | MCP 全量 E2E 不在 Windows 跑；Windows 上只有 PLAT-03 的 `tools/list` 与 `tools/call` 冒烟。 | 兼容矩阵中 Windows + Agent 只能标「仅指导配置」。 | 把会话绑定、跨项目拒绝等负例做成跨平台脚本，或在 Windows 操作者矩阵中逐项记录。 |
 | **TA-09** | [测试矩阵](../panorama/11-test-matrix.md)手抄了 2026-12-07 的计数。 | 文档与实际结果会漂移。 | CI 产出计数摘要 artifact，文档只链接运行记录（Q08）。 |
 | **TA-10** | 仓库是公开仓库；未入库的 `docs/panorama/lab-evidence/` 原始日志含主机地址。 | 一次 `git add docs` 就可能把实验室信息推到公开仓库。 | 原始日志放仓库外或 CI artifact；仓内只留脱敏的证据清单（Q01）。 |
@@ -102,9 +102,9 @@ R3、R4 只接受已通过 R1、R2 的候选。同一失败在本机复现时，
 | 任务 / 优先级 | 前置 | 交付 | 过关证据 |
 |---|---|---|---|
 | **Q01 · P0 · 证据清单** | — | 统一 JSON：候选 SHA、二进制哈希、级别 R0–R4、环境代号、引擎/客户端/Mock 版本、运行链接、结果、已知限制；提交前做脱敏检查，不含公网地址、凭据和用户路径。 | 三套 Mock、Deep Docker 和一次实验室冒烟各产出一份，并通过脱敏检查。 |
-| **Q02 · P0 · 故障替身与契约样本** | Q01 | 三套 Mock 加故障开关；本地 registry 假源；厂商 Mock 记录 API 版本与样本来源。 | T03、支付与面板的失败路径在 R1 可重复；样本变更经评审。 |
-| **Q03 · P0 · 本地 sshd 靶机** | Q01 | CI Fast 新任务：Runner 上起 sshd，专用用户和密钥，固定指纹。 | 未钉扎时拒绝认证、换主机密钥返回 `REMOTE_HOST_KEY_MISMATCH`、v1 → v2 → 回滚、错误口令、无 Docker 权限各有断言。 |
-| **Q04 · P0 · 真实钥匙串冒烟** | Q01 | Nightly 六系统写、读、删测试条目，加后端不可用的负例。 | 不回退明文，不触碰已有条目。 |
+| **Q02 · P0 · 故障替身与契约样本** | Q01 | **首片已挂 CI Fast**：`verify-q02-mock-fault-smoke.py`；external-api + broker 支持 `WPMMCC_MOCK_FAULT`；local-mock 为真 cloud-api（无 vendor Handler，fault N/A）。仍待：本地 registry 假源、默认 E2E 注入 FAULT 回归、厂商金丝雀。 | helper+loopback 429/200 在 R1 可重复；样本变更经评审。 |
+| **Q03 · P0 · 本地 sshd 靶机** | Q01 | **library 片已挂 CI Fast**：`verify-q03-local-sshd.py`（russh in-process）。仍待：Runner 真 sshd + v1→v2→回滚/错口令/无 Docker ACL。 | library：未钉扎拒认证、`REMOTE_HOST_KEY_MISMATCH`；真 sshd 全案仍开。 |
+| **Q04 · P0 · 真实钥匙串冒烟** | Q01 | **已挂 Nightly 六 OS**：`verify-q04-keyring-smoke.py`（`REQUIRE=0` soft-skip）。不可用负例 + 专用 service 前缀写读删。 | 不回退明文，不触碰已有条目；有钥匙串的 Runner 才算真 OS 轮次。 |
 | **Q05 · P0 · 实验室加固** | Q01 | 撤销 `666`、密钥认证、内网或 TLS、收紧 CORS、主机代号、统一轮换策略；与其他集群隔离，或记录共存风险。 | 加固清单逐项复核后，R3 证据才计入 T12。 |
 | **Q06 · P0 · 并发挂起复现** | T00 | 两套隔离 Profile 同时跑 batch2 与 beginner，定位卡住点。 | 有复现脚本和原因；修复后进入 R1 或 R2。 |
 | **Q07 · P0（macOS）/ P1（Windows、ARM） · 操作者矩阵** | Q01, T00 | 固定机器、引擎和版本的本机容器跑法与记录格式。 | 至少一台 macOS 完成 A02/A03 的计时和故障记录。 |

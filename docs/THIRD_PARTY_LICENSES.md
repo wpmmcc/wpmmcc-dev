@@ -6,7 +6,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 
 | Check | Result | Policy |
 | --- | --- | --- |
-| Total Resolved Third-Party Rust Crates | `736` | Workspace members excluded |
+| Total Resolved Third-Party Rust Crates | `741` | Workspace members excluded |
 | Unique SPDX License Expressions | `38` | Verified against `deny.toml` permissive allowlist |
 | Banned OpenSSL Crates (`openssl`, `openssl-sys`) | `0` | Must equal `0` (pure `rustls` + `ring`) |
 | Banned Copyleft Dependencies (`GPL` / `AGPL` / `SSPL` required) | `0` | Must equal `0` |
@@ -15,8 +15,8 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 
 | License Expression | Crate Count |
 | --- | ---: |
-| `MIT OR Apache-2.0` | 334 |
-| `MIT` | 154 |
+| `MIT OR Apache-2.0` | 335 |
+| `MIT` | 158 |
 | `Apache-2.0 OR MIT` | 98 |
 | `MIT/Apache-2.0` | 22 |
 | `Zlib OR Apache-2.0 OR MIT` | 21 |
@@ -589,6 +589,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `ssh-key` | `0.7.0-rc.12` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/SSH |
 | `stable_deref_trait` | `1.2.1` | `MIT OR Apache-2.0` | https://github.com/storyyeller/stable_deref_trait |
 | `static_vcruntime` | `3.0.0` | `MIT OR Apache-2.0 OR Zlib` | https://github.com/ChrisDenton/static_vcruntime |
+| `streaming-iterator` | `0.1.9` | `MIT OR Apache-2.0` | https://github.com/sfackler/streaming-iterator |
 | `string_cache` | `0.11.0` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
 | `string_cache` | `0.9.0` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
 | `string_cache_codegen` | `0.11.2` | `MIT OR Apache-2.0` | https://github.com/servo/string-cache |
@@ -664,6 +665,10 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `tracing-log` | `0.2.0` | `MIT` | https://github.com/tokio-rs/tracing |
 | `tracing-subscriber` | `0.3.23` | `MIT` | https://github.com/tokio-rs/tracing |
 | `tray-icon` | `0.25.1` | `MIT OR Apache-2.0` | https://github.com/tauri-apps/tray-icon |
+| `tree-sitter` | `0.26.13` | `MIT` | https://github.com/tree-sitter/tree-sitter |
+| `tree-sitter-bash` | `0.25.1` | `MIT` | https://github.com/tree-sitter/tree-sitter-bash |
+| `tree-sitter-language` | `0.1.9` | `MIT` | https://github.com/tree-sitter/tree-sitter |
+| `tree-sitter-yaml` | `0.7.2` | `MIT` | https://github.com/tree-sitter-grammars/tree-sitter-yaml |
 | `try-lock` | `0.2.5` | `MIT` | https://github.com/seanmonstar/try-lock |
 | `typed-path` | `0.13.0` | `MIT OR Apache-2.0` | https://github.com/chipsenkbeil/typed-path |
 | `typeid` | `1.0.3` | `MIT OR Apache-2.0` | https://github.com/dtolnay/typeid |

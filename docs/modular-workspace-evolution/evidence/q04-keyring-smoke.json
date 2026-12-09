@@ -9,7 +9,7 @@
   "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
     "Soft-skips real OS roundtrip when keyring unavailable unless WPMMCC_Q04_REQUIRE_KEYRING=1",
-    "Does not yet matrix all six Nightly OS images in one job (wire per-platform later)",
+    "Nightly matrix now runs verify-q04-keyring-smoke.py on all six OS with WPMMCC_Q04_REQUIRE_KEYRING=0 (soft-skip)",
     "Windows Credential Manager / Linux Secret Service coverage is the same unit path when keyring works",
     "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],

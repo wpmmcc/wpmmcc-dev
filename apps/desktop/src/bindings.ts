@@ -375,6 +375,8 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "brief_get"; params: {
 	include_standards: boolean,
 	include_open_issues: boolean,
+	/**  When true, attach T10 associated-resources narrow projection (template/container/server). */
+	include_associated_resources?: boolean,
 } } | { command: "spec_get" } | { command: "spec_propose"; params: {
 	title: string,
 	summary_plain: string,
@@ -435,7 +437,10 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	id: string,
 	title: string,
 	content: string,
-	/**  R11: required when target exists; missing/stale → VERSION_CONFLICT (no silent overwrite). */
+	/**
+	 *  R11: required when the target asset already exists. Missing or stale SHA → `VersionConflict`
+	 *  (no silent overwrite). Omit only on first create of a new path.
+	 */
 	expected_sha256?: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
@@ -601,10 +606,15 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	compose_project_name: string,
 	lease_namespace: string,
 } } | 
-/**  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected). */
+/**
+ *  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected).
+ *  When the managed runtime is still running, callers must pass either `require_stopped`
+ *  (refuse until stopped) or `retain_running` (keep containers; association-only).
+ */
 { command: "env_managed_unbind"; params: {
 	env_project_id: string,
 	require_stopped?: boolean,
+	/**  Allow association-only unbind while Compose/native services are still running. */
 	retain_running?: boolean,
 	delete_volumes?: boolean,
 } } | 
@@ -661,6 +671,10 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	primary_category?: string | null,
 	category?: string | null,
 	source?: string | null,
+	/**  PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50). */
+	limit?: number | null,
+	/**  PERF-02 forward: opaque keyset cursor from a prior `next_cursor`. */
+	cursor?: string | null,
 } } | { command: "cloud_template_preview"; params: {
 	api_base_url?: string | null,
 	template_id: string,
@@ -740,6 +754,10 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "project_set_exec_trusted"; params: {
 	project_id: string,
 	trusted: boolean,
+	/**
+	 *  IMP-06-NARROW: when true (and trusting), restore quarantined auto-run hooks
+	 *  from `.wpmmcc-dev/quarantine/` back to their original paths.
+	 */
 	release_quarantine?: boolean,
 } } | { command: "checkpoint_restore_preview"; params: {
 	checkpoint_id: string,
@@ -863,6 +881,8 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "brief_get"; params: {
 	include_standards: boolean,
 	include_open_issues: boolean,
+	/**  When true, attach T10 associated-resources narrow projection (template/container/server). */
+	include_associated_resources: boolean,
 } } | { command: "spec_get" } | { command: "spec_propose"; params: {
 	title: string,
 	summary_plain: string,
@@ -923,7 +943,10 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	id: string,
 	title: string,
 	content: string,
-	/**  R11: required when target exists; missing/stale → VERSION_CONFLICT (no silent overwrite). */
+	/**
+	 *  R11: required when the target asset already exists. Missing or stale SHA → `VersionConflict`
+	 *  (no silent overwrite). Omit only on first create of a new path.
+	 */
 	expected_sha256: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
@@ -1089,10 +1112,15 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	compose_project_name: string,
 	lease_namespace: string,
 } } | 
-/**  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected). */
+/**
+ *  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected).
+ *  When the managed runtime is still running, callers must pass either `require_stopped`
+ *  (refuse until stopped) or `retain_running` (keep containers; association-only).
+ */
 { command: "env_managed_unbind"; params: {
 	env_project_id: string,
 	require_stopped: boolean,
+	/**  Allow association-only unbind while Compose/native services are still running. */
 	retain_running: boolean,
 	delete_volumes: boolean,
 } } | 
@@ -1149,6 +1177,10 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	primary_category: string | null,
 	category: string | null,
 	source: string | null,
+	/**  PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50). */
+	limit: number | null,
+	/**  PERF-02 forward: opaque keyset cursor from a prior `next_cursor`. */
+	cursor: string | null,
 } } | { command: "cloud_template_preview"; params: {
 	api_base_url: string | null,
 	template_id: string,
@@ -1228,7 +1260,11 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "project_set_exec_trusted"; params: {
 	project_id: string,
 	trusted: boolean,
-	release_quarantine?: boolean,
+	/**
+	 *  IMP-06-NARROW: when true (and trusting), restore quarantined auto-run hooks
+	 *  from `.wpmmcc-dev/quarantine/` back to their original paths.
+	 */
+	release_quarantine: boolean,
 } } | { command: "checkpoint_restore_preview"; params: {
 	checkpoint_id: string,
 } } | { command: "running_services_list" } | { command: "running_services_stop_all" } | { command: "adapter_preview"; params: {

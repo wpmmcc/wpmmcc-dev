@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "6e299996daa6f55ff9d444248d0fbef3f20cd525",
+  "level": "R0",
+  "environment_code": "mac-dev",
+  "suite": "h05-cdn-download-rate-limit",
+  "result": "pass",
+  "started_at": "2026-12-09T04:06:50Z",
+  "finished_at": "2026-12-09T04:09:00Z",
+  "counts": { "tests": 11, "failed": 0 },
+  "notes": [
+    "cargo test -p wpmmcc-cloud-api --offline --lib -- h05_cdn_ pub09_cdn_ pub09_tx_ r13_untrusted_cf_connecting_ip h05_publish_upload_rate_limit_ pub04_invite_redeem_rate_limit_",
+    "Real HTTP acquire and download: a signed uid is limited across IPs, an anonymous request shares the IP quota, and another IP can download anonymously. A missing file still gives RATE_LIMITED before open; a replay gives 401."
+  ],
+  "limits": [
+    "Uncommitted worktree based on candidate_sha. Local SQLite and disk only; no live PostgreSQL, S3, or load benchmark.",
+    "Windows are per API process and reset on restart. Direct S3 presigned URLs do not traverse this endpoint. A valid URL used for a 429 cannot be reused; acquire a fresh one after Retry-After."
+  ],
+  "task_ids": ["H05", "PUB-09-CDN"]
+}

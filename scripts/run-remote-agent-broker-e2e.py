@@ -32,6 +32,8 @@ from typing import Any
 from validation_attestation_fixture import isolated_fixture_env, stop_fixture_owners
 
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from mock_fault_modes import FaultConfig, apply_before_handle  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SECRET_1PANEL = "MOCK_1PANEL_API_KEY_E2E_987"
@@ -90,6 +92,25 @@ def start_mock_panel_server(state: MockPanelState) -> tuple[ThreadingHTTPServer,
             self.end_headers()
             self.wfile.write(body)
 
+        def _apply_fault_switch(self) -> bool:
+            """Q02: WPMMCC_MOCK_FAULT short-circuit before panel auth/business logic."""
+            cfg = FaultConfig.from_env()
+            if not cfg.modes and cfg.delay_ms <= 0:
+                return False
+            action = apply_before_handle(cfg)
+            if action.short_circuit is None:
+                return False
+            code, body, headers = action.short_circuit
+            self.send_response(code)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+            return True
+
         def _verify_1panel(self) -> bool:
             tok = self.headers.get("1Panel-Token", "")
             ts = self.headers.get("1Panel-Timestamp", "")
@@ -97,6 +118,8 @@ def start_mock_panel_server(state: MockPanelState) -> tuple[ThreadingHTTPServer,
             return bool(tok and ts and tok == expected)
 
         def do_GET(self) -> None:
+            if self._apply_fault_switch():
+                return
             if self.path == "/api/v2/dashboard/base/os":
                 if not self._verify_1panel():
                     self._send_json(401, {"error": "invalid 1Panel-Token"})
@@ -108,6 +131,8 @@ def start_mock_panel_server(state: MockPanelState) -> tuple[ThreadingHTTPServer,
             self._send_json(404, {"error": f"Unhandled GET {self.path}"})
 
         def do_POST(self) -> None:
+            if self._apply_fault_switch():
+                return
             length = int(self.headers.get("Content-Length", "0") or "0")
             raw = self.rfile.read(length) if length > 0 else b"{}"
             if self.path == "/api/v2/containers/compose":

@@ -16,7 +16,7 @@
 | IMP-01 | P0 | 执行信任 | 信任按项目文件里的 `project_id` 查，换目录的副本继承信任 | H02 |
 | IMP-02 | P0 | 执行信任 | 导入先写"受信"再改"不受信"，第二步错误被吞 | H02 |
 | IMP-03 | P0 | 执行信任 | 覆盖实例化官方模板、upgrade、adopt 后信任不重置或被抬高 | H02 |
-| RUN-01 | P0 | 容器执行 | Compose 检查不拦 `privileged`、`cap_add`、`devices`、`security_opt`，端口可绑 0.0.0.0 | H03 |
+| RUN-01 | P0 | 容器执行 | ~~Compose 检查不拦特权/暴露端口~~；共享 `compose_security` 已拦 H03 + `volumes_from` / docker.sock / 绝对 bind / `network_mode`（仍待人审例外） | H03 |
 | PUB-01 | P0 | 发布→导入 | 服务器与客户端路径规范化不一致，客户端不查重复条目 | H04 |
 | IMP-04 | P0 | 导入 | 排除名单区分大小写，`.GIT/config` 能写进真实 `.git` | H04 |
 | PUB-02 | P0 | 发布 | 先解压扫描再查付费与配额，任何登录账号可消耗服务器资源 | H05 |
@@ -25,8 +25,8 @@
 | IMP-07 | P1 | 导入 | smart_configure 写 compose 不检查父目录符号链接 | H04 |
 | IMP-08 | P1 | 导入 | 签名是自证的；内容哈希不覆盖描述、作者等预览字段 | H04 |
 | IMP-09 | P1 | 导入 | 签名检查与导入各读一次文件 | H04 |
-| IMP-10 | P1 | 升级 | 未签名项目首次升级即永久接受新签名者；官方豁免读可编辑的锁文件 | H04 |
-| IMP-11 | P2 | 导入 | 非 JSON/TOML 文件里的占位符替换不转义 | H04 |
+| IMP-10 | P1 | 升级 | ~~未签名项目首次升级即永久接受新签名者；官方豁免读可编辑的锁文件~~（`index.sqlite` 来源 + 首次签名者需确认；`imp10_*`） | H04 |
+| IMP-11 | P2 | 导入 | YAML 标量、Shell 参数和 Compose 命令已按上下文转义；其他普通文本仍单轮替换 | H04 |
 | RUN-02 | P1 | 容器执行 | 无驻留预算时，检查用的是文件、启动又重读文件 | H03 |
 | RUN-03 | P1 | 预览代理 | 不校验 `Host` 头，可被 DNS 重绑定读取本机预览 | H03 |
 | MIR-01 | P1 | 镜像路由 | 社区镜像源按 tag 拉取，没有 digest 约束 | H07 |
@@ -38,15 +38,15 @@
 | PUB-04 | P1 | 云端 | 兑换无限流；可设弱码；码冲突返回 500 | H05 |
 | PUB-05 | P1 | 云端 | `is_official` 不在签名内容里，却决定执行信任 | H05 |
 | PUB-06 | P1 | 云端 | 一把自动生成的在线私钥兼签模板包、relay 票据和 Track-B | H05 |
-| PUB-07 | P1 | 云端 | 扫描规则窄，新版本扫描通过即推送全部被授权用户 | H05 |
+| PUB-07 | P1 | 云端 | ~~扫描规则过窄（特权/bind 逃逸）~~；~~抽样 helper `sample_grantee_ids_for_gray` 已落地~~；~~库级 promote `promote_gray_version_to_latest` + admin `POST …/versions/{version}/promote` 已落地~~；~~手动 ops 脚本 `scripts/pub07-gray-promote-dry-run.py`（dry-run/`--apply`/`--check`；**不**调度）~~；**仍待定时自动放量 / scheduler/cron** | H05 |
 | PUB-08 | P1 | 云端 | 没有 SemVer 排序，旧版本可覆盖 `latest_version` | H05 |
-| PUB-09 | P2 | 云端 | CDN 链接不绑定用户；webhook nonce 先于授权消耗 | H05 |
+| PUB-09 | P2 | 云端 | ~~本地 CDN 链接不绑定用户；webhook nonce 先于授权消耗~~（PUB-09-CDN / PUB-09-TX，见 §3.4） | H05 |
 | REG-01 | P1 | 注册表 | 防回滚不区分签名密钥，一次自定义刷新可冻结官方更新 | H06 |
-| REG-02 | P1 | 注册表 | 信封无过期；304 不校验即视为同步成功；无法解析的版本放行 | H06 |
-| REG-03 | P1 | 注册表 | 状态文件损坏回落默认；多资产写入非原子 | H06 |
+| REG-02 | P1 | 注册表 | ~~信封无过期；304 不校验本地过期；无法解析的版本放行~~；已签 `issued_at`/`sequence` 并拒绝回滚；304 比对缓存信封时间，不延长有效期；~~bundle 级再签~~（`bundle_signature_b64`/`bundle_sequence` + ETag 含 signature/issued_at/sequence）；~~`schema_version` 进 canonical~~（新签 v2；v1 dual-read） | H06 |
+| REG-03 | P1 | 注册表 | ~~状态文件损坏回落默认；多资产写入非原子~~；暂存 promote + 中途失败回滚；`reset_official_registry_state`（force sync） | H06 |
 | PERF-01..06 | P1/P2 | 全链路 | ~~发布内存放大、列表无分页、批量授权逐行查询、下载无上限、重活占异步线程、升级全量检查点~~（H08 PERF 已落地；见 §3.6） | H08 |
 | STAB-01..07 | P1/P2 | 全链路 | 升级非事务、关键错误被吞、损坏文件被静默替换、存储双实现漂移等 | H08 |
-| COMP-01..06 | P1/P2 | 全链路 | `schema_version` 不校验、执行位丢失、Windows 路径、验证包签名依赖结构体一致等 | H08 |
+| COMP-01..06 | P1/P2 | 全链路 | ~~COMP-01 `schema_version` 不校验~~（仅接受 1.x + `extra_unknown_fields`；`comp01_*`）；COMP-02..06：执行位丢失、Windows 路径、验证包签名依赖结构体一致等 | H08 |
 
 ## 2. P0 问题：证据、影响与修复
 
@@ -117,10 +117,10 @@
 
 ### RUN-01 · Compose 检查不拦特权与暴露端口
 
-**证据（已核对）**
-- `validate()` 只检查资源归属：项目名、卷和网络的命名与驱动、`external`、`container_name`、`volumes_from`、`network_mode`/`pid`/`ipc`、bind 挂载是否在项目内，见 [compose_isolation.rs#L64-L162](../../crates/env-providers/src/compose_isolation.rs#L64)。
-- **不检查** `privileged`、`cap_add`、`devices`、`device_cgroup_rules`、`security_opt`、`userns_mode`、`cgroup`、`uts`、`sysctls`，也不检查 `ports[].host_ip` 和 `build.context`。
-- 只有验证用的 L-C 测试流程检查了回环绑定（[template_lc.rs#L708](../../crates/pm-engine/src/template_lc.rs#L708)）；实际运行路径（[env-providers lib.rs#L3268](../../crates/env-providers/src/lib.rs#L3268)）没有。云端扫描也不查这些键。
+**证据（已核对；H03 共享校验已落地）**
+- 隔离层 `validate()` 仍查资源归属：项目名、卷/网络驱动、`external`、`container_name`、`volumes_from`、`network_mode`/`pid`/`ipc`、项目内 bind，见 [compose_isolation.rs](../../crates/env-providers/src/compose_isolation.rs)。
+- 共享 [`compose_security.rs`](../../crates/recipe-parser/src/compose_security.rs)（env-providers prepare + 云端 `template_scan`）拒绝：`privileged` / `cap_add` / `devices` / 危险 `security_opt`、非回环 `ports`、越狱 `build`、**`volumes_from`**、**docker.sock / 绝对宿主 bind / `..` bind**、**`network_mode` 非 `none`|`service:…`**（含 `host` / `container:`）。
+- 云端夹具：`run01_cloud_scan_rejects_privileged_compose_via_shared_validator`、`run01_cloud_scan_rejects_bind_and_network_escape_compose`。
 
 **影响**
 - `privileged: true` 或 `devices: [/dev/sda]`：原生 Linux 上等于宿主机 root；Docker Desktop、Colima、WSL2 上等于 Docker 虚拟机的 root，可以读写虚拟机里所有容器和卷。
@@ -178,23 +178,23 @@
 ### PUB-02 · 先扫描后鉴权，发布路径可被滥用
 
 **证据（已核对）**：社区首发路径已把付费/配额挪到扫描之前（`enforce_community_publish_quota` → `scan_for_publication`）；回归见 `h05_unpaid_publish_rejects_before_secret_scan` 与证据 `evidence/h05-publish-quota-before-scan.json`。SemVer 降级守卫见 `ensure_semver_not_downgrade` / `h05_semver_downgrade_*` 与证据 `evidence/h05-semver-downgrade-guard.json`。上传/发布 per-user 限流桩见 `PublishUploadRateLimiter`（经 `check_community_publish_pre_body` / `check_community_version_pre_body` 与付费/配额同路读体前 fail-closed → `RATE_LIMITED`）；回归 `h05_publish_upload_rate_limit_*` + `h05_rate_limited_upload_rejects_before_body_consume`，证据 `evidence/h05-publish-upload-rate-limit.json`。读体前拒见 `h05_unpaid_upload_rejects_before_body_consume`，证据 `evidence/h05-publish-pre-body-quota.json`（已知 `Content-Length` + `Expect: 100-continue` 时未付费/超限不缓冲 64MiB；chunked 无 CL 时应用侧仍不整包缓冲，但对端可能继续推流）。Admin 上传 pre-body 鉴权（配额显式豁免）见 `check_admin_upload_pre_body` / `h05_admin_unauth_upload_rejects_before_body_consume`。版本所有权读体前校验见 `check_community_version_pre_body` / `h05_non_owner_version_upload_rejects_before_body_consume`。扫描：`spawn_blocking` + `TemplateScanLimiter`（全局≈CPU/2、单用户 1）+ `window_log_max` + 去掉整包 lossy 文本扫描、条目流式有界缓冲。仍开放：
-- CDN 下载专用限流与 IP 桶仍待；
-- chunked 无 CL 的传输层早拒仍待；
-- 并发 20 上传的常驻内存门槛（R1 基线）仍待量化。
+- ~~chunked 无 CL 的传输层早拒仍待~~ → **部署控制**：边缘 nginx/Caddy 拒 `Transfer-Encoding: chunked` / 缺 `Content-Length` 的 publish POST（见 [`evidence/pub02-chunked-edge-proxy.md`](./evidence/pub02-chunked-edge-proxy.md)）；**不**宣称 axum 半关闭 TCP。应用侧已读体前拒且不整包缓冲（`pub02_chunked_*`）。
+- ~~并发 20 上传的常驻内存门槛（R1 基线）仍待量化~~ → 本地可测 harness 已落地（`h05_r1_*` + `scripts/measure-r1-upload-resident-memory.py`，证据 `evidence/h05-r1-upload-resident-memory.json`）；**仍非**生产 SLO（limits 见证据）。
 
 **修复方案（H05 第一部分）**
 1. ~~调整顺序：鉴权 → 付费会员 → 配额 → 扫描 → 存储。~~（社区首发首片已落地；版本升级路径原本已先查付费。）
 2. ~~扫描放进 `spawn_blocking`，外面加全局并发信号量（例如 CPU 核数的一半）和单用户并发 1。~~
 3. ~~去掉对整包压缩字节做的文本扫描；条目按流读取，设定缓冲上限；zstd 解码器设置 `window_log_max`。~~
-4. ~~发布加入 per-user 限流（内存窗口桩）。~~ ~~兑换接入用户+IP 限流桩（PUB-04）。~~ CDN 下载仍待。
-5. ~~读体前拒未付费/超配额（已知 Content-Length / middleware）。~~ ~~发布限流前移到同路读体前。~~ ~~admin 读体前鉴权；版本所有权读体前校验。~~ chunked 传输层早拒仍待。
+4. ~~发布加入 per-user 限流（内存窗口桩）。~~ ~~兑换接入用户+IP 限流桩（PUB-04）。~~ ~~本地 CDN 下载按 IP 及非空签名 uid 分桶，在打开对象前执行专用滑动窗口限流。~~
+5. ~~读体前拒未付费/超配额（已知 Content-Length / middleware）。~~ ~~发布限流前移到同路读体前。~~ ~~admin 读体前鉴权；版本所有权读体前校验。~~ ~~chunked 传输层早拒仍待~~ → 边缘代理部署控制见 [`evidence/pub02-chunked-edge-proxy.md`](./evidence/pub02-chunked-edge-proxy.md)（非 axum TCP 关闭声明）。
 
 **验收**
 - ~~非付费账号发布含密钥包时返回 `QUOTA_EXCEEDED` 而非扫描 `BAD_REQUEST`（首片）。~~
 - ~~非付费账号上传 64 MiB 的包，在读完请求体之前就返回 403（已知 Content-Length + Expect: 100-continue）。~~
 - ~~超限付费账号上传 64 MiB 的包，在读完请求体之前就返回 429 `RATE_LIMITED`（已知 Content-Length + Expect: 100-continue）。~~
 - ~~未鉴权 admin 上传 / 非所有者版本上传在读体前 401。~~
-- 并发 20 个上传时，服务器的常驻内存有上限（目标值先在 R1 环境测出基线，再定门槛）。
+- ~~合法 acquire URL 在限内下载成功；换 IP 不绕过 uid 桶，匿名下载仅用 IP 桶；超限在打开文件前返回 `429 RATE_LIMITED`。~~ 证据 `evidence/h05-cdn-download-rate-limit.json`（单进程，本地对象，不含 S3 直连）。
+- ~~并发 20 个上传时，服务器的常驻内存有上限（目标值先在 R1 环境测出基线，再定门槛）~~ → R1 本机/in-process 基线 harness 已提供（`WPMMCC_R1_UPLOAD_MEM=1`）；门槛数值仍按 lab 结果再定，不宣称生产 SLO。
 
 ## 3. P1/P2 问题与修复
 
@@ -208,7 +208,7 @@
 | IMP-08 | [lib.rs#L1930](../../crates/core-bus/src/lib.rs#L1930)、[template.rs#L3438](../../crates/pm-engine/src/template.rs#L3438) | 预览突出显示签名者指纹，并允许按受信注册表钉扎；内容哈希覆盖所有 manifest 字段，`schema_version` 升级后旧包仍按旧规则校验 | 只改 `description` 就无法通过签名校验 |
 | IMP-09 | [lib.rs#L1931](../../crates/core-bus/src/lib.rs#L1931) 与 [#L1966](../../crates/core-bus/src/lib.rs#L1966) | 把 `require_signature` 传入 `TemplateImportOptions`，只读一次、解压一次 | 导入只打开归档一次（用计数探针验证） |
 | IMP-10 | [template.rs#L1789-L1812](../../crates/pm-engine/src/template.rs#L1789)、[#L2306](../../crates/pm-engine/src/template.rs#L2306) | 来源和首个签名者记在 `index.sqlite`，不信任项目内的锁文件；未签名项目第一次变成有签名者时需要人确认；`TemplateAdopt` 显式设置 `enforce_same_signer` | 改锁文件里的 `origin_kind` 拿不到官方豁免 |
-| IMP-11 | [template.rs](../../crates/pm-engine/src/template.rs) `render_placeholders_with_answers` / `resolve_and_validate_wizard_answers` | ~~项目名和字符串答案拒绝换行与控制字符；占位符单轮替换（答案内 `{{…}}` 不再展开）~~（已落地；YAML/shell 按文件类型转义仍待） | ~~答案里含 `\nprivileged: true` 时被拒绝；`{{a}}`→`outer-{{b}}` 不递归~~ |
+| IMP-11 | [template.rs](../../crates/pm-engine/src/template.rs)、[template_escaping.rs](../../crates/pm-engine/src/template_escaping.rs) | 项目名/答案拒绝换行与控制字符；单轮替换。YAML 按标量转义，`.sh` 按参数引号上下文转义；Compose 命令区分 argv 与显式 `sh -c` 脚本。无法安全定位的 shell 插值（如 here-doc）拒绝，不是任意脚本沙箱。 | `imp11_*`：含冒号、引号、`#` 的答案不新增 YAML 字段；shell 元字符保留为参数数据；`{{…}}` 不递归 |
 
 ### 3.2 容器与预览（H03 其余部分）
 
@@ -231,13 +231,13 @@
 
 | 编号 | 证据 | 修复 | 验收 |
 |---|---|---|---|
-| PUB-03 | `revoked_at` 只写 NULL：[templates.rs#L1322](../../apps/cloud-api/src/templates.rs#L1322)；路由表 [lib.rs#L884](../../apps/cloud-api/src/lib.rs#L884) | 新增作者专属接口：撤销授权、停用邀请码、下架模板、改可见性；SQLite 与 PG 存储同步、补迁移和 `openapi.yaml`；acquire 和 CDN 都检查撤销状态 | 撤销后 acquire 返回 403；已签发的 CDN 链接在 TTL 内也失效（见 PUB-09） |
+| PUB-03 | [templates.rs](../../apps/cloud-api/src/templates.rs)、[路由表](../../apps/cloud-api/src/lib.rs) | ~~作者撤销授权、下架模板、停用单个邀请码~~；改可见性仍待定 | 模板仍 active 时，停用码兑换返回 404，既有授权保留；授权撤销后 acquire 返回 403（CDN 见 PUB-09） |
 | PUB-04 | [security.rs](../../apps/cloud-api/src/security.rs) `InviteRedeemRateLimiter`、[templates.rs](../../apps/cloud-api/src/templates.rs) `hash_invite_code` / `validate_custom_invite_code_strength` | ~~兑换按用户+IP 限流；自定义码 ≥12 且 ≥3 类字符；码哈希为 HMAC-SHA256（`WPMMCC_INTERNAL_HMAC_SECRET` + `wpmmcc-invite-code-v1` 域分隔，非裸 blake3）；冲突 409~~ | ~~暴力兑换 429；弱码 400；码冲突 409~~ |
-| PUB-05 | [core-bus lib.rs 验签](../../crates/core-bus/src/lib.rs)；签名内容 [cloud-api lib.rs](../../apps/cloud-api/src/lib.rs) | ~~`wpmmcc-cloud-tpl-v2` 覆盖 `is_official`~~（首片）；~~acquire/CDN 发 `v2.1` + wire `owner_id`/`visibility` + core-bus 优先验 v2.1→v2→v1~~（本片）；仍待：官方独立密钥与灰度。兼容期内客户端仍接受 v1/v2，但 v1 一律不受信 | ~~篡改 `is_official` 未重签 → 验签失败~~；~~线上 acquire/CDN 篡改 `owner_id`/`visibility` 未重签 → 验签失败~~；仍待：独立官方密钥 |
-| PUB-06 | [cloud-api lib.rs](../../apps/cloud-api/src/lib.rs)、[registry_dist.rs](../../apps/cloud-api/src/registry_dist.rs) | ~~按用途分三把密钥（模板包 `WPMMCC_TEMPLATE_SIGNING_*`、relay 票据、Track-B `WPMMCC_REGISTRY_SIGNING_*`）；生产 `validate_production_readiness` 缺 TEMPLATE/REGISTRY 或三钥公钥撞车 → 拒绝启动；开发 auto-gen 0600~~（本片）；仍待：KMS 加载、客户端钉扎公钥列表轮换 | ~~生产缺 TEMPLATE_* 拒绝启动；三钥公钥两两不同~~；仍待：轮换并存 |
-| PUB-07 | [templates.rs](../../apps/cloud-api/src/templates.rs) `resolve_version_rollout` | ~~扫描通过后 `designated_paid` 缺 `rollout`/`X-Wpmmcc-Version-Rollout` 默认 gray（不改 `latest_version`）；显式 `full` 才推送全部授权用户；既有 `flagged_for_review`→`pending_review` 门禁保留~~（本片）；仍待：扩充扫描规则、抽样灰度、定时自动放量 | ~~缺 flag 默认 gray；`full` 才 promote~~；仍待：规则夹具扩充 |
-| PUB-08 | [templates.rs#L1213](../../apps/cloud-api/src/templates.rs#L1213)、[#L2602](../../apps/cloud-api/src/templates.rs#L2602) | ~~新版本不得低于当前 latest（core SemVer 降级 → 409 Conflict）~~（首片：`ensure_semver_not_downgrade`）；仍待：把 build metadata 视为同版本冲突、行锁事务收紧 | ~~先发 `2.0.0` 再发 `0.1.0`，第二次返回 409~~（首片已覆盖）；build-only 冲突仍开放 |
-| PUB-09 | [templates.rs acquire/CDN](../../apps/cloud-api/src/templates.rs) | ~~CDN HMAC 绑定 `uid`+`n`（nonce），TTL 120s；缺/空 nonce、uid 重绑、过期 fail-closed~~（薄片）；仍待：下载时查撤销/nonce 表使已签发 URL 在授权撤销后失效；webhook nonce 与授权同事务，失败时 nonce 不被消耗 | ~~付费 acquire→CDN 正常；跨用户重绑/缺 nonce 拒~~（薄片）；仍待：授权失败后用同一 webhook 请求重试能成功 |
+| PUB-05 | [core-bus lib.rs 验签](../../crates/core-bus/src/lib.rs)；签名内容 [cloud-api lib.rs](../../apps/cloud-api/src/lib.rs) | ~~`wpmmcc-cloud-tpl-v2` 覆盖 `is_official`~~（首片）；~~acquire/CDN 发 `v2.1` + wire `owner_id`/`visibility` + core-bus 优先验 v2.1→v2→v1~~；~~独立官方签名密钥 `WPMMCC_OFFICIAL_TEMPLATE_SIGNING_*`（`is_official=true`）与社区 `WPMMCC_TEMPLATE_SIGNING_*` 分离；acquire/CDN 的 `registry_public_key_b64` / `X-Template-Public-Key` 对应该包所用公钥；官方信任须钉扎官方允许列表内公钥~~（本片）。兼容期内客户端仍接受 v1/v2，但 v1 一律不受信。**不**用官方密钥覆盖 REG-01 自定义注册表资产 | ~~篡改 `is_official` 未重签 → 验签失败~~；~~线上 acquire/CDN 篡改 `owner_id`/`visibility` 未重签 → 验签失败~~；~~官方包仅官方公钥可验、社区包仅 TEMPLATE 公钥可验、交叉验签失败；生产缺官方密钥或与 TEMPLATE/relay/REGISTRY 公钥撞车 → 拒绝启动~~ |
+| PUB-06 | [cloud-api lib.rs](../../apps/cloud-api/src/lib.rs)、[registry_dist.rs](../../apps/cloud-api/src/registry_dist.rs)、[core-bus lib.rs](../../crates/core-bus/src/lib.rs) | ~~按用途分密钥（社区模板 `WPMMCC_TEMPLATE_SIGNING_*`、官方模板 `WPMMCC_OFFICIAL_TEMPLATE_SIGNING_*`、relay 票据、Track-B `WPMMCC_REGISTRY_SIGNING_*`）；生产缺任一把或公钥两两撞车 → 拒绝启动；开发 auto-gen 0600~~；~~客户端官方 API 钉扎允许列表轮换：`WPMMCC_OFFICIAL_TEMPLATE_PUBKEYS_B64`（逗号/JSON）或 `WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64` + 可选 `WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_PREVIOUS_B64`；任一命中即可验签，局外人 fail-closed；可选 `WPMMCC_COMMUNITY_TEMPLATE_PUBKEY_B64` 仅验社区包~~（本片）。仍待：KMS 加载 | ~~生产缺 TEMPLATE/OFFICIAL/REGISTRY → 拒绝启动；四钥公钥两两不同~~；~~轮换列表接受旧+新、拒绝局外人~~；仍待：KMS |
+| PUB-07 | [templates.rs](../../apps/cloud-api/src/templates.rs) `resolve_version_rollout` / `sample_grantee_ids_for_gray` / `plan_gray_promote_recipients` / `promote_gray_version_to_latest`；admin `POST /v1/admin/templates/{id}/versions/{version}/promote`；扫描 [compose_security.rs](../../crates/recipe-parser/src/compose_security.rs) + [template_scan.rs](../../apps/cloud-api/src/template_scan.rs)；ops [`scripts/pub07-gray-promote-dry-run.py`](../../scripts/pub07-gray-promote-dry-run.py) | ~~扫描通过后 `designated_paid` 缺 `rollout`/`X-Wpmmcc-Version-Rollout` 默认 gray；显式 `full` 才推送；`flagged_for_review`→`pending_review`~~；~~扩充扫描：`volumes_from` / docker.sock / 绝对 bind / `network_mode` host\|container（夹具 `run01_cloud_scan_*`）~~；~~纯函数抽样 helper `sample_grantee_ids_for_gray`（`pub07_sample_*`）~~；~~库级 gray→full promote + admin 路由（`pub07_promote_*`；响应带 notify dry-run 抽样，不发信）~~；~~手动 dry-run/`--apply` 脚本（不调度）~~；**仍待：定时自动放量 / scheduler/cron（诚实：未接生产调度）** | ~~缺 flag 默认 gray；`full` 才 promote；bind/socket/network 逃逸在发布扫描即拒~~；~~抽样 helper 稳定可测~~；~~promote 更新 latest；缺版本 404；SemVer 降级 409~~；**仍待：定时自动放量** |
+| PUB-08 | [templates.rs](../../apps/cloud-api/src/templates.rs)、[pg_store.rs](../../apps/cloud-api/src/pg_store.rs) | ~~core SemVer 禁降级；与 latest 或任一已存版本的 core + prerelease 相同即冲突；写事务内复查~~ | `2.0.0` → `0.1.0`、`1.0.0+1` → `1.0.0+2` 均返回 409；未提升 latest 的灰度版本也参与判重 |
+| PUB-09 | [templates.rs acquire/CDN 与 grants](../../apps/cloud-api/src/templates.rs) | ~~本地 CDN HMAC 绑定 `uid`+`n`（TTL 120s）；下载原子消耗 nonce，撤销授权删除未用 nonce（PUB-09-CDN）~~；~~webhook nonce 与授权同事务（PUB-09-TX）~~ | ~~付费 acquire→CDN 正常；缺 nonce、重绑、过期、重放、撤销后 TTL 内访问均返回 401~~；~~授权失败后同一 webhook nonce 可重试成功~~ |
 
 ### 3.5 注册表元数据（H06）
 
@@ -245,9 +245,9 @@
 
 | 编号 | 证据 | 修复 | 验收 |
 |---|---|---|---|
-| REG-01 | [signed_registry.rs](../../crates/runtime-mgr/src/signed_registry.rs) | ~~信封强制 `key_id`（签名覆盖，须匹配钉扎公钥）~~（首片已覆盖）；仍待：官方与自定义来源分目录存放，或官方密钥可以覆盖其他密钥签的资产 | ~~缺/错 `key_id` 被拒绝~~；仍待：自定义源发布 `9999.0` 之后官方同步仍然成功 |
-| REG-02 | [signed_registry.rs](../../crates/runtime-mgr/src/signed_registry.rs)、[registry_dist.rs](../../apps/cloud-api/src/registry_dist.rs) | ~~签名内容加入 `expires_at`；过期/缺字段/不可解析版本 fail-closed~~（首片）；仍待：`issued_at`、单调序号、bundle 级再签、304 附签名时间戳 | ~~过期信封拒绝~~；仍待：源端长期 304 到期后报"注册表已过期" |
-| REG-03 | [signed_registry.rs](../../crates/runtime-mgr/src/signed_registry.rs) | ~~状态损坏 fail-closed；bundle **先 prepare 全部资产再写入**~~（首片）；仍待：L3 重置、全量 `fs_atomic`、失败回滚暂存 | ~~第 2 个资产被拒绝时第 1 个未写入~~（prepare 短路） |
+| REG-01 | [signed_registry.rs](../../crates/runtime-mgr/src/signed_registry.rs)、[profile.rs](../../crates/core-bus/src/profile.rs) | ~~信封强制 `key_id`（签名覆盖，须匹配钉扎公钥）~~；~~官方 `registry/official/` 与自定义 `registry/custom/` 分目录；flat→official 一次性迁移且不触碰 custom；错命名空间 fail-closed~~。**不**做「官方密钥覆盖自定义签名内容」（见异议文档 §2.3） | ~~缺/错 `key_id` 被拒绝~~；~~自定义 `9999.0` 后官方 sync 仍写入 official/ 且不覆盖 custom~~（`reg_01_*`） |
+| REG-02 | [signed_registry.rs](../../crates/runtime-mgr/src/signed_registry.rs)、[registry_dist.rs](../../apps/cloud-api/src/registry_dist.rs) | `expires_at`、`issued_at`、单调 `sequence` 签名覆盖；304 回传每个信封已签时间，与本地已验签记录精确比对，不续期。ETag 为有序资产 `signature`+`issued_at`+`sequence` 摘要。HTTP bundle 另签 `bundle_signature_b64`/`bundle_sequence`（客户端有则 fail-closed 验签；旧服务器省略则 dual-read）。信封 `schema_version`：新签默认 2 且纳入 Ed25519 canonical（`wpmmcc-registry-v2\n{schema_version}\n…`）；缺省/旧信封 dual-read 为 1 且仍用 v1 canonical（`reg_02_schema_v2_*`）。 | `reg_02_*`：过期、缺字段、版本不可解析、序号回滚、304 时间头不符、或篡改单资产签名却未更新 bundle 身份均拒绝；旧服务器不带 bundle 签名/时间头仍须通过本地过期检查；未重签的 `schema_version` 篡改被拒 |
+| REG-03 | [signed_registry.rs](../../crates/runtime-mgr/src/signed_registry.rs) | ~~状态损坏 fail-closed；bundle **先 prepare 全部资产再写入**~~；UUID 暂存 + 逐文件备份 promote；中途失败回滚已 promote 文件（无半应用树）；`reset_official_registry_state` 供 force sync（不新增 MCP） | ~~第 2 个资产 prepare 被拒时第 1 个未写入~~；`reg_03_mid_promote_failure_rolls_back_first_asset`；`reg_03_reset_official_*` |
 
 ### 3.6 性能、稳定性与兼容性（H08）
 
@@ -260,13 +260,13 @@
 | PERF-05 | ~~import/instantiate/upgrade/adopt 不在 `spawn_blocking`~~ | ~~与 TemplateValidate 同模式进 blocking pool~~ |
 | PERF-06 | ~~升级时仅全量检查点~~ | ~~`create_upgrade_safety_checkpoint`：managed_paths 增量，失败/空覆盖回退全量~~ |
 | STAB-01 | upgrade、adopt 中途失败不回滚 | ~~失败时 `restore_checkpoint`；恢复失败则 `needs_recovery` + `RecoveryRequired`（不报成功）~~ |
-| STAB-02 | 恢复标记写入失败被吞（[checkpoint.rs#L539](../../crates/pm-engine/src/checkpoint.rs#L539)） | 向上返回，并写进 `RecoveryRequired` 信息 |
+| STAB-02 | ~~恢复标记写入失败被吞（[checkpoint.rs](../../crates/pm-engine/src/checkpoint.rs)）~~ | ~~`recovery_required_after_marker_write` 将 marker 写失败写入 `RecoveryRequired`（`stab02_*`）~~ |
 | STAB-03 | `wpmmcc.json` 损坏时，覆盖导入静默生成新身份（[template.rs](../../crates/pm-engine/src/template.rs)） | ~~返回 `InvalidParam`；显式 `allow_mint_new_identity_on_corrupt` 才可重建身份~~ |
 | STAB-04 | 导入不锁目标目录；回落提交路径没有回滚（[template.rs#L1411](../../crates/pm-engine/src/template.rs#L1411)） | 对目标目录加 `ProjectWriteLock`；回落路径按覆盖导入处理 |
 | STAB-05 | 云端本地对象写入非原子（[storage.rs](../../apps/cloud-api/src/storage.rs)）；孤儿清理允许 `min_age_secs = 0` | ~~临时文件、fsync 后 rename；`min_age_secs < 3600` 拒绝~~ |
 | STAB-06 | PG 约束不含 `banned`；`max_uses` 取值范围两端不同 | ~~`0016` 将 `templates.status` 含 `banned`；`max_uses` CHECK/`validate_invite_max_uses` 统一 `1..=10000`（取消 PG `i32::MAX` 静默钳制）~~（本片） |
 | STAB-07 | 云端安装后写索引的错误被吞（[core-bus lib.rs#L9809](../../crates/core-bus/src/lib.rs#L9809)） | 向上返回，或作为结构化警告返回，同时不授予信任 |
-| COMP-01 | lock 与 manifest 不校验 `schema_version`，新版本文件会被降级（[template.rs#L1771](../../crates/pm-engine/src/template.rs#L1771)、[#L3274](../../crates/pm-engine/src/template.rs#L3274)） | 只接受 `1.x`；未知字段原样保留，或主版本号更高时拒绝，遵守 [compatibility.md](../compatibility.md) |
+| COMP-01 | ~~lock 与 manifest 不校验 `schema_version`，新版本文件会被降级~~（[template.rs](../../crates/pm-engine/src/template.rs)） | ~~只接受 `1.x`；`extra_unknown_fields` 原样保留；`comp01_*`~~ |
 | COMP-02 | 打包统一写 0644，脚本丢失执行位（[template.rs](../../crates/pm-engine/src/template.rs)） | ~~打包保留执行位为 0755/0644；导入恢复；清除 setuid/setgid~~（已落地） |
 | COMP-03 | 反斜杠、Windows 保留名、备用数据流 | 由 H04 的共用规范化函数统一处理 |
 | COMP-04 | 验证包签名靠重新序列化结构体（[protocol lib.rs#L1496](../../crates/protocol/src/lib.rs#L1496)） | 对客户端发来的原始规范 JSON 字节签名；`schema_version` 只接受已知取值 |

@@ -152,31 +152,37 @@ impl ProfileConfig {
         }
     }
 
-    /// Return the `<data_dir>/registry` root (legacy flat layout + official/custom children).
+    /// Return the `<data_dir>/registry` root (holds `official/` + `custom/` children).
     pub fn registry_dir(&self) -> PathBuf {
         self.data_dir.join("registry")
     }
 
-    /// Official Track-B sync state + assets (`registry.sync_official`).
+    /// Official Track-B sync state + assets (`registry.sync_official` → `registry/official/`).
     ///
     /// REG-01: kept separate from [`Self::custom_registry_dir`] so a custom refresh
-    /// cannot freeze official anti-rollback / ETag state.
+    /// cannot freeze official anti-rollback / ETag state. Official keys never override
+    /// custom-signed content (disagreements doc); isolation is by directory only.
     pub fn official_registry_dir(&self) -> PathBuf {
-        self.registry_dir()
+        wpmmcc_runtime_mgr::signed_registry::official_registry_dir(&self.registry_dir())
     }
 
-    /// Custom signed Track-B refresh state + assets (`registry.refresh`).
+    /// Custom signed Track-B refresh state + assets (`registry.refresh` → `registry/custom/`).
     pub fn custom_registry_dir(&self) -> PathBuf {
-        self.registry_dir().join("custom")
+        wpmmcc_runtime_mgr::signed_registry::custom_registry_dir(&self.registry_dir())
     }
 
-    /// Prefer custom overlay, then official/legacy flat `registry/<file>`.
+    /// Prefer custom overlay, then `official/`, then legacy flat `registry/<file>` (pre-migrate).
     pub fn resolve_registry_asset(&self, filename: &str) -> PathBuf {
         let custom = self.custom_registry_dir().join(filename);
         if custom.is_file() {
             return custom;
         }
-        self.official_registry_dir().join(filename)
+        let official = self.official_registry_dir().join(filename);
+        if official.is_file() {
+            return official;
+        }
+        // Legacy flat layout until [`wpmmcc_runtime_mgr::signed_registry::migrate_legacy_flat_registry_into_official`].
+        self.registry_dir().join(filename)
     }
 
     /// Directory used by synthesizers that load sibling Track-B files from one folder.
@@ -188,7 +194,15 @@ impl ProfileConfig {
         {
             return custom;
         }
-        self.official_registry_dir()
+        let official = self.official_registry_dir();
+        if official.join("mirrors.json").is_file()
+            || official.join("capability-catalog.json").is_file()
+            || official.join("agent-adapters.json").is_file()
+        {
+            return official;
+        }
+        // Pre-migration flat root (treated as official once migrate runs).
+        self.registry_dir()
     }
 
     /// Return effective `mirrors.json` path (custom overlay wins when present).
@@ -626,6 +640,13 @@ impl ProfileConfig {
             &self.memberships_root(),
         ] {
             fs::create_dir_all(dir)?;
+        }
+        // REG-01: create official/ + custom/ and adopt legacy flat registry assets once.
+        let registry_root = self.registry_dir();
+        if let Err(e) =
+            wpmmcc_runtime_mgr::signed_registry::ensure_registry_namespace_layout(&registry_root)
+        {
+            return Err(std::io::Error::other(e.to_string()));
         }
         // Always ensure the active (or default local) membership tree exists.
         let key = self.read_active_membership_key();
@@ -1131,27 +1152,73 @@ mod tests {
         let cfg = ProfileConfig::resolve_with_home(&home, Some("reg01"));
         cfg.ensure_dirs().unwrap();
 
-        assert_eq!(cfg.official_registry_dir(), cfg.registry_dir());
+        assert_eq!(
+            cfg.official_registry_dir(),
+            cfg.registry_dir().join("official")
+        );
         assert_eq!(
             cfg.custom_registry_dir(),
             cfg.registry_dir().join("custom")
         );
         assert_ne!(cfg.official_registry_dir(), cfg.custom_registry_dir());
+        assert!(cfg.official_registry_dir().is_dir());
+        assert!(cfg.custom_registry_dir().is_dir());
 
-        // Without custom overlay, resolve falls back to official/legacy flat path.
+        // Without assets, resolve still points at official path (create-on-write).
         assert_eq!(
             cfg.resolve_registry_asset("mirrors.json"),
-            cfg.registry_dir().join("mirrors.json")
+            cfg.registry_dir().join("mirrors.json") // flat fallback until official file exists
         );
+
+        // Official asset resolves under official/.
+        let official_mirrors = cfg.official_registry_dir().join("mirrors.json");
+        fs::write(&official_mirrors, b"{\"schema_version\":\"2.0\",\"catalog\":[]}\n").unwrap();
+        assert_eq!(cfg.resolve_registry_asset("mirrors.json"), official_mirrors);
         assert_eq!(cfg.effective_registry_dir(), cfg.official_registry_dir());
 
         // Custom overlay wins when present.
         let custom_mirrors = cfg.custom_registry_dir().join("mirrors.json");
-        fs::create_dir_all(custom_mirrors.parent().unwrap()).unwrap();
         fs::write(&custom_mirrors, b"{\"schema_version\":\"2.0\",\"catalog\":[]}\n").unwrap();
         assert_eq!(cfg.resolve_registry_asset("mirrors.json"), custom_mirrors);
         assert_eq!(cfg.effective_registry_dir(), cfg.custom_registry_dir());
         assert_eq!(cfg.mirrors_override_path(), custom_mirrors);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn reg_01_ensure_dirs_migrates_flat_registry_into_official() {
+        let home = std::env::temp_dir().join(format!(
+            "wpmmcc-reg01-mig-prof-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&home, Some("reg01mig"));
+        // Seed legacy flat before ensure_dirs.
+        fs::create_dir_all(cfg.registry_dir()).unwrap();
+        fs::write(
+            cfg.registry_dir().join("mirrors.json"),
+            b"{\"schema_version\":\"2.0\",\"flat\":true}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(cfg.custom_registry_dir()).unwrap();
+        fs::write(
+            cfg.custom_registry_dir().join("mirrors.json"),
+            b"{\"schema_version\":\"2.0\",\"custom\":true}\n",
+        )
+        .unwrap();
+
+        cfg.ensure_dirs().unwrap();
+        assert!(cfg.official_registry_dir().join("mirrors.json").is_file());
+        assert!(!cfg.registry_dir().join("mirrors.json").is_file());
+        assert_eq!(
+            fs::read_to_string(cfg.custom_registry_dir().join("mirrors.json")).unwrap(),
+            "{\"schema_version\":\"2.0\",\"custom\":true}\n"
+        );
+        // resolve prefers custom overlay.
+        assert_eq!(
+            cfg.resolve_registry_asset("mirrors.json"),
+            cfg.custom_registry_dir().join("mirrors.json")
+        );
 
         let _ = fs::remove_dir_all(home);
     }

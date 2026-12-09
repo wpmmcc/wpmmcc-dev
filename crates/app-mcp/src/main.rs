@@ -44,6 +44,9 @@ pub struct BriefParams {
     pub include_standards: bool,
     #[serde(default = "default_true")]
     pub include_open_issues: bool,
+    /// T10: include associated-resources narrow projection (template/container/server).
+    #[serde(default = "default_true")]
+    pub include_associated_resources: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -404,11 +407,12 @@ impl WpmmccMcpServer {
 
 #[tool_router(router = tool_router)]
 impl WpmmccMcpServer {
-    #[tool(description = "1. Session start: retrieve project charter, environment status, standards summary, secret key names (never values), and open work counts.")]
+    #[tool(description = "1. Session start: retrieve project charter, environment status, standards summary, secret key names (never values), open work counts, and associated_resources (template/container/server narrow projection).")]
     async fn get_project_brief(&self, Parameters(p): Parameters<BriefParams>) -> String {
         self.dispatch_json(CommandRequest::BriefGet {
             include_standards: p.include_standards,
             include_open_issues: p.include_open_issues,
+            include_associated_resources: p.include_associated_resources,
         })
         .await
     }
@@ -639,6 +643,7 @@ impl ServerHandler for WpmmccMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(format!(
                 "wpmmcc-dev MCP Server (contract v{MCP_CONTRACT_VERSION}): call get_project_brief first. \
+                 Read associated_resources in get_project_brief for template/container/server narrow projections (IDs only; never invent). \
                  Inspect preview_telemetry in get_project_brief or env_control(status) for browser console/error/fetch telemetry; \
                  use your external browser MCP (Playwright / Chrome DevTools) for interactive DOM verification (wpmmcc-dev has no built-in CDP). \
                  If a long-running tool returns pending=true with operation_id, call manage_operation(action=\"wait\"|\"get\"|\"cancel\", operation_id=...). \
@@ -1309,6 +1314,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: true,
                 include_open_issues: true,
+                include_associated_resources: true,
             }))
             .await;
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1361,6 +1367,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: true,
                 include_open_issues: true,
+                include_associated_resources: true,
             }))
             .await;
         let brief1: serde_json::Value = serde_json::from_str(&brief1_raw).unwrap();
@@ -1375,6 +1382,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: true,
                 include_open_issues: true,
+                include_associated_resources: true,
             }))
             .await;
         let brief2: serde_json::Value = serde_json::from_str(&brief2_raw).unwrap();
@@ -1446,6 +1454,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: true,
                 include_open_issues: true,
+                include_associated_resources: true,
             }))
             .await;
         let locked_val: serde_json::Value = serde_json::from_str(&locked_raw).unwrap();
@@ -1646,6 +1655,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: false,
                 include_open_issues: false,
+                include_associated_resources: true,
             }))
             .await;
         let brief: serde_json::Value = serde_json::from_str(&brief_raw).unwrap();
@@ -1664,6 +1674,7 @@ mod tests {
                 CommandRequest::BriefGet {
                     include_standards: false,
                     include_open_issues: false,
+                    include_associated_resources: true,
                 },
             )
             .await;

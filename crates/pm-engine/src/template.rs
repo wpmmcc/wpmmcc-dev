@@ -28,6 +28,9 @@ use wpmmcc_protocol::{
 #[path = "template_lc.rs"]
 mod template_lc;
 
+#[path = "template_escaping.rs"]
+mod template_escaping;
+
 use template_lc::{detect_container_engine_summary, run_env_live_smoke_harness};
 #[cfg(test)]
 use template_lc::select_env_live_services;
@@ -94,6 +97,10 @@ impl<R: Read> Read for BoundedRead<R> {
     }
 }
 
+/// Workspace `.template-lock.json` binding.
+///
+/// COMP-01-REMAIN: unknown JSON keys are preserved via `extra_unknown_fields` so
+/// upgrade / re-write never silently drops forward-compat lock fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TemplateLock {
     pub schema_version: String,
@@ -122,6 +129,9 @@ pub struct TemplateLock {
     pub removed_managed_paths: Vec<String>,
     #[serde(default)]
     pub pending_renames: Vec<TemplateRenameRule>,
+    /// Residual map for unknown `.template-lock.json` keys (forward-compat).
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 /// Accept only `1.x` schema versions for template lock / manifest (COMP-01 / compatibility.md).
@@ -578,6 +588,7 @@ pub fn pack_template_with_options(
         signer_public_key_b64: None,
         signature_b64: None,
         migrations: normalized_migrations,
+        extra_unknown_fields: BTreeMap::new(),
     };
 
     let wizard_bytes = match custom_wizard_bytes {
@@ -1512,6 +1523,7 @@ pub fn import_template_with_wizard(
         pending_managed_paths: Vec::new(),
         removed_managed_paths: Vec::new(),
         pending_renames: Vec::new(),
+        extra_unknown_fields: BTreeMap::new(),
     };
     let lock_bytes = format!("{}\n", serde_json::to_string_pretty(&lock)?);
     atomic_write_bytes_in_sandbox(&canonical_stage, TEMPLATE_LOCK_FILE, lock_bytes.as_bytes())?;
@@ -1851,6 +1863,7 @@ pub fn adopt_template_with_options(
             pending_managed_paths: Vec::new(),
             removed_managed_paths: Vec::new(),
             pending_renames: Vec::new(),
+            extra_unknown_fields: BTreeMap::new(),
         };
 
         let mut updated_files: Vec<String> = Vec::new();
@@ -3150,6 +3163,7 @@ fn resolve_and_validate_wizard_answers(
             continue;
         };
 
+        reject_answer_control_chars(&field.key, &val)?; // Defaults are answers too.
         if !field.options.is_empty() && !field.options.iter().any(|opt| opt == &val) {
             return Err(PmError::InvalidParam(format!(
                 "模板向导参数 `{}` ({}) 的值 `{val}` 不在允许选项中: {}",
@@ -4507,6 +4521,10 @@ fn render_template_file_bytes(
         let repls = build_placeholder_map(project_name, project_slug, wizard_fields, answers);
         return render_toml_with_placeholders(text, &repls).map(String::into_bytes);
     }
+    if lower.ends_with(".yml") || lower.ends_with(".yaml") || template_escaping::is_shell(&lower, text) {
+        let repls = build_placeholder_map(project_name, project_slug, wizard_fields, answers);
+        return template_escaping::render(&lower, text, &repls).map(String::into_bytes);
+    }
     Ok(render_placeholders_with_answers(
         raw,
         project_name,
@@ -4668,6 +4686,7 @@ mod tests {
             signer_public_key_b64: None,
             signature_b64: None,
             migrations: None,
+            extra_unknown_fields: BTreeMap::new(),
         })
         .unwrap();
         let manifest = manifest_owned.as_slice();
@@ -5086,6 +5105,91 @@ provider = "ollama"
         assert!(
             matches!(err, PmError::InvalidParam(ref m) if m.contains("schema_version")),
             "got {err}"
+        );
+    }
+
+    /// COMP-01-REMAIN: unknown keys in `template.json` / `.template-lock.json` survive
+    /// inspect + upgrade rewrite (no typed-drop).
+    #[test]
+    fn comp01_remain_unknown_fields_survive_inspect_and_upgrade() {
+        let g = Guard::new("comp01-remain");
+        let src_dir = g.0.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        seed_minimal_workspace(&src_dir);
+        let pkg_v1 = g.0.join("v1.tplpkg");
+        pack_template(&src_dir, &pkg_v1, "comp01-remain", "COMP01 Remain", "1.0.0", "v1")
+            .unwrap();
+
+        let with_unknown = g.0.join("v1-unknown.tplpkg");
+        repack_tplpkg_with_mutation(&pkg_v1, &with_unknown, |path, buf| {
+            if path == "template.json" {
+                let mut m: TemplateManifest = serde_json::from_slice(buf).unwrap();
+                m.extra_unknown_fields.insert(
+                    "future_compat_flag".into(),
+                    serde_json::json!({"enabled": true, "epoch": 9}),
+                );
+                // Drop signature metadata so mutation does not trip verify.
+                m.content_blake3 = None;
+                m.signer_public_key_b64 = None;
+                m.signature_b64 = None;
+                *buf = serde_json::to_vec_pretty(&m).unwrap();
+            }
+        });
+
+        // Inspect / preview must surface the residual key (round-trip deserialize).
+        let preview = preview_template(&with_unknown).unwrap();
+        assert_eq!(
+            preview.manifest.extra_unknown_fields.get("future_compat_flag"),
+            Some(&serde_json::json!({"enabled": true, "epoch": 9})),
+            "inspect must preserve unknown template.json keys"
+        );
+        let preview_wire = serde_json::to_value(&preview.manifest).unwrap();
+        assert!(
+            preview_wire.get("future_compat_flag").is_some(),
+            "serialized inspect report must keep unknown key: {preview_wire}"
+        );
+
+        let dest = g.0.join("app");
+        import_template(&with_unknown, &dest, "Remain App").unwrap();
+
+        // Inject an unknown key into the live lock, then upgrade — rewrite must keep it.
+        let lock_path = dest.join(TEMPLATE_LOCK_FILE);
+        let mut lock: TemplateLock =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        lock.extra_unknown_fields.insert(
+            "lock_future_hint".into(),
+            serde_json::json!("keep-me-across-upgrade"),
+        );
+        fs::write(
+            &lock_path,
+            format!("{}\n", serde_json::to_string_pretty(&lock).unwrap()),
+        )
+        .unwrap();
+
+        let src_v2 = g.0.join("src_v2");
+        fs::create_dir_all(&src_v2).unwrap();
+        seed_minimal_workspace(&src_v2);
+        let pkg_v2 = g.0.join("v2.tplpkg");
+        pack_template(&src_v2, &pkg_v2, "comp01-remain", "COMP01 Remain", "1.1.0", "v2")
+            .unwrap();
+        let upg = upgrade_template(&dest, &pkg_v2).unwrap();
+        assert!(upg.fully_applied || !upg.to_version.is_empty());
+
+        let lock_after: TemplateLock =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(
+            lock_after
+                .extra_unknown_fields
+                .get("lock_future_hint")
+                .and_then(|v| v.as_str()),
+            Some("keep-me-across-upgrade"),
+            "upgrade rewrite must preserve unknown .template-lock.json keys"
+        );
+        let lock_wire: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(
+            lock_wire.get("lock_future_hint").and_then(|v| v.as_str()),
+            Some("keep-me-across-upgrade")
         );
     }
 
@@ -7648,10 +7752,9 @@ provider = "ollama"
         ans_ok.insert("replicas".into(), "4".into());
         ans_ok.insert("ratio".into(), ".75".into());
         ans_ok.insert("enabled".into(), "false".into());
-        ans_ok.insert(
-            "title".into(),
-            "Inject \"quote\"\n[evil]\nadmin = true".into(),
-        );
+        // Literal backslash-n must round trip; IMP-11 rejects actual line breaks before rendering.
+        let title = r#"Inject "quote"\n[evil]\nadmin = true"#;
+        ans_ok.insert("title".into(), title.into());
         ans_ok.insert("env".into(), "prod".into());
 
         import_template_with_wizard(
@@ -7677,7 +7780,7 @@ provider = "ollama"
         assert_eq!(parsed_toml["enabled"].as_bool(), Some(false));
         assert_eq!(
             parsed_toml["title"].as_str(),
-            Some("Inject \"quote\"\n[evil]\nadmin = true")
+            Some(title)
         );
         assert!(
             parsed_toml.get("evil").is_none(),
@@ -7695,7 +7798,7 @@ provider = "ollama"
         assert_eq!(parsed_json["enabled"].as_bool(), Some(false));
         assert_eq!(
             parsed_json["title"].as_str(),
-            Some("Inject \"quote\"\n[evil]\nadmin = true")
+            Some(title)
         );
         assert_eq!(parsed_json["env"].as_str(), Some("prod"));
         assert_eq!(parsed_json["quoted_num"].as_str(), Some("4"));
@@ -7907,6 +8010,7 @@ provider = "ollama"
                 signer_public_key_b64: None,
                 signature_b64: None,
                 migrations: None,
+                extra_unknown_fields: BTreeMap::new(),
             };
             serde_json::to_vec_pretty(&m).unwrap()
         };
@@ -8155,6 +8259,85 @@ provider = "ollama"
                 "setuid must be cleared; non-exec stays 0644"
             );
         }
+    }
+
+    #[test]
+    fn imp11_yaml_answers_remain_single_scalars_in_block_and_flow_collections() {
+        let value = "a: b, other: true # \"quoted\" 'single' \\ {{project_slug}}";
+        let answers = BTreeMap::from([("a".into(), value.into())]);
+        let src = b"# keep this comment\nplain: {{a}}\nquoted: ['x {{a}}', \"{{a}}!\"]\nflow: {name: {{a}}, flag: false}\nlabel: {{project_name}}\nblock: |\n  Hello {{a}}\nend: ok\n";
+        for path in ["config.yaml", "config.YML"] {
+            let bytes = render_template_file_bytes(path, src, "true", "app", &[], &answers).unwrap();
+            assert!(bytes.starts_with(b"# keep this comment\n"));
+            let yaml: serde_yaml::Value = serde_yaml::from_slice(&bytes).unwrap();
+            assert_eq!(yaml.as_mapping().unwrap().len(), 6);
+            assert_eq!(yaml["plain"].as_str(), Some(value));
+            assert_eq!(yaml["quoted"][0], format!("x {value}"));
+            assert_eq!(yaml["quoted"][1], format!("{value}!"));
+            assert_eq!(yaml["flow"]["name"], value);
+            assert_eq!(yaml["flow"].as_mapping().unwrap().len(), 2);
+            assert_eq!(yaml["label"].as_str(), Some("true"));
+            assert_eq!(yaml["block"], format!("Hello {value}\n"));
+        }
+    }
+
+    #[test]
+    fn imp11_shell_metacharacters_round_trip_as_one_argument_in_each_quote_context() {
+        let value = "a ' \" ; # | & `printf x` $(printf y) $HOME \\ {{project_slug}}";
+        let bytes = render_template_file_bytes("scripts/test.sh",
+            b"printf '%s\\n' pre{{project_name}}post '{{project_name}}' \"{{project_name}}\"\n",
+            value, "app", &[], &BTreeMap::new()).unwrap();
+        let source = String::from_utf8(bytes).unwrap();
+        let args = shlex::split(&source).unwrap();
+        assert_eq!(args[2..], [format!("pre{value}post"), value.into(), value.into()]);
+        #[cfg(unix)]
+        {
+            let result = std::process::Command::new("/bin/sh").args(["-c", &source]).output().unwrap();
+            assert!(result.status.success());
+            assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("pre{value}post\n{value}\n{value}\n"));
+        }
+        assert!(render_template_file_bytes("test.sh", b"cat <<EOF\n{{project_name}}\nEOF\n",
+            value, "app", &[], &BTreeMap::new()).is_err());
+        assert!(render_template_file_bytes("test.sh", b"sh -c 'printf %s {{project_name}}'\n",
+            value, "app", &[], &BTreeMap::new()).is_err());
+        let hook = render_template_file_bytes("scripts/setup", b"#!/usr/bin/env bash\nprintf %s {{project_name}}\n",
+            value, "app", &[], &BTreeMap::new()).unwrap();
+        assert_eq!(shlex::split(std::str::from_utf8(&hook).unwrap()).unwrap()[2], value);
+    }
+
+    #[test]
+    fn imp11_compose_command_preserves_argv_and_quotes_explicit_shell_script() {
+        let value = "a: # '$HOME' \" $(printf x);";
+        for cmd in [
+            "sh -c 'printf %s {{a}}'",
+            "[/bin/sh, -ec, 'printf %s {{a}}']",
+            "\n      - /bin/sh\n      - -c\n      - |\n        printf %s {{a}}",
+        ] {
+            let raw = format!("services:\n  web:\n    command: {cmd}\n    environment:\n      NOTE: {{{{a}}}}\n");
+            let answers = BTreeMap::from([("a".into(), value.into())]);
+            let bytes = render_template_file_bytes("deploy/compose.yaml", raw.as_bytes(),
+                "Project", "project", &[], &answers).unwrap();
+            let yaml: serde_yaml::Value = serde_yaml::from_slice(&bytes).unwrap();
+            assert_eq!(yaml["services"]["web"]["environment"]["NOTE"], value.replace('$', "$$"));
+            let script = yaml["services"]["web"]["command"][2].as_str().unwrap().replace("$$", "$");
+            assert_eq!(shlex::split(&script).unwrap(), ["printf", "%s", value]);
+        }
+        let bytes = render_template_file_bytes("compose.yml", b"services: {app: {command: 'echo {{project_name}}'}}",
+            value, "app", &[], &BTreeMap::new()).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_slice(&bytes).unwrap();
+        assert_eq!(yaml["services"]["app"]["command"][1], value.replace('$', "$$"));
+        let bytes = render_template_file_bytes(
+            "compose.yml", b"services:\n  web:\n    entrypoint: [bash, -o, pipefail, -c, --]\n    command: ['printf %s {{project_name}}']\n",
+            value, "app", &[], &BTreeMap::new()).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_slice(&bytes).unwrap();
+        let script = yaml["services"]["web"]["command"][0].as_str().unwrap().replace("$$", "$");
+        assert_eq!(shlex::split(&script).unwrap(), ["printf", "%s", value]);
+        let bytes = render_template_file_bytes(
+            "compose.yml", b"services:\n  web:\n    healthcheck:\n      test: [CMD-SHELL, 'printf %s {{project_name}}']\n",
+            value, "app", &[], &BTreeMap::new()).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_slice(&bytes).unwrap();
+        let script = yaml["services"]["web"]["healthcheck"]["test"][1].as_str().unwrap().replace("$$", "$");
+        assert_eq!(shlex::split(&script).unwrap(), ["printf", "%s", value]);
     }
 
     #[test]

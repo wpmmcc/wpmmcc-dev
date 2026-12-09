@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "6e299996daa6f55ff9d444248d0fbef3f20cd525",
+  "level": "R1",
+  "environment_code": "mac-dev-colima",
+  "suite": "h05-r1-upload-resident-memory",
+  "result": "pass",
+  "started_at": "2026-12-09T04:25:50Z",
+  "finished_at": "2026-12-09T04:26:48Z",
+  "limits": [
+    "R1 lab baseline only — not a production memory SLO or multi-node capacity claim",
+    "in-process spawn_cloud cloud-api; no external lab VPS required",
+    "peak RSS via `ps -o rss=` is approximate (allocator arenas / OS accounting)",
+    "buffered bytes not metered directly; inferred from pre-body 403 + Expect:100-continue (no 100)",
+    "full N=20 baseline gated by WPMMCC_R1_UPLOAD_MEM=1; CI uses smoke (N=4) by default"
+  ],
+  "counts": {
+    "tests": 2,
+    "concurrent_smoke": 4,
+    "concurrent_baseline": 8
+  },
+  "notes": [
+    "smoke: h05_r1_concurrent_unpaid_uploads_pre_body_reject_smoke",
+    "baseline: h05_r1_concurrent_upload_resident_memory_baseline (env WPMMCC_R1_UPLOAD_MEM=1)",
+    "script: scripts/measure-r1-upload-resident-memory.py",
+    "leans on existing pub02 / h05 pre-body reject paths",
+    "rss_summary written by test when WPMMCC_R1_UPLOAD_MEM_OUT is set"
+  ],
+  "task_ids": [
+    "H05",
+    "PUB-02"
+  ],
+  "rss_summary": {
+    "concurrent": 8,
+    "declared_body_bytes_each": 67108864,
+    "declared_body_bytes_total": 536870912,
+    "honesty": [
+      "in-process cloud-api only; not a production SLO",
+      "RSS via `ps -o rss=` is approximate (includes allocator arenas)",
+      "buffered-bytes not measured directly; inferred from pre-body 403 + Expect:100-continue"
+    ],
+    "rss_after_bytes": 13275136,
+    "rss_before_bytes": 12693504,
+    "rss_delta_bytes": 581632,
+    "rss_peak_bytes": 13275136
+  }
+}

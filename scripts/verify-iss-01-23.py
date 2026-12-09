@@ -1805,7 +1805,7 @@ def main() -> int:
         )
         mark_pass("ISS-15", "Suspended template blocked author version publish (403); admin /unsuspend cleanly restored access")
 
-        # ISS-16: Reject invalid SemVer `1.0.0_build.1`; immutable object keys for `1.0.0+1` vs `1.0.0+2`
+        # ISS-16: immutable keys for genuine upgrades; PUB-08 rejects metadata-only bumps.
         st_badv, badv = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
@@ -1817,14 +1817,22 @@ def main() -> int:
             f"ISS-16 invalid SemVer rejected by wrong gate: {st_badv} {badv}",
         )
 
-        pkg_b1, b1 = pack_tpl("1.0.0+1", "BUILD_META_ONE")
-        pkg_b2, b2 = pack_tpl("1.0.0+2", "BUILD_META_TWO")
+        pkg_b1, b1 = pack_tpl("1.0.2+1", "BUILD_META_ONE")
+        _, same_version = pack_tpl("1.0.2+2", "BUILD_META_ONLY")
+        pkg_b2, b2 = pack_tpl("1.0.3+2", "BUILD_META_TWO")
         st_b1, br1 = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
             json_body=b1,
         )
+        st_same, same = http_json(
+            f"{cloud_url}/v1/templates/{tpl_id}/versions",
+            method="POST",
+            token=u14_tok,
+            json_body=same_version,
+        )
+        assert_true(st_same == 409 and same.get("code") == "CONFLICT", f"ISS-16 build-only bump: {st_same} {same}")
         st_b2, br2 = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
@@ -1838,13 +1846,13 @@ def main() -> int:
 
         cloud_db = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
         ver_rows = cloud_db.execute(
-            "SELECT version, file_path, package_sha256 FROM template_versions WHERE template_id = ? AND version IN ('1.0.0+1','1.0.0+2')",
+            "SELECT version, file_path, package_sha256 FROM template_versions WHERE template_id = ? AND version IN ('1.0.2+1','1.0.2+2','1.0.3+2')",
             (tpl_id,),
         ).fetchall()
         cloud_db.close()
         vmap = {v: (k, s) for v, k, s in ver_rows}
-        assert_true(len(vmap) == 2 and vmap["1.0.0+1"][0] != vmap["1.0.0+2"][0], f"ISS-16 colliding object keys: {vmap}")
-        for version, package in (("1.0.0+1", pkg_b1), ("1.0.0+2", pkg_b2)):
+        assert_true(set(vmap) == {"1.0.2+1", "1.0.3+2"} and vmap["1.0.2+1"][0] != vmap["1.0.3+2"][0], f"ISS-16 unexpected stored versions or colliding keys: {vmap}")
+        for version, package in (("1.0.2+1", pkg_b1), ("1.0.3+2", pkg_b2)):
             key, stored_sha = vmap[version]
             path = Path(key) if Path(key).is_absolute() else cloud_data / "objects" / key
             if not path.is_file():
@@ -1854,7 +1862,7 @@ def main() -> int:
                 and path.is_file() and path.read_bytes() == package,
                 f"ISS-16 archived bytes or SHA-256 for {version} changed",
             )
-        mark_pass("ISS-16", "Invalid SemVer rejected (400); immutable UUID+SHA keys preserved historical 1.0.0+1 exact bytes")
+        mark_pass("ISS-16", "Invalid SemVer (400) and build-only bump (409) rejected; immutable UUID+SHA keys preserved historical bytes")
 
         # =====================================================================
         # ISS-17: Live PostgreSQL 16 concurrency barrier (4/5 -> 2 simultaneous adds -> strictly 1 wins, total=5)

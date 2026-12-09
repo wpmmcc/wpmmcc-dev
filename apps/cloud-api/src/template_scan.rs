@@ -1138,6 +1138,140 @@ services:
         assert!(scan_tplpkg_bytes(&ok_pkg).is_ok());
     }
 
+    /// PUB-07 / RUN-01: cloud publish scan must catch bind/docker.sock/volumes_from/network
+    /// gaps that isolation already rejects at prepare-time.
+    #[test]
+    fn run01_cloud_scan_rejects_bind_and_network_escape_compose() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "volumes_from",
+                r#"
+services:
+  web:
+    image: nginx:1.27.0
+    volumes_from: ["other"]
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+"#,
+                &["volumes_from"],
+            ),
+            (
+                "docker.sock short bind",
+                r#"
+services:
+  web:
+    image: nginx:1.27.0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+"#,
+                &["docker.sock", "Docker socket", "Compose"],
+            ),
+            (
+                "docker.sock long bind",
+                r#"
+services:
+  web:
+    image: nginx:1.27.0
+    volumes:
+      - type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+"#,
+                &["docker.sock", "Docker socket", "Compose"],
+            ),
+            (
+                "absolute /etc bind",
+                r#"
+services:
+  web:
+    image: nginx:1.27.0
+    volumes:
+      - /etc:/host-etc:ro
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+"#,
+                &["绝对", "/etc", "Compose"],
+            ),
+            (
+                "network_mode host",
+                r#"
+services:
+  web:
+    image: nginx:1.27.0
+    network_mode: host
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+"#,
+                &["network_mode"],
+            ),
+            (
+                "network_mode container",
+                r#"
+services:
+  web:
+    image: nginx:1.27.0
+    network_mode: container:sidecar
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+"#,
+                &["network_mode"],
+            ),
+        ];
+
+        for (label, yaml, needles) in cases {
+            let pkg = build_tar_zst(vec![(
+                "scaffold/deploy/docker-compose.yml",
+                EntryType::Regular,
+                yaml.as_bytes(),
+                None,
+            )]);
+            let err = scan_tplpkg_bytes(&pkg).unwrap_err().to_string();
+            assert!(
+                needles.iter().any(|n| err.contains(n)),
+                "{label} must be rejected by cloud scan; needles={needles:?} err={err}"
+            );
+        }
+
+        let safe_relative = br#"
+services:
+  web:
+    image: nginx:1.27.0
+    network_mode: none
+    volumes:
+      - ./app-data:/data
+    ports:
+      - target: 80
+        published: "8080"
+        host_ip: 127.0.0.1
+"#;
+        let ok_pkg = build_tar_zst(vec![(
+            "scaffold/deploy/docker-compose.yml",
+            EntryType::Regular,
+            safe_relative,
+            None,
+        )]);
+        assert!(
+            scan_tplpkg_bytes(&ok_pkg).is_ok(),
+            "relative bind + network_mode none must pass cloud scan"
+        );
+    }
+
     #[test]
     fn flags_suspicious_shell_commands_for_manual_review() {
         let pkg = build_tar_zst(vec![(

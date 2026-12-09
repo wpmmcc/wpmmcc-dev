@@ -2,6 +2,10 @@
 """
 End-to-end live local multi-role mock verification suite for `wpmmcc-dev`.
 
+Q02 note: this suite drives *real* cloud-api + relay with `provider=sandbox` (no vendor
+HTTP Handler). `WPMMCC_MOCK_FAULT` applies to protocol mocks (`run-external-api-mock-e2e`,
+`run-remote-agent-broker-e2e`), not this commercial sandbox path.
+
 Spawns real `wpmmcc-cloud-api`, `wpmmcc-relay-server`, and drives the real `wpmmcc-dev` CLI
 across all commercial/free/admin roles on ephemeral loopback ports and isolated temp dirs:
   Scenario 1: Admin Official Free System Templates (CMS/AI), strict spec/security guard, versioning & audit logs

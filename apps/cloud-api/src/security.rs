@@ -1,7 +1,7 @@
 //! Public security baseline: configurable CORS allowlist, sliding-window rate limiter & Prometheus `/metrics`.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -131,36 +131,39 @@ impl SlidingWindowRateLimiter {
     }
 
     pub fn check_and_record(&self, key: &str) -> Result<(), u64> {
+        self.check_and_record_keys(&[key])
+    }
+
+    /// Admit all distinct buckets together; a full bucket must not charge the others.
+    fn check_and_record_keys(&self, keys: &[&str]) -> Result<(), u64> {
         if self.limit_per_min == 0 {
             return Ok(());
         }
-        let now = Instant::now();
-        let cutoff = now.checked_sub(self.window).unwrap_or(now);
         let mut guard = self.buckets.lock().expect("rate limiter lock");
+        let now = Instant::now();
+        let in_window = |t: &Instant| now.duration_since(*t) < self.window;
 
         if guard.len() > 4096 {
-            guard.retain(|_, dq| dq.back().is_some_and(|t| *t >= cutoff));
+            guard.retain(|_, dq| dq.back().is_some_and(in_window));
         }
 
-        let dq = guard.entry(key.to_string()).or_default();
-        while dq.front().is_some_and(|t| *t < cutoff) {
-            dq.pop_front();
+        let mut wait = Duration::ZERO;
+        for &key in keys {
+            if let Some(dq) = guard.get_mut(key) {
+                while dq.front().is_some_and(|t| !in_window(t)) {
+                    dq.pop_front();
+                }
+                if dq.len() >= self.limit_per_min as usize {
+                    wait = wait.max(self.window - now.duration_since(dq[0]));
+                }
+            }
         }
-
-        if dq.len() >= self.limit_per_min as usize {
-            let retry_after = dq
-                .front()
-                .map(|oldest| {
-                    self.window
-                        .saturating_sub(now.duration_since(*oldest))
-                        .as_secs()
-                        .max(1)
-                })
-                .unwrap_or(1);
-            return Err(retry_after);
+        if !wait.is_zero() {
+            return Err(wait.as_secs() + u64::from(wait.subsec_nanos() != 0));
         }
-
-        dq.push_back(now);
+        for &key in keys {
+            guard.entry(key.to_owned()).or_default().push_back(now);
+        }
         Ok(())
     }
 }
@@ -228,6 +231,39 @@ impl InviteRedeemRateLimiter {
     }
 }
 
+/// H05: process-local download window, independent of acquire and publish quotas.
+#[derive(Debug)]
+pub struct CdnDownloadRateLimiter {
+    inner: SlidingWindowRateLimiter,
+}
+
+pub const DEFAULT_CDN_DOWNLOAD_LIMIT_PER_MIN: u32 = 30;
+
+pub fn default_cdn_download_limit_from_env() -> u32 {
+    std::env::var("WPMMCC_CDN_DOWNLOAD_LIMIT_PER_MIN")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_CDN_DOWNLOAD_LIMIT_PER_MIN)
+}
+
+impl CdnDownloadRateLimiter {
+    pub fn new(limit_per_min: u32) -> Self {
+        Self {
+            inner: SlidingWindowRateLimiter::new(limit_per_min),
+        }
+    }
+
+    pub fn check_user_and_ip(&self, signed_uid: &str, client_ip: &str) -> Result<(), u64> {
+        let ip = format!("ip:{client_ip}");
+        if signed_uid.is_empty() {
+            self.inner.check_and_record(&ip)
+        } else {
+            self.inner
+                .check_and_record_keys(&[&ip, &format!("user:{signed_uid}")])
+        }
+    }
+}
+
 /// PUB-02: bound CPU-heavy `.tplpkg` scans — global ≈ `available_parallelism/2`, per-user 1.
 #[derive(Debug)]
 pub struct TemplateScanLimiter {
@@ -289,36 +325,29 @@ impl Default for TemplateScanLimiter {
     }
 }
 
+fn forwarded_client_ip(headers: &axum::http::HeaderMap, trust_proxy_headers: bool) -> Option<&str> {
+    if !trust_proxy_headers {
+        return None;
+    }
+    ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"]
+        .into_iter()
+        .find_map(|name| {
+            let raw = headers.get(name)?.to_str().ok()?;
+            let ip = if name == "x-forwarded-for" {
+                raw.split(',').next()?
+            } else {
+                raw
+            }
+            .trim();
+            (!ip.is_empty()).then_some(ip)
+        })
+}
+
 /// Resolve client IP for redeem rate-limit buckets (same proxy policy as global limiter).
 pub fn client_ip_from_headers(headers: &axum::http::HeaderMap, trust_proxy_headers: bool) -> String {
-    if trust_proxy_headers {
-        if let Some(v) = headers
-            .get("cf-connecting-ip")
-            .and_then(|h| h.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return v.to_string();
-        }
-        if let Some(v) = headers
-            .get("x-forwarded-for")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return v.to_string();
-        }
-        if let Some(v) = headers
-            .get("x-real-ip")
-            .and_then(|h| h.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return v.to_string();
-        }
-    }
-    "direct".to_string()
+    forwarded_client_ip(headers, trust_proxy_headers)
+        .unwrap_or("direct")
+        .to_owned()
 }
 
 #[derive(Debug)]
@@ -501,6 +530,8 @@ pub struct CloudMetrics {
     pub templates_uploaded_total: AtomicU64,
     pub templates_quarantined_total: AtomicU64,
     pub templates_acquired_total: AtomicU64,
+    /// PUB orphan cleanup: object_store.delete after persist/scan failure returned Err.
+    pub cdn_orphan_cleanup_failed_total: AtomicU64,
     pub relay_tickets_issued_total: AtomicU64,
     pub wechat_cert_reloads_total: AtomicU64,
     pub wechat_cert_unknown_serial_total: AtomicU64,
@@ -536,6 +567,10 @@ impl CloudMetrics {
     }
     pub fn inc_templates_acquired(&self) {
         self.templates_acquired_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn inc_cdn_orphan_cleanup_failed(&self) {
+        self.cdn_orphan_cleanup_failed_total
+            .fetch_add(1, Ordering::Relaxed);
     }
     pub fn inc_relay_tickets_issued(&self) {
         self.relay_tickets_issued_total
@@ -597,17 +632,7 @@ pub async fn rate_limit_middleware(
                 sec.metrics.inc_rate_limited();
                 sec.metrics.inc_http_4xx();
                 sec.metrics.inc_http_requests();
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    [("Retry-After", retry_after_secs.to_string())],
-                    Json(serde_json::json!({
-                        "ok": false,
-                        "code": "RATE_LIMITED",
-                        "error": "请求过于频繁，请稍后重试",
-                        "retry_after_secs": retry_after_secs
-                    })),
-                )
-                    .into_response();
+                return rate_limited_response(retry_after_secs);
             }
             Err(RateLimitCheckError::BackendError(err)) => {
                 if fail_closed_on_db_err {
@@ -650,37 +675,28 @@ pub async fn rate_limit_middleware(
     resp
 }
 
-fn extract_client_ip(req: &Request, trust_proxy_headers: bool) -> String {
-    if trust_proxy_headers {
-        let headers = req.headers();
-        if let Some(v) = headers
-            .get("cf-connecting-ip")
-            .and_then(|h| h.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return v.to_string();
-        }
-        if let Some(v) = headers
-            .get("x-forwarded-for")
-            .and_then(|h| h.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return v.to_string();
-        }
-        if let Some(v) = headers
-            .get("x-real-ip")
-            .and_then(|h| h.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return v.to_string();
-        }
+pub(crate) fn rate_limited_response(retry_after_secs: u64) -> Response {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [("Retry-After", retry_after_secs.to_string())],
+        Json(serde_json::json!({
+            "ok": false,
+            "code": "RATE_LIMITED",
+            "error": "请求过于频繁，请稍后重试",
+            "retry_after_secs": retry_after_secs
+        })),
+    )
+        .into_response()
+}
+
+pub(crate) fn extract_client_ip(req: &Request, trust_proxy_headers: bool) -> String {
+    if let Some(ip) = forwarded_client_ip(req.headers(), trust_proxy_headers)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+    {
+        return ip.to_canonical().to_string();
     }
     if let Some(ConnectInfo(addr)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-        return addr.ip().to_string();
+        return addr.ip().to_canonical().to_string();
     }
     "direct".to_string()
 }
@@ -723,6 +739,9 @@ wpmmcc_cloud_templates_quarantined_total {}\n\
 # HELP wpmmcc_cloud_templates_acquired_total Total template acquire requests succeeded\n\
 # TYPE wpmmcc_cloud_templates_acquired_total counter\n\
 wpmmcc_cloud_templates_acquired_total {}\n\
+# HELP wpmmcc_cloud_cdn_orphan_cleanup_failed_total Best-effort CDN object deletes that failed after publish persist errors\n\
+# TYPE wpmmcc_cloud_cdn_orphan_cleanup_failed_total counter\n\
+wpmmcc_cloud_cdn_orphan_cleanup_failed_total {}\n\
 # HELP wpmmcc_cloud_relay_tickets_issued_total Total Ed25519 RelayTickets issued\n\
 # TYPE wpmmcc_cloud_relay_tickets_issued_total counter\n\
 wpmmcc_cloud_relay_tickets_issued_total {}\n\
@@ -785,6 +804,7 @@ wpmmcc_cloud_relay_bytes_used_total {}\n",
         m.templates_uploaded_total.load(Ordering::Relaxed),
         m.templates_quarantined_total.load(Ordering::Relaxed),
         m.templates_acquired_total.load(Ordering::Relaxed),
+        m.cdn_orphan_cleanup_failed_total.load(Ordering::Relaxed),
         m.relay_tickets_issued_total.load(Ordering::Relaxed),
         m.wechat_cert_reloads_total.load(Ordering::Relaxed),
         m.wechat_cert_unknown_serial_total.load(Ordering::Relaxed),
@@ -817,8 +837,30 @@ wpmmcc_cloud_relay_bytes_used_total {}\n",
 
 #[cfg(test)]
 mod h05_publish_upload_rate_limit_tests {
-    use super::{InviteRedeemRateLimiter, PublishUploadRateLimiter, TemplateScanLimiter};
+    use super::{
+        CdnDownloadRateLimiter, ConnectInfo, InviteRedeemRateLimiter, PublishUploadRateLimiter,
+        Request, SocketAddr, TemplateScanLimiter, extract_client_ip,
+    };
     use crate::CloudError;
+
+    #[test]
+    fn h05_cdn_download_rate_limit_uses_peer_unless_proxy_trusted() {
+        let req = Request::builder()
+            .extension(ConnectInfo("127.0.0.1:12345".parse::<SocketAddr>().unwrap()))
+            .header("X-Forwarded-For", "2001:0db8::1, 2001:db8::2")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        assert_eq!(extract_client_ip(&req, false), "127.0.0.1");
+        assert_eq!(extract_client_ip(&req, true), "2001:db8::1");
+    }
+
+    #[test]
+    fn h05_cdn_download_rate_limit_zero_disables_both_buckets() {
+        let lim = CdnDownloadRateLimiter::new(0);
+        for _ in 0..50 {
+            assert!(lim.check_user_and_ip("usr_a", "direct").is_ok());
+        }
+    }
 
     #[test]
     fn h05_publish_upload_rate_limit_fail_closes_per_user() {

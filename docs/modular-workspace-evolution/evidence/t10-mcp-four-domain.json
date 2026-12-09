@@ -10,10 +10,9 @@
   "limits": [
     "Claude Code + Codex real workspace sessions still R0/R4 (not signed in this slice)",
     "Rule single-source across two live clients + revoke/version UX still pending",
-    "Four-domain associated projections (template/container/server) beyond brief fields still pending",
     "Windows MCP negative matrix (TA-08) still guidance-only; no tool-count expansion",
     "Adapter install/uninstall E2E for non-Cursor hosts not re-run here",
-    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf); T10-ASSOC brief projection is local-uncommitted until next commit"
   ],
   "versions": {
     "harness": "app-mcp-self-check+unit",
@@ -27,7 +26,8 @@
   },
   "notes": [
     "stdio MCP self-check 11/0 preserved",
-    "cross-project: operation-id jail + wrong-window BriefGet/BoardUpsert"
+    "cross-project: operation-id jail + wrong-window BriefGet/BoardUpsert",
+    "brief.get / get_project_brief include_associated_resources (default true) attaches CLI-homologous associated_resources rows; MCP tools remain 11/0"
   ],
   "task_ids": [
     "T10",

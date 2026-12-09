@@ -109,6 +109,9 @@ enum Commands {
         include_standards: bool,
         #[arg(long, default_value_t = true)]
         include_open_issues: bool,
+        /// Attach T10 associated-resources narrow projection (template/container/server).
+        #[arg(long, default_value_t = true)]
+        include_associated_resources: bool,
     },
     /// View, propose, or freeze project specifications.
     Spec {
@@ -1245,6 +1248,12 @@ enum CloudSub {
         category: Option<String>,
         #[arg(long)]
         source: Option<String>,
+        /// PERF-02: keyset page size forwarded to cloud-api (1..=100).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// PERF-02: opaque keyset cursor from a prior `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
     },
     PreviewTemplate {
         #[arg(long)]
@@ -2073,9 +2082,11 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         Commands::Brief {
             include_standards,
             include_open_issues,
+            include_associated_resources,
         } => CommandRequest::BriefGet {
             include_standards,
             include_open_issues,
+            include_associated_resources,
         },
         Commands::Spec { action } => match action {
             SpecSub::Get => CommandRequest::SpecGet,
@@ -2762,12 +2773,16 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 primary_category,
                 category,
                 source,
+                limit,
+                cursor,
             } => CommandRequest::CloudTemplatesList {
                 api_base_url,
                 profile: project_type,
                 primary_category,
                 category,
                 source,
+                limit,
+                cursor,
             },
             CloudSub::PreviewTemplate {
                 api_base_url,
@@ -3214,6 +3229,8 @@ mod tests {
                     primary_category: None,
                     category: Some(_),
                     source: Some(_),
+                    limit: None,
+                    cursor: None,
                 }
             }
         ));
@@ -3237,6 +3254,25 @@ mod tests {
             } if p == "ai_llm" && c == "rag_app"
         ));
 
+        let c1_page = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "templates",
+            "--limit",
+            "25",
+            "--cursor",
+            "cur_page2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(c1_page.command).unwrap(),
+            CommandRequest::CloudTemplatesList {
+                limit: Some(25),
+                cursor: Some(ref cur),
+                ..
+            } if cur == "cur_page2"
+        ));
+
         let c1_min = Cli::try_parse_from(["wpmmcc-dev", "cloud", "templates"]).unwrap();
         assert!(matches!(
             c1_min.command,
@@ -3247,6 +3283,8 @@ mod tests {
                     primary_category: None,
                     category: None,
                     source: None,
+                    limit: None,
+                    cursor: None,
                 }
             }
         ));

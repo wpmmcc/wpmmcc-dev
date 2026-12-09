@@ -143,6 +143,12 @@ jobs:
       - name: Run remote Secret-Broker mock E2E (1Panel/宝塔 + staging lease)
         run: python3 scripts/run-remote-agent-broker-e2e.py --target-dir target/debug
 
+      - name: Q02 Mock fault-mode smoke (helper + loopback Handler WPMMCC_MOCK_FAULT)
+        run: python3 scripts/verify-q02-mock-fault-smoke.py
+
+      - name: Q03 local host-key trust gates (russh in-process library; not system sshd)
+        run: python3 scripts/verify-q03-local-sshd.py
+
       - name: Deep Docker E2E (git-import / residency / compose resources / template restore)
         run: |
           set -euo pipefail

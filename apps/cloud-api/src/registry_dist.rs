@@ -39,6 +39,15 @@ pub const REGISTRY_ASSET_NAMES: &[&str] = &[
     "agent-adapters.json",
 ];
 
+/// Serde default when `schema_version` is omitted (legacy envelopes → v1 dual-read).
+fn default_envelope_schema_version() -> u32 {
+    1
+}
+
+/// New cloud signs emit schema 2 (schema_version in Ed25519 canonical). Must match runtime-mgr.
+const CURRENT_ENVELOPE_SCHEMA_VERSION: u32 = 2;
+const MAX_ENVELOPE_SCHEMA_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignedRegistryEnvelope {
     pub version: String,
@@ -49,6 +58,15 @@ pub struct SignedRegistryEnvelope {
     pub key_id: String,
     /// Envelope expiry (`unix:<secs>` or RFC3339). Clients must fail closed when past.
     pub expires_at: String,
+    /// Issue instant (`unix:<secs>` or RFC3339). Signed into canonical (REG-02).
+    #[serde(default)]
+    pub issued_at: String,
+    /// Monotonic per-asset sequence. `0` means missing (REG-02 fail-closed on clients).
+    #[serde(default)]
+    pub sequence: u64,
+    /// Envelope schema major. Dual-read default 1; new signs use 2 (in canonical).
+    #[serde(default = "default_envelope_schema_version")]
+    pub schema_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,21 +84,92 @@ pub struct RegistryBundleSnapshot {
     pub key_id: String,
     pub generated_at: String,
     pub bundle_etag: String,
+    /// REG-02-BUNDLE: monotonic identity sequence covered by `bundle_signature_b64`.
+    pub bundle_sequence: u64,
+    /// REG-02-BUNDLE: Ed25519 over ordered asset signature + issued_at + sequence.
+    pub bundle_signature_b64: String,
     pub envelopes: BTreeMap<String, SignedRegistryEnvelope>,
     pub summaries: BTreeMap<String, RegistryAssetSummary>,
 }
 
 const DEFAULT_ENVELOPE_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
-fn canonical_signing_bytes(
+fn canonical_signing_bytes_v1(
     version: &str,
     asset_kind: &str,
     key_id: &str,
     expires_at: &str,
+    issued_at: &str,
+    sequence: u64,
     payload_json: &str,
 ) -> Vec<u8> {
-    format!("wpmmcc-registry-v1\n{version}\n{asset_kind}\n{key_id}\n{expires_at}\n{payload_json}")
-        .into_bytes()
+    format!(
+        "wpmmcc-registry-v1\n{version}\n{asset_kind}\n{key_id}\n{expires_at}\n{issued_at}\n{sequence}\n{payload_json}"
+    )
+    .into_bytes()
+}
+
+#[allow(clippy::too_many_arguments)] // mirrors fixed registry canonical field order
+fn canonical_signing_bytes_v2(
+    schema_version: u32,
+    version: &str,
+    asset_kind: &str,
+    key_id: &str,
+    expires_at: &str,
+    issued_at: &str,
+    sequence: u64,
+    payload_json: &str,
+) -> Vec<u8> {
+    format!(
+        "wpmmcc-registry-v2\n{schema_version}\n{version}\n{asset_kind}\n{key_id}\n{expires_at}\n{issued_at}\n{sequence}\n{payload_json}"
+    )
+    .into_bytes()
+}
+
+/// Match runtime-mgr: schema ≥2 → v2 canonical (includes schema_version); else legacy v1.
+#[allow(clippy::too_many_arguments)] // mirrors fixed registry canonical field order
+fn canonical_signing_bytes_for_schema(
+    schema_version: u32,
+    version: &str,
+    asset_kind: &str,
+    key_id: &str,
+    expires_at: &str,
+    issued_at: &str,
+    sequence: u64,
+    payload_json: &str,
+) -> Result<Vec<u8>, CloudError> {
+    let schema = if schema_version == 0 {
+        1
+    } else {
+        schema_version
+    };
+    if schema > MAX_ENVELOPE_SCHEMA_VERSION {
+        return Err(CloudError::Internal(format!(
+            "Track-B 注册表信封 schema_version={schema} 不受支持"
+        )));
+    }
+    if schema >= 2 {
+        Ok(canonical_signing_bytes_v2(
+            schema,
+            version,
+            asset_kind,
+            key_id,
+            expires_at,
+            issued_at,
+            sequence,
+            payload_json,
+        ))
+    } else {
+        Ok(canonical_signing_bytes_v1(
+            version,
+            asset_kind,
+            key_id,
+            expires_at,
+            issued_at,
+            sequence,
+            payload_json,
+        ))
+    }
 }
 
 pub fn normalize_registry_asset_name(raw: &str) -> Option<&'static str> {
@@ -202,13 +291,25 @@ fn sign_envelope_with_key(
     asset: &str,
     version: String,
     payload_json: String,
+    sequence: u64,
 ) -> SignedRegistryEnvelope {
     let key_id = sha256_hex(kp.public_key().as_ref());
-    let expires_at = format!(
-        "unix:{}",
-        Utc::now().timestamp() + DEFAULT_ENVELOPE_TTL_SECS
-    );
-    let msg = canonical_signing_bytes(&version, asset, &key_id, &expires_at, &payload_json);
+    let now = Utc::now().timestamp();
+    let issued_at = format!("unix:{now}");
+    let expires_at = format!("unix:{}", now + DEFAULT_ENVELOPE_TTL_SECS);
+    let seq = sequence.max(1);
+    let schema_version = CURRENT_ENVELOPE_SCHEMA_VERSION;
+    let msg = canonical_signing_bytes_for_schema(
+        schema_version,
+        &version,
+        asset,
+        &key_id,
+        &expires_at,
+        &issued_at,
+        seq,
+        &payload_json,
+    )
+    .expect("CURRENT_ENVELOPE_SCHEMA_VERSION must be ≤ MAX");
     let sig = kp.sign(&msg);
     SignedRegistryEnvelope {
         version,
@@ -217,7 +318,38 @@ fn sign_envelope_with_key(
         signature_b64: B64.encode(sig.as_ref()),
         key_id,
         expires_at,
+        issued_at,
+        sequence: seq,
+        schema_version,
     }
+}
+
+/// REG-02-BUNDLE: canonical bytes binding every asset signature into one bundle identity.
+fn registry_bundle_canonical_bytes(
+    bundle_sequence: u64,
+    envelopes: &BTreeMap<String, SignedRegistryEnvelope>,
+) -> Vec<u8> {
+    let mut out = format!("wpmmcc-registry-bundle-v1\n{bundle_sequence}\n");
+    for (name, env) in envelopes {
+        out.push_str(name);
+        out.push('\n');
+        out.push_str(env.signature_b64.trim());
+        out.push('\n');
+        out.push_str(env.issued_at.trim());
+        out.push('\n');
+        out.push_str(&env.sequence.to_string());
+        out.push('\n');
+    }
+    out.into_bytes()
+}
+
+fn sign_bundle_identity(
+    kp: &Ed25519KeyPair,
+    bundle_sequence: u64,
+    envelopes: &BTreeMap<String, SignedRegistryEnvelope>,
+) -> String {
+    let msg = registry_bundle_canonical_bytes(bundle_sequence, envelopes);
+    B64.encode(kp.sign(&msg).as_ref())
 }
 
 /// Returns `(keypair, loaded_from_env)`.
@@ -293,9 +425,10 @@ pub fn build_registry_snapshot(
 
     let mut envelopes = BTreeMap::new();
     let mut summaries = BTreeMap::new();
-    let mut etag_seed = String::new();
 
-    for &asset in REGISTRY_ASSET_NAMES {
+    let base_seq = (Utc::now().timestamp_millis() as u64).max(1);
+    for (asset_idx, &asset) in REGISTRY_ASSET_NAMES.iter().enumerate() {
+        let seq = base_seq + asset_idx as u64;
         let pre_signed_path = bundle_dir.map(|d| d.join(format!("{asset}.signed.json")));
         let raw_file_path = bundle_dir.map(|d| d.join(asset));
 
@@ -313,9 +446,13 @@ pub fn build_registry_snapshot(
                     env.asset_kind
                 )));
             }
-            if env.key_id.trim().is_empty() || env.expires_at.trim().is_empty() {
+            if env.key_id.trim().is_empty()
+                || env.expires_at.trim().is_empty()
+                || env.issued_at.trim().is_empty()
+                || env.sequence == 0
+            {
                 return Err(CloudError::Internal(format!(
-                    "预签名文件 `{}` 缺少 key_id/expires_at（H06 fail-closed）",
+                    "预签名文件 `{}` 缺少 key_id/expires_at/issued_at/sequence（REG-02 fail-closed）",
                     ps_path.display()
                 )));
             }
@@ -329,13 +466,16 @@ pub fn build_registry_snapshot(
             let sig_bytes = B64.decode(env.signature_b64.trim().as_bytes()).map_err(|_| {
                 CloudError::Internal("预签名文件包含无效 signature_b64".to_string())
             })?;
-            let msg = canonical_signing_bytes(
+            let msg = canonical_signing_bytes_for_schema(
+                env.schema_version,
                 &env.version,
                 &env.asset_kind,
                 env.key_id.trim(),
                 env.expires_at.trim(),
+                env.issued_at.trim(),
+                env.sequence,
                 &env.payload_json,
-            );
+            )?;
             UnparsedPublicKey::new(&ED25519, pub_bytes)
                 .verify(&msg, &sig_bytes)
                 .map_err(|_| {
@@ -361,7 +501,7 @@ pub fn build_registry_snapshot(
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
             (
-                sign_envelope_with_key(kp, asset, version, raw),
+                sign_envelope_with_key(kp, asset, version, raw, seq),
                 upd,
                 "bundle_dir".to_string(),
             )
@@ -376,14 +516,13 @@ pub fn build_registry_snapshot(
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string);
             (
-                sign_envelope_with_key(kp, asset, version, raw.to_string()),
+                sign_envelope_with_key(kp, asset, version, raw.to_string(), seq),
                 upd,
                 "embedded".to_string(),
             )
         };
 
         let digest = sha256_hex(envelope.payload_json.as_bytes());
-        etag_seed.push_str(&format!("{}:{}:{};", asset, envelope.version, digest));
         summaries.insert(
             asset.to_string(),
             RegistryAssetSummary {
@@ -397,12 +536,21 @@ pub fn build_registry_snapshot(
         envelopes.insert(asset.to_string(), envelope);
     }
 
-    let bundle_etag = format!("\"{}\"", &sha256_hex(etag_seed.as_bytes())[..24]);
+    let bundle_sequence = envelopes
+        .values()
+        .map(|e| e.sequence)
+        .max()
+        .unwrap_or(base_seq)
+        .max(1);
+    let bundle_signature_b64 = sign_bundle_identity(kp, bundle_sequence, &envelopes);
+    let bundle_etag = envelope_etag(envelopes.values());
     Ok(RegistryBundleSnapshot {
         public_key_b64,
         key_id,
         generated_at: Utc::now().to_rfc3339(),
         bundle_etag,
+        bundle_sequence,
+        bundle_signature_b64,
         envelopes,
         summaries,
     })
@@ -426,8 +574,41 @@ fn etag_matches(headers: &HeaderMap, expected_etag: &str) -> bool {
         .any(|candidate| candidate == "*" || candidate == clean_expected)
 }
 
-fn not_modified_response(etag: &str) -> Response {
+// REG-02-BUNDLE: ETag digests signature + issued_at + sequence (not payload alone).
+// Re-signing any asset must bust cache even when payloads are byte-identical.
+fn envelope_etag<'a>(envelopes: impl IntoIterator<Item = &'a SignedRegistryEnvelope>) -> String {
+    let mut ordered: BTreeMap<&str, &SignedRegistryEnvelope> = BTreeMap::new();
+    for env in envelopes {
+        ordered.insert(env.asset_kind.trim(), env);
+    }
+    let mut seed = String::new();
+    for (name, env) in ordered {
+        seed.push_str(name);
+        seed.push('\n');
+        seed.push_str(env.signature_b64.trim());
+        seed.push('\n');
+        seed.push_str(env.issued_at.trim());
+        seed.push('\n');
+        seed.push_str(&env.sequence.to_string());
+        seed.push('\n');
+    }
+    format!("\"{}\"", &sha256_hex(seed.as_bytes())[..24])
+}
+
+fn not_modified_response<'a>(
+    etag: &str,
+    envelopes: impl IntoIterator<Item = (&'a str, &'a SignedRegistryEnvelope)>,
+) -> Response {
     let mut resp = StatusCode::NOT_MODIFIED.into_response();
+    // Echo the exact signed fields of *each* asset; never manufacture a fresh TTL here.
+    let timing: BTreeMap<_, _> = envelopes.into_iter().map(|(name, env)| {
+        (name, [&env.issued_at, &env.expires_at])
+    }).collect();
+    let json = serde_json::to_string(&timing).expect("string map serializes to JSON");
+    let Ok(value) = HeaderValue::from_bytes(json.as_bytes()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    resp.headers_mut().insert("x-wpmmcc-registry-timing", value);
     if let Ok(val) = HeaderValue::from_str(etag) {
         resp.headers_mut().insert(ETAG, val);
     }
@@ -479,7 +660,7 @@ pub async fn registry_bundle(
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     if etag_matches(&headers, &snap.bundle_etag) {
-        return not_modified_response(&snap.bundle_etag);
+        return not_modified_response(&snap.bundle_etag, snap.envelopes.iter().map(|(k, v)| (k.as_str(), v)));
     }
     let payload = serde_json::json!({
         "ok": true,
@@ -489,6 +670,8 @@ pub async fn registry_bundle(
         "generated_at": snap.generated_at,
         "key_id": snap.key_id,
         "public_key_b64": snap.public_key_b64,
+        "bundle_sequence": snap.bundle_sequence,
+        "bundle_signature_b64": snap.bundle_signature_b64,
         "summaries": snap.summaries,
         "envelopes": snap.envelopes,
     });
@@ -512,14 +695,9 @@ pub async fn registry_single_asset(
     let Some(envelope) = snap.envelopes.get(canonical) else {
         return Err(CloudError::NotFound(format!("未找到注册表资产 `{canonical}`")));
     };
-    let digest = snap
-        .summaries
-        .get(canonical)
-        .map(|s| s.sha256.as_str())
-        .unwrap_or("");
-    let asset_etag = format!("\"{}\"", &digest[..digest.len().min(24)]);
+    let asset_etag = envelope_etag([envelope]);
     if etag_matches(&headers, &asset_etag) {
-        return Ok(not_modified_response(&asset_etag));
+        return Ok(not_modified_response(&asset_etag, [(canonical, envelope)]));
     }
     Ok(json_with_etag(envelope, &asset_etag))
 }
@@ -576,4 +754,58 @@ pub async fn admin_reload_registry(
         "public_key_b64": fresh.public_key_b64,
         "summaries": fresh.summaries,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reg_02_reissuing_one_envelope_changes_asset_and_bundle_etags() {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let mut bundle = build_registry_snapshot(&key, None).unwrap();
+        let env = bundle.envelopes.get_mut("mirrors.json").unwrap();
+        let old_asset_tag = envelope_etag([&*env]);
+        *env = sign_envelope_with_key(
+            &key, &env.asset_kind, env.version.clone(), env.payload_json.clone(), env.sequence + 1,
+        );
+        assert_ne!(envelope_etag([&*env]), old_asset_tag);
+        assert_ne!(envelope_etag(bundle.envelopes.values()), bundle.bundle_etag);
+    }
+
+    #[test]
+    fn reg_02_bundle_signature_covers_all_asset_signatures() {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let bundle = build_registry_snapshot(&key, None).unwrap();
+        assert!(bundle.bundle_sequence > 0);
+        assert!(!bundle.bundle_signature_b64.is_empty());
+
+        let msg = registry_bundle_canonical_bytes(bundle.bundle_sequence, &bundle.envelopes);
+        let sig = B64.decode(bundle.bundle_signature_b64.as_bytes()).unwrap();
+        UnparsedPublicKey::new(&ED25519, key.public_key().as_ref())
+            .verify(&msg, &sig)
+            .expect("bundle signature must verify");
+
+        // Tamper one asset signature without re-signing the bundle → verify fails.
+        let mut tampered = bundle.envelopes.clone();
+        tampered.get_mut("mirrors.json").unwrap().signature_b64 =
+            B64.encode([0u8; 64]);
+        let bad_msg = registry_bundle_canonical_bytes(bundle.bundle_sequence, &tampered);
+        assert!(
+            UnparsedPublicKey::new(&ED25519, key.public_key().as_ref())
+                .verify(&bad_msg, &sig)
+                .is_err()
+        );
+
+        // Re-sign bundle over tampered envelopes → new identity differs.
+        let resign = sign_bundle_identity(&key, bundle.bundle_sequence, &tampered);
+        assert_ne!(resign, bundle.bundle_signature_b64);
+        assert_ne!(
+            envelope_etag(tampered.values()),
+            bundle.bundle_etag,
+            "ETag must bust when any envelope signature changes"
+        );
+    }
 }

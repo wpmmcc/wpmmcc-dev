@@ -190,13 +190,14 @@ CREATE TABLE template_invite_codes (
     max_uses        INT NOT NULL,
     used_count      INT NOT NULL DEFAULT 0,
     expires_at      TIMESTAMPTZ,
+    disabled_at     TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ```
 
 ### 2. 作者端 3 种万级批量授权方式
 1. **CSV / 账号列表批量导入**：官网创作者后台或 `wpmmcc-dev template grant-csv` 一次性上传 1 万行用户 ID/邮箱，异步批处理入库并返回未注册/未付费明细。
-2. **限次兑换码 / 专属邀请链接**：作者生成 1 条最多可被 10,000 人领取的链接；未付费学员点开链接时，引导先完成 `$15/年` 会员开通，支付成功自动绑定授权并拉起桌面端一键建项。
+2. **限次兑换码 / 专属邀请链接**：作者生成 1 条最多可被 10,000 人领取的链接；未付费学员点开链接时，引导先完成 `$15/年` 会员开通，支付成功自动绑定授权并拉起桌面端一键建项。作者可用 `POST /v1/templates/{id}/invite-codes/deactivate`（JSON：`{"code":"…"}`）停用单个码，重复停用返回 204。停用后兑换返回 404，不影响其他码或既有授权。
 3. **外部平台 Webhook 自动发权**：提供签名 Webhook API，方便知识星球、小鹅通、Stripe、Gumroad 等课程/社群平台在成交后自动调用接口为用户开通指定模板权限。
 
 ### 3. 动态双重鉴权下载与宽容过期策略

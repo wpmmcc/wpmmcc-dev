@@ -43,7 +43,7 @@ const DENY_HOST_MODES: &[(&str, &str)] = &[
     ("uts", "host"),
     ("pid", "host"),
     ("ipc", "host"),
-    ("network_mode", "host"),
+    // `network_mode` uses an isolation-aligned allowlist (none | service:…) below.
 ];
 
 /// Parse Compose YAML or JSON text into a config object.
@@ -143,6 +143,21 @@ pub fn validate_compose_security_with_options(
                 )));
             }
         }
+        // Match compose_isolation allowlist: when present, only `none` or `service:…`.
+        if let Some(mode) = service.get("network_mode").and_then(|v| v.as_str()) {
+            reject_network_mode(svc_name, mode)?;
+        }
+        if service.get("volumes_from").is_some_and(value_nonempty) {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 使用了禁用键 `volumes_from`"
+            )));
+        }
+        if let Some(volumes) = service.get("volumes") {
+            reject_dangerous_volume_binds(svc_name, "volumes", volumes, project_root_hint)?;
+        }
+        if let Some(mounts) = service.get("mounts") {
+            reject_dangerous_volume_binds(svc_name, "mounts", mounts, project_root_hint)?;
+        }
         if let Some(ports) = service.get("ports") {
             reject_non_loopback_ports(svc_name, ports)?;
         }
@@ -157,6 +172,170 @@ pub fn validate_compose_security_with_options(
         }
     }
     Ok(())
+}
+
+/// Isolation-aligned: absent is OK; when set, only `none` or `service:…` (rejects `host`, `container:…`).
+fn reject_network_mode(svc_name: &str, mode: &str) -> Result<(), RecipeError> {
+    let trimmed = mode.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "none" || lower.starts_with("service:") {
+        return Ok(());
+    }
+    Err(RecipeError::new(format!(
+        "Compose 安全检查拒绝：服务 `{svc_name}` 的 `network_mode` 仅允许 `none` 或 `service:…`（当前 `{trimmed}`）"
+    )))
+}
+
+/// Reject `volumes_from`-class host escapes expressed as bind mounts (docker.sock, `..`, absolute hosts).
+fn reject_dangerous_volume_binds(
+    svc_name: &str,
+    field: &str,
+    volumes: &Value,
+    project_root_hint: Option<&str>,
+) -> Result<(), RecipeError> {
+    let Some(arr) = volumes.as_array() else {
+        return Err(RecipeError::new(format!(
+            "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` 不是数组"
+        )));
+    };
+    for mount in arr {
+        if let Some(s) = mount.as_str() {
+            if let Some(source) = short_volume_bind_source(s) {
+                reject_bind_source(svc_name, field, &source, project_root_hint)?;
+            }
+            continue;
+        }
+        let Some(obj) = mount.as_object() else {
+            continue;
+        };
+        let type_str = obj
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // Long-form bind, or path-like source without an explicit non-bind type.
+        let source = obj.get("source").and_then(|v| v.as_str()).unwrap_or("");
+        let is_bind = type_str == "bind"
+            || (type_str.is_empty() && looks_like_bind_host_source(source));
+        if !is_bind {
+            continue;
+        }
+        if source.is_empty() {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind 缺少 `source`"
+            )));
+        }
+        reject_bind_source(svc_name, field, source, project_root_hint)?;
+    }
+    Ok(())
+}
+
+fn reject_bind_source(
+    svc_name: &str,
+    field: &str,
+    source: &str,
+    project_root_hint: Option<&str>,
+) -> Result<(), RecipeError> {
+    let t = source.trim();
+    if t.is_empty() {
+        return Err(RecipeError::new(format!(
+            "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind `source` 为空"
+        )));
+    }
+    if bind_source_is_docker_socket(t) {
+        return Err(RecipeError::new(format!(
+            "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` 绑定了 Docker socket（`{t}`）"
+        )));
+    }
+    if t.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(RecipeError::new(format!(
+            "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind 含 `..` 路径分量：`{t}`"
+        )));
+    }
+    // Publish scan has no project root: absolute host binds are host escapes.
+    // Prepare-time passes a root hint so in-project absolute expands from `compose config` stay OK.
+    if path_is_absolute_host(t) {
+        let Some(root) = project_root_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` 使用了绝对宿主路径 bind（`{t}`）；模板须用相对项目路径"
+            )));
+        };
+        if !absolute_path_is_within_project(t, root) {
+            return Err(RecipeError::new(format!(
+                "Compose 安全检查拒绝：服务 `{svc_name}` 的 `{field}` bind 越出项目：`{t}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn bind_source_is_docker_socket(source: &str) -> bool {
+    let lower = source.trim().replace('\\', "/").to_ascii_lowercase();
+    if lower.contains("docker.sock") {
+        return true;
+    }
+    // Windows Docker named pipe (normalize already folded backslashes).
+    let pipe = lower.replace('/', "\\");
+    pipe == r"\\.\pipe\docker_engine" || pipe.ends_with(r"\pipe\docker_engine")
+}
+
+fn path_is_absolute_host(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if t.starts_with('/') || t.starts_with('\\') {
+        return true;
+    }
+    // Windows drive: `X:\…` or `X:/…`
+    let b = t.as_bytes();
+    b.len() >= 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Short syntax `[SOURCE:]TARGET[:MODE]` — return SOURCE when it looks like a host bind path.
+fn short_volume_bind_source(spec: &str) -> Option<String> {
+    let t = spec.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // Windows absolute source: `X:\host\path:/container[:mode]`
+    if path_is_absolute_host(t) && t.as_bytes().get(1) == Some(&b':') {
+        // Skip drive letter `X:` then find the next `:` that separates target.
+        let rest = &t[2..];
+        if let Some(idx) = rest.find(':') {
+            let source = t[..2 + idx].to_string();
+            if looks_like_bind_host_source(&source) {
+                return Some(source);
+            }
+        }
+        return None;
+    }
+    let mut parts = t.split(':');
+    let first = parts.next()?.trim();
+    // Anonymous volume / target-only — not a host bind.
+    let _second = parts.next()?;
+    if looks_like_bind_host_source(first) {
+        return Some(first.to_string());
+    }
+    None
+}
+
+fn looks_like_bind_host_source(source: &str) -> bool {
+    let t = source.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if path_is_absolute_host(t) {
+        return true;
+    }
+    // Relative bind: `./data`, `../x`, `data/sub`, `~\…`
+    if t.starts_with('.') || t.starts_with('~') {
+        return true;
+    }
+    t.contains('/') || t.contains('\\')
 }
 
 /// H08: require `no-new-privileges:true` and `cap_drop` containing `ALL` on every service.
@@ -596,6 +775,123 @@ mod tests {
         let cfg = svc(json!({ "network_mode": "host" }));
         let err = validate_compose_security(&cfg, None).unwrap_err().0;
         assert!(err.contains("network_mode"), "{err}");
+    }
+
+    #[test]
+    fn rejects_network_mode_container() {
+        let cfg = svc(json!({ "network_mode": "container:other" }));
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(
+            err.contains("network_mode") && err.to_ascii_lowercase().contains("container"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn accepts_network_mode_none_and_service() {
+        let none = svc(json!({ "network_mode": "none" }));
+        assert!(validate_compose_security(&none, None).is_ok());
+        let svc_mode = svc(json!({ "network_mode": "service:web" }));
+        assert!(validate_compose_security(&svc_mode, None).is_ok());
+    }
+
+    #[test]
+    fn rejects_volumes_from() {
+        let cfg = svc(json!({ "volumes_from": ["other:rw"] }));
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(err.contains("volumes_from"), "{err}");
+    }
+
+    #[test]
+    fn rejects_docker_sock_bind_short_and_long_form() {
+        let short = svc(json!({
+            "volumes": ["/var/run/docker.sock:/var/run/docker.sock"]
+        }));
+        let err = validate_compose_security(&short, None).unwrap_err().0;
+        assert!(err.contains("Docker socket") || err.contains("docker.sock"), "{err}");
+
+        let long = svc(json!({
+            "volumes": [{
+                "type": "bind",
+                "source": "/var/run/docker.sock",
+                "target": "/var/run/docker.sock"
+            }]
+        }));
+        let err = validate_compose_security(&long, None).unwrap_err().0;
+        assert!(err.contains("Docker socket") || err.contains("docker.sock"), "{err}");
+
+        let pipe = svc(json!({
+            "volumes": [{
+                "type": "bind",
+                "source": r"\\.\pipe\docker_engine",
+                "target": r"\\.\pipe\docker_engine"
+            }]
+        }));
+        let err = validate_compose_security(&pipe, None).unwrap_err().0;
+        assert!(err.contains("Docker socket") || err.contains("docker"), "{err}");
+    }
+
+    #[test]
+    fn rejects_absolute_bind_without_project_root() {
+        let cfg = svc(json!({
+            "volumes": ["/etc:/etc:ro"]
+        }));
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(
+            err.contains("绝对") || err.contains("/etc"),
+            "{err}"
+        );
+
+        let long = svc(json!({
+            "volumes": [{
+                "type": "bind",
+                "source": "/etc",
+                "target": "/host-etc"
+            }]
+        }));
+        let err = validate_compose_security(&long, None).unwrap_err().0;
+        assert!(err.contains("绝对") || err.contains("/etc"), "{err}");
+    }
+
+    #[test]
+    fn accepts_relative_bind_and_named_volume() {
+        let relative = svc(json!({
+            "volumes": ["./app-data:/data", "named_vol:/var/lib/app"]
+        }));
+        assert!(validate_compose_security(&relative, None).is_ok());
+
+        let long_rel = svc(json!({
+            "volumes": [{
+                "type": "bind",
+                "source": "./app-data",
+                "target": "/data"
+            }]
+        }));
+        assert!(validate_compose_security(&long_rel, None).is_ok());
+    }
+
+    #[test]
+    fn rejects_bind_with_parent_segments() {
+        let cfg = svc(json!({
+            "volumes": ["../outside:/data"]
+        }));
+        let err = validate_compose_security(&cfg, None).unwrap_err().0;
+        assert!(err.contains("..") || err.contains("volumes"), "{err}");
+    }
+
+    #[test]
+    fn accepts_in_project_absolute_bind_with_root_hint() {
+        // prepare-time: `compose config` expands `./data` under the project root.
+        let cfg = svc(json!({
+            "volumes": [{
+                "type": "bind",
+                "source": "/proj/app-data",
+                "target": "/data"
+            }]
+        }));
+        assert!(validate_compose_security(&cfg, Some("/proj")).is_ok());
+        let err = validate_compose_security(&cfg, Some("/other")).unwrap_err().0;
+        assert!(err.contains("volumes") || err.contains("越出"), "{err}");
     }
 
     #[test]

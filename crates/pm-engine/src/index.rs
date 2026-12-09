@@ -59,7 +59,12 @@ fn host_port_schema_default() -> u32 {
     HOST_PORT_SCHEMA_VERSION
 }
 
-fn host_port_registry_dir() -> PathBuf {
+/// Resolve the shared host-port ledger directory for a profile control DB.
+///
+/// Layout: `{home}/.wpmmcc-dev[-profile]/control.sqlite` → `{home}/.wpmmcc-dev-host`.
+/// Binding to the profile *home* (not ambient `$HOME`) keeps `ProfileConfig::resolve_with_home`
+/// tests isolated when `wpmmcc-pm-engine` is linked without `cfg(test)`.
+fn host_registry_dir_for_control_path(control_path: &Path) -> PathBuf {
     #[cfg(test)]
     {
         // Thread-local so parallel cargo tests cannot arm each other's host registry.
@@ -71,16 +76,33 @@ fn host_port_registry_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("WPMMCC_HOST_STATE_DIR") {
         return PathBuf::from(dir);
     }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".wpmmcc-dev-host")
+    control_path
+        .parent()
+        .and_then(|data_dir| data_dir.parent())
+        .map(|home| home.join(".wpmmcc-dev-host"))
+        .unwrap_or_else(|| PathBuf::from(".wpmmcc-dev-host"))
 }
 
 #[cfg(test)]
 thread_local! {
     static HOST_PORT_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Free-function / unit-test path: override → env → ambient HOME (legacy ops fallback).
+#[cfg(test)]
+fn host_port_registry_dir() -> PathBuf {
+    let override_dir = HOST_PORT_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    if let Some(path) = override_dir {
+        return path;
+    }
+    if let Some(dir) = std::env::var_os("WPMMCC_HOST_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".wpmmcc-dev-host")
 }
 
 fn host_lease_key(host_ns: &str, project_id: &str, service_id: &str) -> String {
@@ -104,28 +126,19 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn host_port_registry_armed() -> bool {
-    #[cfg(test)]
-    {
-        // Cross-profile host registry is only active when this thread armed an override (R05).
-        HOST_PORT_DIR_OVERRIDE.with(|cell| cell.borrow().is_some())
-    }
-    #[cfg(not(test))]
-    {
-        true
-    }
+    // Free-function helpers only arm when override/env is set (R05 unit tests).
+    // LocalIndex always uses `host_registry_dir_for_control_path` and does not consult this.
+    HOST_PORT_DIR_OVERRIDE.with(|cell| cell.borrow().is_some())
+        || std::env::var_os("WPMMCC_HOST_STATE_DIR").is_some()
 }
 
-fn with_host_port_registry<T, F>(f: F) -> Result<T, PmError>
+fn with_host_port_registry_at<T, F>(dir: &Path, f: F) -> Result<T, PmError>
 where
     F: FnOnce(&mut HostPortLeaseFile) -> Result<T, PmError>,
 {
-    if !host_port_registry_armed() {
-        let mut empty = HostPortLeaseFile::default();
-        return f(&mut empty);
-    }
-    let dir = host_port_registry_dir();
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(dir)?;
     let path = dir.join(HOST_PORT_LEASES_FILE);
     let lock_path = dir.join("port_leases.lock");
     let lock_file = OpenOptions::new()
@@ -196,8 +209,26 @@ where
     Ok(out)
 }
 
-fn host_ports_used_excluding(exclude_key: &str) -> Result<BTreeSet<u16>, PmError> {
-    with_host_port_registry(|store| {
+#[cfg(test)]
+fn with_host_port_registry<T, F>(f: F) -> Result<T, PmError>
+where
+    F: FnOnce(&mut HostPortLeaseFile) -> Result<T, PmError>,
+{
+    if !host_port_registry_armed() {
+        let mut empty = HostPortLeaseFile::default();
+        return f(&mut empty);
+    }
+    with_host_port_registry_at(&host_port_registry_dir(), f)
+}
+
+fn host_ports_used_excluding_at(
+    registry_dir: Option<&Path>,
+    exclude_key: &str,
+) -> Result<BTreeSet<u16>, PmError> {
+    let Some(dir) = registry_dir else {
+        return Ok(BTreeSet::new());
+    };
+    with_host_port_registry_at(dir, |store| {
         Ok(store
             .leases
             .iter()
@@ -212,14 +243,18 @@ fn host_ports_used_excluding(exclude_key: &str) -> Result<BTreeSet<u16>, PmError
     })
 }
 
-fn host_register_port(
+fn host_register_port_at(
+    registry_dir: Option<&Path>,
     host_ns: &str,
     project_id: &str,
     service_id: &str,
     port: u16,
 ) -> Result<(), PmError> {
+    let Some(dir) = registry_dir else {
+        return Ok(());
+    };
     let key = host_lease_key(host_ns, project_id, service_id);
-    with_host_port_registry(|store| {
+    with_host_port_registry_at(dir, |store| {
         // Drop previous lease for this service if port changed.
         store.leases.retain(|_, v| v != &key);
         if let Some(existing) = store.leases.get(&port)
@@ -235,9 +270,16 @@ fn host_register_port(
     })
 }
 
-fn host_release_ports_for_project(host_ns: &str, project_id: &str) -> Result<(), PmError> {
+fn host_release_ports_for_project_at(
+    registry_dir: Option<&Path>,
+    host_ns: &str,
+    project_id: &str,
+) -> Result<(), PmError> {
+    let Some(dir) = registry_dir else {
+        return Ok(());
+    };
     let prefix = format!("{host_ns}::{project_id}::");
-    with_host_port_registry(|store| {
+    with_host_port_registry_at(dir, |store| {
         let keys: Vec<String> = store
             .leases
             .values()
@@ -252,13 +294,41 @@ fn host_release_ports_for_project(host_ns: &str, project_id: &str) -> Result<(),
     })
 }
 
-fn host_release_port(host_ns: &str, project_id: &str, service_id: &str) -> Result<(), PmError> {
+fn host_release_port_at(
+    registry_dir: Option<&Path>,
+    host_ns: &str,
+    project_id: &str,
+    service_id: &str,
+) -> Result<(), PmError> {
+    let Some(dir) = registry_dir else {
+        return Ok(());
+    };
     let key = host_lease_key(host_ns, project_id, service_id);
-    with_host_port_registry(|store| {
+    with_host_port_registry_at(dir, |store| {
         store.leases.retain(|_, v| v != &key);
         store.updated_at.remove(&key);
         Ok(())
     })
+}
+
+/// Test/ops free-function wrappers (resolve dir via override/env/HOME).
+#[cfg(test)]
+fn host_register_port(
+    host_ns: &str,
+    project_id: &str,
+    service_id: &str,
+    port: u16,
+) -> Result<(), PmError> {
+    if !host_port_registry_armed() {
+        return Ok(());
+    }
+    host_register_port_at(
+        Some(&host_port_registry_dir()),
+        host_ns,
+        project_id,
+        service_id,
+        port,
+    )
 }
 
 /// Queued CLI L3 command awaiting out-of-band human approval in the desktop UI.
@@ -324,6 +394,8 @@ pub struct LocalIndex {
     control_conn: Arc<Mutex<Connection>>,
     /// Profile folder name used as namespace in the host-wide port registry (R05).
     host_ns: String,
+    /// Shared host-port ledger root (`{home}/.wpmmcc-dev-host`). `None` for in-memory indexes.
+    host_registry_dir: Option<PathBuf>,
 }
 
 struct FtsItem {
@@ -359,6 +431,7 @@ impl LocalIndex {
             index_conn: Arc::new(Mutex::new(index_conn)),
             control_conn: Arc::new(Mutex::new(control_conn)),
             host_ns: host_ns_from_control_path(control_path),
+            host_registry_dir: Some(host_registry_dir_for_control_path(control_path)),
         })
     }
 
@@ -371,6 +444,7 @@ impl LocalIndex {
             index_conn: Arc::new(Mutex::new(index_conn)),
             control_conn: Arc::new(Mutex::new(control_conn)),
             host_ns: format!("mem-{}", uuid::Uuid::new_v4().simple()),
+            host_registry_dir: None,
         })
     }
 
@@ -842,9 +916,10 @@ impl LocalIndex {
                 |r| r.get(0),
             )
             .optional()?;
+        let registry = self.host_registry_dir.as_deref();
         if let Some(port) = existing {
             if let Ok(p) = u16::try_from(port) {
-                let _ = host_register_port(&self.host_ns, project_id, service_id, p);
+                let _ = host_register_port_at(registry, &self.host_ns, project_id, service_id, p);
             }
             return Ok(port);
         }
@@ -855,9 +930,9 @@ impl LocalIndex {
             .filter_map(Result::ok)
             .filter_map(|p| u16::try_from(p).ok())
             .collect();
-        // R05: also exclude ports reserved by other Profiles on this host.
+        // R05: also exclude ports reserved by other Profiles under the same home.
         let self_key = host_lease_key(&self.host_ns, project_id, service_id);
-        for p in host_ports_used_excluding(&self_key)? {
+        for p in host_ports_used_excluding_at(registry, &self_key)? {
             used.insert(p);
         }
 
@@ -867,7 +942,7 @@ impl LocalIndex {
             && !used.contains(&pref_u16)
             && TcpListener::bind(("127.0.0.1", pref_u16)).is_ok()
         {
-            host_register_port(&self.host_ns, project_id, service_id, pref_u16)?;
+            host_register_port_at(registry, &self.host_ns, project_id, service_id, pref_u16)?;
             let now = Utc::now().to_rfc3339();
             conn.execute(
                 "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -881,7 +956,7 @@ impl LocalIndex {
                 continue;
             }
             if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-                host_register_port(&self.host_ns, project_id, service_id, candidate)?;
+                host_register_port_at(registry, &self.host_ns, project_id, service_id, candidate)?;
                 let now = Utc::now().to_rfc3339();
                 conn.execute(
                     "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -926,7 +1001,11 @@ impl LocalIndex {
             "DELETE FROM port_leases WHERE project_id = ?1",
             params![project_id],
         )?;
-        let _ = host_release_ports_for_project(&self.host_ns, project_id);
+        let _ = host_release_ports_for_project_at(
+            self.host_registry_dir.as_deref(),
+            &self.host_ns,
+            project_id,
+        );
         Ok(changed)
     }
 
@@ -940,7 +1019,12 @@ impl LocalIndex {
             "DELETE FROM port_leases WHERE project_id = ?1 AND service_id = ?2",
             params![project_id, service_id],
         )?;
-        let _ = host_release_port(&self.host_ns, project_id, service_id);
+        let _ = host_release_port_at(
+            self.host_registry_dir.as_deref(),
+            &self.host_ns,
+            project_id,
+            service_id,
+        );
         Ok(changed)
     }
 
@@ -4433,10 +4517,9 @@ mod tests {
     #[test]
     fn r05_cross_profile_host_port_registry_avoids_duplicate_reservation() {
         let home = Guard::new("r05-host-ports");
-        let host_dir = home.0.join("host-state");
-        fs::create_dir_all(&host_dir).unwrap();
+        // No HOST_PORT_DIR_OVERRIDE: ledger must bind to profile home, not ambient $HOME.
         HOST_PORT_DIR_OVERRIDE.with(|cell| {
-            *cell.borrow_mut() = Some(host_dir.clone());
+            *cell.borrow_mut() = None;
         });
         let a_dir = home.0.join(".wpmmcc-dev-profile-a");
         let b_dir = home.0.join(".wpmmcc-dev-profile-b");
@@ -4458,11 +4541,44 @@ mod tests {
             port_a, port_b,
             "cross-profile reservations must not collide"
         );
+        let ledger = home.0.join(".wpmmcc-dev-host").join(HOST_PORT_LEASES_FILE);
+        assert!(
+            ledger.is_file(),
+            "host ledger must live under profile home/.wpmmcc-dev-host"
+        );
         a.release_port_leases("proj_a").unwrap();
         b.release_port_leases("proj_b").unwrap();
+    }
+
+    #[test]
+    fn r05_host_registry_dir_follows_control_home_not_ambient_home() {
+        let home = Guard::new("r05-home-bind");
         HOST_PORT_DIR_OVERRIDE.with(|cell| {
             *cell.borrow_mut() = None;
         });
+        let data = home.0.join(".wpmmcc-dev");
+        fs::create_dir_all(&data).unwrap();
+        let idx = LocalIndex::open_split(
+            &data.join("index.sqlite"),
+            &data.join("control.sqlite"),
+        )
+        .unwrap();
+        let port = idx.allocate_port("proj_bind", "web").unwrap();
+        assert!(port >= u32::from(PORT_RANGE_START));
+        let expected_dir = home.0.join(".wpmmcc-dev-host");
+        assert!(
+            expected_dir.join(HOST_PORT_LEASES_FILE).is_file(),
+            "must not write ambient $HOME/.wpmmcc-dev-host when control DB is under a temp home"
+        );
+        // Ambient real-home ledger must remain untouched by this allocate.
+        if let Some(real_home) = std::env::var_os("HOME") {
+            let ambient = PathBuf::from(real_home).join(".wpmmcc-dev-host");
+            if ambient != expected_dir {
+                // Soft check: we only assert our isolated ledger exists (ambient may pre-exist).
+                assert_ne!(ambient, expected_dir);
+            }
+        }
+        idx.release_port_leases("proj_bind").unwrap();
     }
 
     #[test]

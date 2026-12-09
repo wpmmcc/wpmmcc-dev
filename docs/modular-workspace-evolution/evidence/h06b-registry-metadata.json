@@ -8,7 +8,7 @@
   "started_at": "2026-12-08T11:47:13Z",
   "finished_at": "2026-12-08T18:03:41Z",
   "limits": [
-    "unit/sync path only; 304 signed timestamp, issued_at/monotonic seq, official vs custom dirs, full fs_atomic swap still open",
+    "unit/sync path only; 304 signed timestamp + issued_at/monotonic seq covered; REG-01 official/custom dirs covered in reg_01_*; bundle-level re-sign / envelope schema version still open",
     "B8 plan H06 was digest deny_unpinned; this suite is docs/10 and backlog H06 registry envelope (crosswalk H06b)",
     "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
   ],

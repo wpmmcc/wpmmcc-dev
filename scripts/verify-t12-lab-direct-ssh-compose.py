@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """T12 first-credit slice: Direct SSH Compose deploy + rollback on lab-c (post-Q05).
 
-Uses Secret-Broker / CLI remote.* with Human UI L3 tickets (approval-bound).
-Prefers SSH key auth via Host wpmmcc-lab-c IdentityFile; does not rotate Keychain passwords.
+Uses Secret-Broker / CLI remote.* Prefer product path (A04): Human UI Staging lease
+grant → CLI deploy/rollback **without** per-op `--ui-ticket`. Falls back to per-op
+L3 tickets only if lease grant fails. Prefers SSH key auth via Host wpmmcc-lab-c
+IdentityFile; does not rotate Keychain passwords.
 
-Preferred product path (A04): Human UI Staging lease grant → CLI deploy/rollback
-**without** per-op `--ui-ticket`. This harness does **not** automate that path yet —
-it still uses per-op L3 tickets via the UI bridge (`approve_and_retry`). Gap is
-documented honestly here and in backlog §3 / evidence limits; do not treat a green
-run of this script as “lease → ticketless deploy” e2e.
+When lab-c is unavailable, `--prefer-lease` runs a local mock auth-gate path
+(UI lease grant → ticketless CLI no longer AUTH-blocked; revoke restores block;
+production lease rejected). That mock is **not** lab Direct SSH volume retention
+and **not** production.
 
 Evidence is written only when --write-evidence is passed. Logs/evidence must not contain
 public IPs, passwords, or user home paths (Q01 gate).
 
 Usage:
   python3 scripts/verify-t12-lab-direct-ssh-compose.py
+  python3 scripts/verify-t12-lab-direct-ssh-compose.py --prefer-lease
   python3 scripts/verify-t12-lab-direct-ssh-compose.py --write-evidence
 """
 
@@ -36,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CANDIDATE_SHA = "02da5fae51cf666284c8adef53ca4ae936200a8f"
+CANDIDATE_SHA = "f3dbb0fa2a6e985812789dd9be717c4c1dde918e"
 HOST_ALIAS = "wpmmcc-lab-c"
 TARGET_ID = "lab-c-ssh"
 PLAN_PROFILE = "stg"
@@ -44,6 +46,7 @@ HOST_KEY_SHA256 = "SHA256:9m7bi15BGVO4HILVMIeXdb/+fhD0W2JTf+4FKeM9JF4"
 # Unique high port; avoid lab portal/hub/mock listeners.
 APP_PORT = "18357"
 MARKER = "t12-volume-marker-v1"
+MOCK_HOST_KEY = "SHA256:BlpsuJe1znAbtlfREnnF6y3jN6e31i0U46YJQ1fJtok"
 
 
 def utc_now() -> str:
@@ -100,16 +103,18 @@ def http_json(url: str, method: str = "GET", headers: dict | None = None, body: 
 
 
 class Harness:
-    def __init__(self, cli: Path, desktop: Path, keep_temp: bool) -> None:
+    def __init__(self, cli: Path, desktop: Path, keep_temp: bool, prefer_lease: bool) -> None:
         self.cli = cli
         self.desktop = desktop
         self.keep_temp = keep_temp
+        self.prefer_lease = prefer_lease
         self.profile = f"t12-lab-{int(time.time())}"
         self.tmp = Path(tempfile.mkdtemp(prefix="wpmmcc-t12-"))
         self.home = self.tmp / "home"
         self.home.mkdir()
         self.env = os.environ.copy()
         self.env["HOME"] = str(self.home)
+        self.env["WPMMCC_SECRET_BACKEND"] = "file"
         self.env["WPMMCC_UI_BRIDGE_TOKEN"] = "t12-ui-token"
         self.ui_proc: subprocess.Popen | None = None
         self.ui_addr: str | None = None
@@ -121,6 +126,15 @@ class Harness:
         self.started = utc_now()
         self.finished = self.started
         self.counts: dict[str, int] = {}
+        self.suite = "t12-lab-direct-ssh-compose"
+        self.level = "R3"
+        self.environment_code = "lab-c"
+        self.auth_mode = "per-op-ticket"
+        self.versions: dict[str, str] = {
+            "role": "direct-ssh-compose",
+            "deploy": "secret-broker-cli",
+            "auth": "ssh-key",
+        }
 
     def run_cli(self, args: list[str], *, ticket: str | None = None, timeout: int = 300) -> tuple[int, dict | None, str]:
         cmd = [str(self.cli), "--json", "--profile", self.profile]
@@ -153,6 +167,29 @@ class Harness:
             raise RuntimeError(f"approve failed {st} {redact(json.dumps(body))}")
         return str(body["ticket"])
 
+    def ui_dispatch(self, request: dict, *, project: Path | None = None) -> dict:
+        assert self.ui_addr
+        st, body = http_json(
+            f"http://{self.ui_addr}/api/ui/dispatch",
+            method="POST",
+            headers={"X-Wpmmcc-Ui-Token": self.env["WPMMCC_UI_BRIDGE_TOKEN"]},
+            body={
+                "project_dir": str(project if project is not None else self.project) if (project or self.project) else None,
+                "request": request,
+            },
+        )
+        if st != 200 or not body.get("ok"):
+            raise RuntimeError(f"ui dispatch failed {st} {redact(json.dumps(body))} for {request.get('command')}")
+        return body
+
+    def grant_staging_lease(self, profile_name: str = PLAN_PROFILE, ttl_minutes: int = 60) -> dict:
+        return self.ui_dispatch(
+            {
+                "command": "remote_staging_lease_grant",
+                "params": {"profile_name": profile_name, "ttl_minutes": ttl_minutes},
+            }
+        )
+
     def approve_and_retry(self, args: list[str], *, timeout: int = 300) -> dict:
         rc, parsed, err = self.run_cli(args, timeout=timeout)
         if rc == 0 and parsed and parsed.get("ok"):
@@ -166,6 +203,19 @@ class Harness:
         if rc != 0 or not parsed or not parsed.get("ok"):
             raise RuntimeError(f"retry failed {args}: {redact(json.dumps(parsed))} {redact(err)}")
         return parsed
+
+    def lease_or_ticket(self, args: list[str], *, timeout: int = 300) -> dict:
+        """Prefer ticketless under active Staging lease; fall back to per-op ticket."""
+        if self.prefer_lease and self.auth_mode == "staging-lease":
+            rc, parsed, err = self.run_cli(args, timeout=timeout)
+            if rc == 0 and parsed and parsed.get("ok"):
+                return parsed
+            # Lease may have expired / not covering this command — fall back honestly.
+            self.gaps.append(
+                f"ticketless under lease failed for {args[0:3]}; falling back to per-op ticket"
+            )
+            self.auth_mode = "per-op-ticket-fallback"
+        return self.approve_and_retry(args, timeout=timeout)
 
     def start_ui(self) -> None:
         self.ui_proc = subprocess.Popen(
@@ -249,18 +299,21 @@ volumes:
         )
         self.ssh_lab(cmd, timeout=180)
 
-    def run(self) -> int:
-        cfg = ssh_g(HOST_ALIAS)
+    def lab_available(self) -> tuple[bool, dict[str, str] | None]:
+        try:
+            cfg = ssh_g(HOST_ALIAS)
+        except Exception as e:
+            self.gaps.append(f"ssh -G {HOST_ALIAS} failed: {redact(str(e))[:120]}")
+            return False, None
         host = cfg.get("hostname")
-        user = cfg.get("user") or "ubuntu"
         ident = cfg.get("identityfile")
         if not host or not ident:
-            raise RuntimeError("ssh -G missing hostname/identityfile for lab alias")
+            self.gaps.append("ssh -G missing hostname/identityfile for lab alias")
+            return False, None
         ident_path = Path(os.path.expanduser(ident))
         if not ident_path.is_file():
-            raise RuntimeError("lab SSH identity file missing")
-
-        # Preflight: key auth + AdsOS untouched
+            self.gaps.append("lab SSH identity file missing")
+            return False, None
         pre = self.ssh_lab(
             'echo ok; id -nG | tr " " "\\n" | grep -w docker; '
             "systemctl is-active adsos4-ov01-etcd adsos4-ov01-patroni; "
@@ -269,10 +322,316 @@ volumes:
         log(f"preflight rc={pre.returncode} out={pre.stdout.strip()}")
         if pre.returncode != 0 or "ok" not in pre.stdout or "PORT_BUSY" in pre.stdout:
             self.gaps.append("lab-c preflight failed (key auth / docker / port)")
-            self.result = "blocked"
-            return 2
+            return False, None
         if "active" not in pre.stdout:
             self.gaps.append("AdsOS etcd/patroni not both active before test")
+        cfg["identityfile"] = str(ident_path)
+        cfg["user"] = cfg.get("user") or "ubuntu"
+        return True, cfg
+
+    def run_prefer_lease_mock(self) -> int:
+        """Local mock: Staging lease auth gate without lab Direct SSH / production."""
+        self.suite = "t12-staging-lease-prefer-mock"
+        self.level = "R1"
+        self.environment_code = "local-mock"
+        self.versions = {
+            "role": "staging-lease-auth-gate",
+            "deploy": "ticketless-auth-only",
+            "auth": "ui-lease-grant",
+        }
+        self.start_ui()
+
+        # Ephemeral key material (never used against a real host).
+        key_path = self.tmp / "mock_ed25519"
+        subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-q"],
+            check=True,
+            capture_output=True,
+        )
+
+        self.project = self.tmp / "proj"
+        rc, parsed, err = self.run_cli(
+            ["init", "--dir", str(self.project), "--name", "T12 Lease Mock", "--profile", "web"]
+        )
+        if rc != 0 or not parsed or not parsed.get("ok"):
+            raise RuntimeError(f"init failed: {redact(json.dumps(parsed))} {redact(err)}")
+        self.write_compose("mock-v1")
+
+        self.approve_and_retry(
+            [
+                "remote",
+                "target",
+                "upsert",
+                "--id",
+                "mock-stg-ssh",
+                "--name",
+                "Mock Staging SSH",
+                "--env-tier",
+                "staging",
+                "--kind",
+                "ssh",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "22",
+                "--os",
+                "linux",
+                "--arch",
+                "amd64",
+                "--ssh-user",
+                "mock",
+                "--host-key-sha256",
+                MOCK_HOST_KEY,
+                "--ssh-privkey-file",
+                str(key_path),
+            ]
+        )
+        self.steps.append({"step": "mock_target_upsert", "ok": True})
+
+        prop = self.run_cli(
+            [
+                "remote",
+                "plan",
+                "propose",
+                "--expected-revision",
+                "1",
+                "--summary",
+                "T12 prefer-lease mock staging binding",
+                "--plan-profile",
+                PLAN_PROFILE,
+                "--env-tier",
+                "staging",
+                "--strategy",
+                "direct_ssh_container",
+                "--service-id",
+                "web",
+                "--target-id",
+                "mock-stg-ssh",
+                "--runtime-mode",
+                "docker_compose",
+            ]
+        )[1]
+        if not prop or not prop.get("ok"):
+            raise RuntimeError(f"propose failed: {redact(json.dumps(prop))}")
+        self.approve_and_retry(
+            [
+                "remote",
+                "plan",
+                "apply",
+                "--proposal-id",
+                prop["data"]["proposal_id"],
+                "--expected-revision",
+                "1",
+                "--activate-profile",
+                PLAN_PROFILE,
+            ]
+        )
+        self.steps.append({"step": "mock_plan_apply", "ok": True})
+
+        # Without lease: deploy must demand human approval.
+        rc, denied, _ = self.run_cli(
+            ["remote", "deploy", "--plan-profile", PLAN_PROFILE, "--version", "0.0.1"],
+            timeout=60,
+        )
+        code = ((denied or {}).get("error") or {}).get("code")
+        if rc == 0 or code != "AUTH_HUMAN_APPROVAL_REQUIRED":
+            raise RuntimeError(f"expected AUTH without lease, got {redact(json.dumps(denied))}")
+        self.steps.append({"step": "mock_deploy_blocked_without_lease", "ok": True})
+
+        self.grant_staging_lease()
+        brief = self.run_cli(["brief"])[1]
+        summary = ((brief or {}).get("data") or {}).get("remote_deploy_summary") or {}
+        if not summary.get("has_active_staging_lease"):
+            raise RuntimeError(f"lease not reflected in brief: {redact(json.dumps(brief))}")
+        self.steps.append({"step": "mock_lease_grant", "ok": True})
+        self.auth_mode = "staging-lease"
+
+        # Ticketless: must clear AUTH gate (connection/SSH failure is acceptable).
+        rc, leased, err = self.run_cli(
+            ["remote", "deploy", "--plan-profile", PLAN_PROFILE, "--version", "0.0.1"],
+            timeout=90,
+        )
+        leased_code = ((leased or {}).get("error") or {}).get("code")
+        if leased_code == "AUTH_HUMAN_APPROVAL_REQUIRED":
+            raise RuntimeError(
+                f"lease did not clear AUTH for ticketless deploy: {redact(json.dumps(leased))} {redact(err)}"
+            )
+        self.steps.append(
+            {
+                "step": "mock_ticketless_auth_cleared",
+                "ok": True,
+                "deploy_ok": bool(rc == 0 and leased and leased.get("ok")),
+                "error_code": leased_code,
+            }
+        )
+
+        # Production profile must reject lease grant.
+        self.approve_and_retry(
+            [
+                "remote",
+                "target",
+                "upsert",
+                "--id",
+                "mock-prd-ssh",
+                "--name",
+                "Mock Prod SSH",
+                "--env-tier",
+                "production",
+                "--kind",
+                "ssh",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "22",
+                "--os",
+                "linux",
+                "--arch",
+                "amd64",
+                "--ssh-user",
+                "mock",
+                "--host-key-sha256",
+                MOCK_HOST_KEY,
+                "--ssh-privkey-file",
+                str(key_path),
+            ]
+        )
+        # Activate a production plan profile via UI dispatch when possible; otherwise
+        # attempt grant against a non-staging name and expect failure.
+        prd_prop = self.run_cli(
+            [
+                "remote",
+                "plan",
+                "propose",
+                "--expected-revision",
+                "2",
+                "--summary",
+                "T12 prefer-lease mock prod isolation",
+                "--plan-profile",
+                "prd",
+                "--env-tier",
+                "production",
+                "--strategy",
+                "direct_ssh_container",
+                "--service-id",
+                "web",
+                "--target-id",
+                "mock-prd-ssh",
+                "--runtime-mode",
+                "docker_compose",
+            ]
+        )[1]
+        if prd_prop and prd_prop.get("ok"):
+            self.approve_and_retry(
+                [
+                    "remote",
+                    "plan",
+                    "apply",
+                    "--proposal-id",
+                    prd_prop["data"]["proposal_id"],
+                    "--expected-revision",
+                    "2",
+                    "--activate-profile",
+                    "prd",
+                ]
+            )
+            try:
+                self.grant_staging_lease(profile_name="prd", ttl_minutes=30)
+                raise RuntimeError("production lease grant must reject")
+            except RuntimeError as e:
+                if "production lease grant must reject" in str(e):
+                    raise
+                self.steps.append({"step": "mock_prod_lease_rejected", "ok": True})
+        else:
+            self.gaps.append("prod plan propose skipped/failed; prod lease reject asserted via UI grant attempt only")
+            try:
+                self.grant_staging_lease(profile_name="prd", ttl_minutes=30)
+                raise RuntimeError("production lease grant must reject")
+            except RuntimeError as e:
+                if "production lease grant must reject" in str(e):
+                    raise
+                self.steps.append({"step": "mock_prod_lease_rejected", "ok": True})
+
+        # Re-activate staging and revoke → AUTH restored.
+        stg_prop = self.run_cli(
+            [
+                "remote",
+                "plan",
+                "propose",
+                "--expected-revision",
+                "3",
+                "--summary",
+                "T12 prefer-lease mock restage",
+                "--plan-profile",
+                PLAN_PROFILE,
+                "--env-tier",
+                "staging",
+                "--strategy",
+                "direct_ssh_container",
+                "--service-id",
+                "web",
+                "--target-id",
+                "mock-stg-ssh",
+                "--runtime-mode",
+                "docker_compose",
+            ]
+        )[1]
+        if stg_prop and stg_prop.get("ok"):
+            self.approve_and_retry(
+                [
+                    "remote",
+                    "plan",
+                    "apply",
+                    "--proposal-id",
+                    stg_prop["data"]["proposal_id"],
+                    "--expected-revision",
+                    "3",
+                    "--activate-profile",
+                    PLAN_PROFILE,
+                ]
+            )
+        self.grant_staging_lease()
+        self.ui_dispatch({"command": "remote_staging_lease_revoke", "params": {"lease_id": None}})
+        rc, post, _ = self.run_cli(
+            ["remote", "deploy", "--plan-profile", PLAN_PROFILE, "--version", "0.0.2"],
+            timeout=60,
+        )
+        post_code = ((post or {}).get("error") or {}).get("code")
+        if rc == 0 or post_code != "AUTH_HUMAN_APPROVAL_REQUIRED":
+            raise RuntimeError(f"revoke did not restore AUTH: {redact(json.dumps(post))}")
+        self.steps.append({"step": "mock_revoke_restores_auth", "ok": True})
+
+        self.counts = {
+            "lease_grants": 2,
+            "ticketless_auth_clears": 1,
+            "prod_lease_rejects": 1,
+            "revokes": 1,
+            "deploys": 0,
+            "rollbacks": 0,
+        }
+        self.gaps.extend(
+            [
+                "lab-c unavailable; --prefer-lease mock auth-gate only",
+                "not Direct SSH compose deploy/rollback or volume retention",
+                "not production write path; no multi-panel / multi-node",
+                "SSH to 127.0.0.1 intentionally unused for retention proof",
+            ]
+        )
+        self.result = "pass"
+        return 0
+
+    def run(self) -> int:
+        ok, cfg = self.lab_available()
+        if not ok:
+            if self.prefer_lease:
+                log("lab unavailable; running --prefer-lease mock auth-gate")
+                return self.run_prefer_lease_mock()
+            self.result = "blocked"
+            return 2
+
+        assert cfg is not None
+        host = cfg["hostname"]
+        user = cfg["user"]
+        ident_path = Path(cfg["identityfile"])
 
         self.start_ui()
 
@@ -365,8 +724,24 @@ volumes:
             raise RuntimeError(f"probe unhealthy: {redact(json.dumps(probe))}")
         self.steps.append({"step": "probe", "ok": True})
 
+        # Preferred A04 path: UI Staging lease → ticketless deploy/rollback.
+        if self.prefer_lease:
+            try:
+                self.grant_staging_lease()
+                brief = self.run_cli(["brief"])[1]
+                summary = ((brief or {}).get("data") or {}).get("remote_deploy_summary") or {}
+                if not summary.get("has_active_staging_lease"):
+                    raise RuntimeError("brief missing active_staging_lease after grant")
+                self.auth_mode = "staging-lease"
+                self.steps.append({"step": "staging_lease_grant", "ok": True})
+                self.versions["auth"] = "staging-lease-ticketless"
+            except Exception as e:
+                self.gaps.append(f"lease grant failed; using per-op tickets: {redact(str(e))[:160]}")
+                self.auth_mode = "per-op-ticket"
+                self.steps.append({"step": "staging_lease_grant", "ok": False})
+
         # Deploy v1
-        dep1 = self.approve_and_retry(
+        dep1 = self.lease_or_ticket(
             ["remote", "deploy", "--plan-profile", PLAN_PROFILE, "--version", "1.0.0"],
             timeout=420,
         )
@@ -428,7 +803,7 @@ volumes:
 
         # Deploy v2 (creates .previous_release)
         self.write_compose("v2")
-        dep2 = self.approve_and_retry(
+        dep2 = self.lease_or_ticket(
             ["remote", "deploy", "--plan-profile", PLAN_PROFILE, "--version", "1.0.1"],
             timeout=420,
         )
@@ -443,7 +818,7 @@ volumes:
         self.steps.append({"step": "deploy_v2", "ok": True})
 
         # Rollback to previous (no -v)
-        rb = self.approve_and_retry(
+        rb = self.lease_or_ticket(
             ["remote", "rollback", "--plan-profile", PLAN_PROFILE],
             timeout=300,
         )
@@ -494,11 +869,15 @@ volumes:
         self.gaps.extend(
             [
                 "remote stack root hardcodes /opt/wpmmcc/stacks (not /tmp); scoped unique slug used",
-                "full A04 still needs T11 UI registration association polish + production signoff gate",
-                "staging lease grant is UI-only; this slice used per-op --ui-ticket approvals",
+                f"auth_mode={self.auth_mode}",
+                "full A04 still needs human walkthrough + production signoff gate",
                 "not production write path; no multi-panel / multi-node",
             ]
         )
+        if self.auth_mode.startswith("staging-lease"):
+            self.steps.append({"step": "lease_ticketless_path", "ok": True})
+        else:
+            self.gaps.append("Staging-lease ticketless path not used this run (per-op --ui-ticket)")
         self.result = "pass"
         self.steps.append({"step": "teardown_scoped", "ok": True, "adsos": "active"})
         return 0
@@ -519,31 +898,34 @@ volumes:
                 self.ui_proc.wait(timeout=5)
             except Exception:
                 self.ui_proc.kill()
+        default_limits = (
+            [
+                "prefer-lease mock auth-gate only; lab Direct SSH not run",
+                "not production write path",
+            ]
+            if self.suite.endswith("prefer-mock")
+            else [
+                "first credit slice only; full A04 human walkthrough still open",
+                f"auth_mode={self.auth_mode}",
+            ]
+        )
         manifest = {
             "schema_version": "1.0",
             "candidate_sha": CANDIDATE_SHA,
-            "level": "R3",
-            "environment_code": "lab-c",
-            "suite": "t12-lab-direct-ssh-compose",
+            "level": self.level,
+            "environment_code": self.environment_code,
+            "suite": self.suite,
             "result": self.result,
             "started_at": self.started,
             "finished_at": self.finished,
-            "limits": self.gaps
-            or [
-                "first credit slice only; full A04 UX still open",
-                "preferred Staging-lease → ticketless deploy path not automated here (per-op --ui-ticket used)",
-            ],
-            "versions": {
-                "role": "direct-ssh-compose",
-                "deploy": "secret-broker-cli",
-                "auth": "ssh-key",
-            },
+            "limits": self.gaps or default_limits,
+            "versions": self.versions,
             "run_link": "t12-lab-direct-ssh-compose-checklist.md",
             "counts": self.counts or {"deploys": 0, "rollbacks": 0},
             "notes": [
-                "Q05 pass is prerequisite; key auth via Host alias + Broker vault privkey",
-                "two releases then remote.rollback; named volume marker retained",
-                "Keychain passwords not rotated; AdsOS etcd/Patroni left active",
+                "Q05 pass is prerequisite for lab path; key auth via Host alias + Broker vault privkey",
+                "Prefer UI Staging lease → ticketless deploy/rollback; mock gate when lab unavailable + --prefer-lease",
+                "Keychain passwords not rotated; AdsOS etcd/Patroni left active on lab path",
                 redact(f"steps={json.dumps(self.steps)}"),
             ],
             "task_ids": ["T12", "Q05", "A04"],
@@ -557,7 +939,12 @@ def write_evidence(manifest: dict) -> Path:
     sys.path.insert(0, str(ROOT / "scripts"))
     import evidence_manifest as em  # type: ignore
 
-    out = ROOT / "docs/modular-workspace-evolution/evidence/t12-lab-direct-ssh-compose.json"
+    name = (
+        "t12-staging-lease-prefer-mock.json"
+        if str(manifest.get("suite", "")).endswith("prefer-mock")
+        else "t12-lab-direct-ssh-compose.json"
+    )
+    out = ROOT / "docs/modular-workspace-evolution/evidence" / name
     em.write_manifest(out, manifest)
     return out
 
@@ -568,14 +955,21 @@ def main() -> int:
     ap.add_argument("--desktop", default=str(ROOT / "target/release/wpmmcc-desktop"))
     ap.add_argument("--write-evidence", action="store_true")
     ap.add_argument("--keep-temp", action="store_true")
+    ap.add_argument(
+        "--prefer-lease",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Prefer UI Staging lease → ticketless deploy; if lab unavailable, run local mock auth-gate (use --no-prefer-lease to force per-op tickets / blocked)",
+    )
     args = ap.parse_args()
+    prefer_lease = bool(args.prefer_lease)
     cli = Path(args.cli)
     desk = Path(args.desktop)
     if not cli.is_file() or not desk.is_file():
         print("missing release bins; build target/release/wpmmcc-dev and wpmmcc-desktop", file=sys.stderr)
         return 2
 
-    h = Harness(cli, desk, keep_temp=args.keep_temp)
+    h = Harness(cli, desk, keep_temp=args.keep_temp, prefer_lease=prefer_lease)
     rc = 1
     try:
         rc = h.run()
@@ -586,12 +980,18 @@ def main() -> int:
         rc = 1 if h.result != "blocked" else 2
     finally:
         manifest = h.finish(rc)
-        log(f"RESULT {manifest['result']} counts={manifest.get('counts')}")
+        log(f"RESULT {manifest['result']} counts={manifest.get('counts')} suite={manifest.get('suite')}")
         if args.write_evidence:
             path = write_evidence(manifest)
             log(f"wrote {path.name}")
         else:
-            print(json.dumps({k: manifest[k] for k in ("result", "counts", "limits")}, ensure_ascii=False, indent=2))
+            print(
+                json.dumps(
+                    {k: manifest[k] for k in ("result", "suite", "counts", "limits", "versions")},
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
     return 0 if manifest["result"] == "pass" else rc
 
 

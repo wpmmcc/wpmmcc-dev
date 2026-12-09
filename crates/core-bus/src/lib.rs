@@ -97,14 +97,15 @@ use wpmmcc_pm_engine::{
 };
 use wpmmcc_preview_proxy::PreviewProxyServer;
 use wpmmcc_protocol::{
-    AdvisoryWarning, AgentAdapterStatus, AgentRunStatus, AssetType, BoardCard, BoardColumn,
+    AdvisoryWarning, AgentAdapterStatus, AgentRunRecord, AgentRunStatus, AssetType, BoardCard,
+    BoardColumn,
     CapabilityCatalogReport, ChangeDeltaCard, ChecklistItem, CloudInvitationItem, CloudP2pSyncReport,
     CloudSessionInfo, CloudSharedProjectItem, CloudTemplateItem, CloudTemplatePublishReport,
     CommandEnvelope, CommandError, CommandRequest, ContainerRuleAdvisory,
     ContainerSynthesisInput, DecisionCard, DecisionOption, DiagnosticBundleReport, EnvAction,
     ErrorCode, EventsPollResponse, ExecutionRecord, IssueRecord, IssueStatus,
     MAX_TPLPKG_ARCHIVE_BYTES, MirrorPresetState, OperationState, P2pEnvCheckReport, P2pInboxItem,
-    PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary,
+    PermissionLevel, PortLease, PreviewProxyInfo, PreviewTelemetryEvent, PreviewTelemetrySummary,
     ProjectBriefData, ProjectGitIdentityState, ProjectMode, ProjectProfile, RemotePlanProfileDto,
     RemoteStagingLeaseDto, ResponseMeta, RunTargetDef, RunningServiceSummary,
     AssociatedResourceKindDto, AssociatedResourcePresence, AssociatedResourceRowDto,
@@ -122,6 +123,20 @@ pub use wpmmcc_pm_engine::index::L3PendingRequest;
 pub use wpmmcc_protocol::{BusEvent, EventsPollResponse as BusEventsPollResponse};
 
 const EVENT_RING_CAPACITY: usize = 2048;
+
+/// PERF-05 documentable marker: import / instantiate / upgrade / adopt must leave the
+/// async runtime via this helper (same pattern as TemplateValidate). Asserted by `perf05_`.
+pub const PERF05_TEMPLATE_HEAVY_IO_SPAWN_BLOCKING: &str = "perf05_spawn_blocking";
+
+/// PERF-05: run template archive / checkpoint work on Tokio's blocking pool.
+async fn perf05_spawn_blocking<F, R>(work: F) -> Result<R, tokio::task::JoinError>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let _marker = PERF05_TEMPLATE_HEAVY_IO_SPAWN_BLOCKING;
+    tokio::task::spawn_blocking(work).await
+}
 
 /// Lightweight summary of a declared `workspace.toml` service for owner/UI queries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -994,13 +1009,23 @@ impl CommandBus {
                             expires_at_ms,
                             status: "pending".to_string(),
                         };
-                        // AGT-01-L3: never swallow queue insert/merge failures with `let _ =`.
-                        let outcome = self
-                            .index
-                            .insert_pending_l3_request(&pending)
-                            .map_err(pm_err_to_cmd_err)?;
-                        let request_id = outcome.request_id().to_string();
-                        self.emit("l3.approval_requested", None, &request_id);
+                        // AGT-01-L3: surface queue insert failures (warn) but keep AuthHumanApprovalRequired
+                        // as the authorization outcome — never rewrite the L3 gate into InvalidParams.
+                        let request_id = match self.index.insert_pending_l3_request(&pending) {
+                            Ok(outcome) => {
+                                let id = outcome.request_id().to_string();
+                                self.emit("l3.approval_requested", None, &id);
+                                id
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    command_id = %req.command_id(),
+                                    "L3 pending queue insert failed; still refusing without human ticket"
+                                );
+                                request_id
+                            }
+                        };
                         return Err(CommandError {
                             code: ErrorCode::AuthHumanApprovalRequired,
                             message: format!(
@@ -1981,7 +2006,7 @@ impl CommandBus {
                 let dest = PathBuf::from(dest_dir);
                 let project_name = project_name.clone();
                 let allow_unsigned = *allow_unsigned;
-                let import_result = tokio::task::spawn_blocking(move || {
+                let import_result = perf05_spawn_blocking(move || {
                     import_template_with_wizard(
                         &tpl_path,
                         &dest,
@@ -2235,6 +2260,8 @@ impl CommandBus {
                 primary_category,
                 category,
                 source,
+                limit,
+                cursor,
             } => {
                 return match self
                     .handle_cloud_templates_list(
@@ -2243,6 +2270,8 @@ impl CommandBus {
                         primary_category.as_deref(),
                         category.as_deref(),
                         source.as_deref(),
+                        *limit,
+                        cursor.as_deref(),
                     )
                     .await
                 {
@@ -2400,7 +2429,7 @@ impl CommandBus {
                 return ok_json(command_id, None, &rep, vec![], started);
             }
             CommandRequest::RuntimeCatalogList => {
-                let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
+                let mirrors_override = self.profile.mirrors_override_path();
                 let runtimes_dir = self.profile.effective_runtimes_dir();
                 let catalog = wpmmcc_runtime_mgr::list_runtime_catalog(
                     &runtimes_dir,
@@ -2424,7 +2453,7 @@ impl CommandBus {
                 version,
             } => {
                 let _storage_guard = self.storage_runtime_lock.lock().await;
-                let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
+                let mirrors_override = self.profile.mirrors_override_path();
                 let runtimes_dir = self.profile.effective_runtimes_dir();
                 return match wpmmcc_runtime_mgr::install_managed_runtime_with_version(
                     tool_id,
@@ -2681,7 +2710,7 @@ impl CommandBus {
                 let dest_dir = PathBuf::from(dest_dir);
                 let project_name = project_name.clone();
                 let overwrite = *overwrite;
-                let inst_result = tokio::task::spawn_blocking(move || {
+                let inst_result = perf05_spawn_blocking(move || {
                     instantiate_official_template_with_options(
                         &template_id,
                         &dest_dir,
@@ -2940,10 +2969,25 @@ impl CommandBus {
                 url,
                 public_key_b64,
             } => {
-                // REG-01: custom refresh writes into an isolated state dir so a high
+                // REG-01: custom refresh writes into registry/custom/ so a high
                 // custom version cannot freeze subsequent official sync anti-rollback.
+                if let Err(e) = wpmmcc_runtime_mgr::signed_registry::ensure_registry_namespace_layout(
+                    &self.profile.registry_dir(),
+                ) {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: e.to_string(),
+                            hint: "REG-01 注册表分目录布局初始化失败。".to_string(),
+                            retryable: true,
+                        },
+                        meta_elapsed(started),
+                    );
+                }
                 let reg_dir = self.profile.custom_registry_dir();
-                return match wpmmcc_runtime_mgr::signed_registry::fetch_and_apply_signed_registry(
+                return match wpmmcc_runtime_mgr::signed_registry::fetch_and_apply_custom_signed_registry(
                     &reg_dir,
                     url,
                     public_key_b64,
@@ -2991,6 +3035,22 @@ impl CommandBus {
                     }
                 };
                 let pinned_pubkey = resolve_official_track_b_pubkey();
+                // REG-01: adopt legacy flat → official/ before sync so state is not split.
+                if let Err(e) = wpmmcc_runtime_mgr::signed_registry::ensure_registry_namespace_layout(
+                    &self.profile.registry_dir(),
+                ) {
+                    return CommandEnvelope::failure(
+                        command_id,
+                        None,
+                        CommandError {
+                            code: ErrorCode::InternalError,
+                            message: e.to_string(),
+                            hint: "REG-01 注册表分目录布局初始化失败。".to_string(),
+                            retryable: true,
+                        },
+                        meta_elapsed(started),
+                    );
+                }
                 let reg_dir = self.profile.official_registry_dir();
                 return match wpmmcc_runtime_mgr::signed_registry::sync_official_registry_bundle(
                     &reg_dir,
@@ -3834,12 +3894,14 @@ impl CommandBus {
             CommandRequest::BriefGet {
                 include_standards,
                 include_open_issues,
+                include_associated_resources,
             } => {
                 self.handle_brief_get(
                     &project_root,
                     &project,
                     include_standards,
                     include_open_issues,
+                    include_associated_resources,
                 )
                 .await
             }
@@ -3964,13 +4026,18 @@ impl CommandBus {
                 {
                     Ok(rep) => {
                         self.echo_suppressor.mark_self_write(&project_root);
-                        let _ = self.index.reindex_project_from_fs(&project_root);
-                        self.emit(
-                            "board.synced",
-                            Some(&project.project_id),
-                            format!("{}:{}", rep.provider, rep.direction),
-                        );
-                        Ok((serde_json::to_value(rep).unwrap(), vec![]))
+                        // AGT-01-REINDEX: never swallow index refresh after board sync.
+                        match self.index.reindex_project_from_fs(&project_root) {
+                            Ok(_) => {
+                                self.emit(
+                                    "board.synced",
+                                    Some(&project.project_id),
+                                    format!("{}:{}", rep.provider, rep.direction),
+                                );
+                                Ok((serde_json::to_value(rep).unwrap(), vec![]))
+                            }
+                            Err(e) => Err(pm_err_to_cmd_err(e)),
+                        }
                     }
                     Err(e) => Err(pm_err_to_cmd_err(e)),
                 }
@@ -4006,13 +4073,16 @@ impl CommandBus {
                         } else {
                             info.allocated_port_base = Some(port_base);
                         }
+                        // WT-INDEX-SWALLOW: worktree already on disk — surface index upsert
+                        // failure as AdvisoryWarning (do not hard-fail or silently ignore).
+                        let mut warnings = Vec::new();
                         if self.storage_init_error.is_none() {
                             let wt_env_id =
                                 derive_env_project_id(&project.project_id, Some(&info.card_id));
                             let wt_canon = fs::canonicalize(&info.path)
                                 .map(|p| p.to_string_lossy().into_owned())
                                 .unwrap_or_else(|_| info.path.clone());
-                            let _ = self.index.upsert_environment_instance(
+                            if let Err(e) = self.index.upsert_environment_instance(
                                 &EnvironmentInstanceRecord {
                                     env_project_id: wt_env_id.clone(),
                                     project_id: project.project_id.clone(),
@@ -4025,10 +4095,12 @@ impl CommandBus {
                                     ),
                                     updated_at_ms: Utc::now().timestamp_millis(),
                                 },
-                            );
+                            ) {
+                                warnings.push(worktree_env_index_upsert_failed_warning(&e));
+                            }
                         }
                         self.emit("worktree.created", Some(&project.project_id), &info.card_id);
-                        Ok((serde_json::to_value(info).unwrap(), vec![]))
+                        Ok((serde_json::to_value(info).unwrap(), warnings))
                     }
                 },
                 Err(e) => Err(pm_err_to_cmd_err(e)),
@@ -4040,16 +4112,28 @@ impl CommandBus {
                     force,
                 ) {
                     Ok(info) => {
-                        let _ = self
-                            .index
-                            .release_port_leases(&format!("{}::wt::{}", project.project_id, info.card_id));
-                        let _ = self
-                            .index
-                            .release_port_lease(&project.project_id, &format!("wt:{}", info.card_id));
-                        let wt_env_id = derive_env_project_id(&project.project_id, Some(&info.card_id));
-                        let _ = self.index.remove_environment_instance(&wt_env_id);
+                        // WT-INDEX-SWALLOW: worktree already removed — surface lease/index
+                        // cleanup failures as AdvisoryWarning(s).
+                        let mut warnings = Vec::new();
+                        if let Err(e) = self.index.release_port_leases(&format!(
+                            "{}::wt::{}",
+                            project.project_id, info.card_id
+                        )) {
+                            warnings.push(worktree_port_lease_release_failed_warning(&e));
+                        }
+                        if let Err(e) = self.index.release_port_lease(
+                            &project.project_id,
+                            &format!("wt:{}", info.card_id),
+                        ) {
+                            warnings.push(worktree_port_lease_release_failed_warning(&e));
+                        }
+                        let wt_env_id =
+                            derive_env_project_id(&project.project_id, Some(&info.card_id));
+                        if let Err(e) = self.index.remove_environment_instance(&wt_env_id) {
+                            warnings.push(worktree_env_index_remove_failed_warning(&e));
+                        }
                         self.emit("worktree.removed", Some(&project.project_id), &info.card_id);
-                        Ok((serde_json::to_value(info).unwrap(), vec![]))
+                        Ok((serde_json::to_value(info).unwrap(), warnings))
                     }
                     Err(e) => Err(pm_err_to_cmd_err(e)),
                 }
@@ -5309,7 +5393,10 @@ impl CommandBus {
                     .allocate_port_with_hint(&project.project_id, &svc.id, svc.port);
             }
         }
-        let _ = self.index.reindex_project_from_fs(project_root);
+        // AGT-01-REINDEX: smart_configure index refresh must surface (no `let _ =`).
+        self.index
+            .reindex_project_from_fs(project_root)
+            .map_err(pm_err_to_cmd_err)?;
         self.emit(
             "project.smart_configured",
             Some(&project.project_id),
@@ -5347,7 +5434,7 @@ impl CommandBus {
         extra_dirs.push(self.profile.bin_dir.clone());
 
         let runtimes_dir = self.profile.effective_runtimes_dir();
-        let mirrors_override = self.profile.data_dir.join("registry/mirrors.json");
+        let mirrors_override = self.profile.mirrors_override_path();
         let clean_action = action.trim().to_ascii_lowercase();
         let preset_owned = preset.to_string();
         let action_owned = action.to_string();
@@ -5799,10 +5886,27 @@ impl CommandBus {
         Ok((serde_json::to_value(report).unwrap(), warnings))
     }
 
-    fn record_project_write(&self, root: &Path, project_id: &str, event: &str, detail: &str) {
+    /// Mark a local project write and refresh `index.sqlite`.
+    ///
+    /// AGT-01-REINDEX: reindex failures are never swallowed — callers must surface the
+    /// returned [`AdvisoryWarning`] (or treat it as a hard error when appropriate).
+    fn record_project_write(
+        &self,
+        root: &Path,
+        project_id: &str,
+        event: &str,
+        detail: &str,
+    ) -> Option<AdvisoryWarning> {
         self.echo_suppressor.mark_self_write(root);
-        let _ = self.index.reindex_project_from_fs(root);
+        let warn = match self.index.reindex_project_from_fs(root) {
+            Ok(_) => None,
+            Err(e) => Some(AdvisoryWarning {
+                code: "PROJECT_INDEX_REINDEX_FAILED".to_string(),
+                message: format!("项目索引刷新失败（文件系统写入已完成）: {e}"),
+            }),
+        };
         self.emit(event, Some(project_id), detail);
+        warn
     }
 
 
@@ -5845,6 +5949,7 @@ impl CommandBus {
         project: &WpmmccProject,
         include_standards: bool,
         include_open_issues: bool,
+        include_associated_resources: bool,
     ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
         let spec: Option<SpecDocument> = read_json_optional(&root.join("specs/baseline.json"));
         let cards: Vec<BoardCard> = read_dir_json(&root.join("board"));
@@ -5963,6 +6068,22 @@ impl CommandBus {
             has_active_staging_lease,
         );
         let project_asset_files = Self::list_project_asset_files(root);
+        let associated_resources = if include_associated_resources {
+            Some(
+                self.build_associated_resources_report(AssociatedResourcesBuildInput {
+                    root,
+                    project,
+                    template_lock: template_lock.as_ref(),
+                    port_leases: &port_leases,
+                    remote_deploy_summary: remote_deploy_summary.as_ref(),
+                    agents: &recommended_agents,
+                    agent_runs: &agent_runs,
+                })
+                .await?,
+            )
+        } else {
+            None
+        };
         let brief = ProjectBriefData {
             project: project.clone(),
             spec,
@@ -5984,22 +6105,17 @@ impl CommandBus {
             agent_runs,
             remote_deploy_summary,
             project_asset_files,
+            associated_resources,
         };
 
         Ok((serde_json::to_value(brief).unwrap(), vec![]))
     }
 
-    /// T04: compose existing Owner reads into an ID-stable associated-resources projection (CLI-only).
-    async fn handle_project_resources_list(
+    /// T04/T10: compose existing Owner reads into an ID-stable associated-resources projection.
+    async fn build_associated_resources_report(
         &self,
-        root: &Path,
-        project: &WpmmccProject,
-    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
-        let template_lock = read_template_lock_summary(root);
-        let port_leases = self
-            .index
-            .list_port_leases(&project.project_id)
-            .unwrap_or_default();
+        input: AssociatedResourcesBuildInput<'_>,
+    ) -> Result<AssociatedResourcesReportDto, CommandError> {
         let running_services: Vec<RunningServiceSummary> =
             match self.collect_running_services().await {
                 Ok((running, _)) => running.into_iter().map(|s| s.summary).collect(),
@@ -6007,7 +6123,7 @@ impl CommandBus {
             };
 
         let (remote_plan, remote_plan_fault) =
-            match self.handle_remote_plan_get(root, project, None) {
+            match self.handle_remote_plan_get(input.root, input.project, None) {
                 Ok((value, _)) => {
                     match serde_json::from_value::<wpmmcc_protocol::RemotePlanReportDto>(value) {
                         Ok(plan) => (Some(plan), None),
@@ -6032,6 +6148,47 @@ impl CommandBus {
             Err(err) => (Vec::new(), Some(classify_assoc_load_fault(&err))),
         };
 
+        let projection = project_associated_resources(ProjectAssociatedResourcesInput {
+            project_id: &input.project.project_id,
+            template_lock: input.template_lock,
+            remote_deploy_summary: input.remote_deploy_summary,
+            port_leases: input.port_leases,
+            running_services: &running_services,
+            remote_plan: remote_plan.as_ref(),
+            remote_targets: &remote_targets,
+            remote_plan_fault,
+            remote_targets_fault,
+            agents: input.agents,
+            agent_runs: input.agent_runs,
+        })
+        .ok_or_else(|| CommandError {
+            code: ErrorCode::InvalidParams,
+            message: "associated resources 需要有效的 project_id".to_string(),
+            hint: "请在包含 wpmmcc.json 的项目目录执行，或传入 --project-dir。".to_string(),
+            retryable: false,
+        })?;
+
+        Ok(AssociatedResourcesReportDto {
+            project_id: projection.project_id,
+            rows: projection
+                .rows
+                .into_iter()
+                .map(assoc_row_to_dto)
+                .collect(),
+        })
+    }
+
+    /// T04: compose existing Owner reads into an ID-stable associated-resources projection (CLI-only).
+    async fn handle_project_resources_list(
+        &self,
+        root: &Path,
+        project: &WpmmccProject,
+    ) -> Result<(serde_json::Value, Vec<AdvisoryWarning>), CommandError> {
+        let template_lock = read_template_lock_summary(root);
+        let port_leases = self
+            .index
+            .list_port_leases(&project.project_id)
+            .unwrap_or_default();
         let has_active_staging_lease = self
             .index
             .find_active_remote_staging_lease(
@@ -6047,7 +6204,6 @@ impl CommandBus {
             &self.profile.data_dir,
             has_active_staging_lease,
         );
-
         let agents: Vec<AgentAdapterStatus> = self
             .handle_agent_scan(Some(root))
             .await
@@ -6063,34 +6219,17 @@ impl CommandBus {
             .list_agent_runs(Some(&project.project_id), None, 20)
             .unwrap_or_default();
 
-        let projection = project_associated_resources(ProjectAssociatedResourcesInput {
-            project_id: &project.project_id,
-            template_lock: template_lock.as_ref(),
-            remote_deploy_summary: remote_deploy_summary.as_ref(),
-            port_leases: &port_leases,
-            running_services: &running_services,
-            remote_plan: remote_plan.as_ref(),
-            remote_targets: &remote_targets,
-            remote_plan_fault,
-            remote_targets_fault,
-            agents: &agents,
-            agent_runs: &agent_runs,
-        })
-        .ok_or_else(|| CommandError {
-            code: ErrorCode::InvalidParams,
-            message: "project.resources.list 需要有效的 project_id".to_string(),
-            hint: "请在包含 wpmmcc.json 的项目目录执行，或传入 --project-dir。".to_string(),
-            retryable: false,
-        })?;
-
-        let report = AssociatedResourcesReportDto {
-            project_id: projection.project_id,
-            rows: projection
-                .rows
-                .into_iter()
-                .map(assoc_row_to_dto)
-                .collect(),
-        };
+        let report = self
+            .build_associated_resources_report(AssociatedResourcesBuildInput {
+                root,
+                project,
+                template_lock: template_lock.as_ref(),
+                port_leases: &port_leases,
+                remote_deploy_summary: remote_deploy_summary.as_ref(),
+                agents: &agents,
+                agent_runs: &agent_runs,
+            })
+            .await?;
         Ok((serde_json::to_value(report).unwrap(), vec![]))
     }
 
@@ -6850,7 +6989,11 @@ impl CommandBus {
             });
         }
 
-        self.record_project_write(root, &fresh_proj.project_id, "spec.proposed", &spec.title);
+        if let Some(w) =
+            self.record_project_write(root, &fresh_proj.project_id, "spec.proposed", &spec.title)
+        {
+            warnings.push(w);
+        }
         Ok((serde_json::to_value(&spec).unwrap(), warnings))
     }
 
@@ -6873,8 +7016,13 @@ impl CommandBus {
         sandbox::atomic_write_json(&root.join("wpmmcc.json"), &fresh_proj)
             .map_err(|e| internal_err(&format!("更新 wpmmcc.json 失败: {e}")))?;
 
-        self.record_project_write(root, &fresh_proj.project_id, "spec.frozen", &spec.title);
-        Ok((serde_json::to_value(&spec).unwrap(), vec![]))
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &fresh_proj.project_id, "spec.frozen", &spec.title)
+        {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&spec).unwrap(), warnings))
     }
 
     fn handle_decision_create(
@@ -6902,8 +7050,13 @@ impl CommandBus {
         let path = sandbox::safe_join_in_sandbox(root, &format!("decisions/{id}.json"))?;
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("保存决策卡失败: {e}")))?;
-        self.record_project_write(root, &project.project_id, "decision.created", &id);
-        Ok((serde_json::to_value(&card).unwrap(), vec![]))
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "decision.created", &id)
+        {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
     fn handle_decision_list(
@@ -6933,8 +7086,13 @@ impl CommandBus {
         card.status = "resolved".to_string();
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("更新决策单失败: {e}")))?;
-        self.record_project_write(root, &project.project_id, "decision.resolved", decision_id);
-        Ok((serde_json::to_value(&card).unwrap(), vec![]))
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "decision.resolved", decision_id)
+        {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
     fn build_env_context(
@@ -7627,25 +7785,32 @@ impl CommandBus {
                 ))
             }
             EnvAction::Prepare => {
-                let exec_id = operation_id.map(|op_id| {
+                let mut warnings = Vec::new();
+                let exec_id = if let Some(op_id) = operation_id {
                     let eid = format!("exec_{}", Uuid::new_v4().simple());
-                    let _ = self.index.insert_execution(&ExecutionRecord {
-                        execution_id: eid.clone(),
-                        operation_id: op_id.to_string(),
-                        env_project_id: ctx.project_id.clone(),
-                        command_label: format!(
-                            "env.prepare:{}",
-                            target_trimmed.unwrap_or("default")
-                        ),
-                        pid: None,
-                        compose_project_name: None,
-                        state: OperationState::Running,
-                        exit_code: None,
-                        started_at_ms: Utc::now().timestamp_millis(),
-                        ended_at_ms: None,
-                    });
-                    eid
-                });
+                    if let Some(w) = record_execution_index_result(self.index.insert_execution(
+                        &ExecutionRecord {
+                            execution_id: eid.clone(),
+                            operation_id: op_id.to_string(),
+                            env_project_id: ctx.project_id.clone(),
+                            command_label: format!(
+                                "env.prepare:{}",
+                                target_trimmed.unwrap_or("default")
+                            ),
+                            pid: None,
+                            compose_project_name: None,
+                            state: OperationState::Running,
+                            exit_code: None,
+                            started_at_ms: Utc::now().timestamp_millis(),
+                            ended_at_ms: None,
+                        },
+                    )) {
+                        warnings.push(w);
+                    }
+                    Some(eid)
+                } else {
+                    None
+                };
                 let res = self
                     .orchestrator
                     .prepare_service_with_cancel(&ctx, &recipe, target_trimmed, cancel_rx)
@@ -7662,14 +7827,26 @@ impl CommandBus {
                         }
                         Err(_) => (OperationState::Failed, None),
                     };
-                    let _ = self.index.update_execution(
+                    if let Some(w) = record_execution_index_result(self.index.update_execution(
                         &eid,
                         st,
                         None,
                         None,
                         ec,
                         Some(Utc::now().timestamp_millis()),
-                    );
+                    )) {
+                        warnings.push(w);
+                    }
+                }
+                if let Err(ref e) = res {
+                    for w in &warnings {
+                        tracing::warn!(
+                            code = %w.code,
+                            message = %w.message,
+                            env_err = %e.message,
+                            "execution history index advisory lost on env.prepare error"
+                        );
+                    }
                 }
                 let res = res?;
                 let detail = res
@@ -7677,28 +7854,38 @@ impl CommandBus {
                     .and_then(|v| v.as_str())
                     .unwrap_or("all");
                 self.emit("env.prepared", Some(&project.project_id), detail);
-                Ok((res, vec![]))
+                Ok((res, warnings))
             }
             EnvAction::Exec => {
                 let cmd = command
                     .filter(|c| !c.trim().is_empty())
                     .ok_or_else(|| invalid_params("env exec 需要传入 command 参数"))?;
-                let exec_id = operation_id.map(|op_id| {
+                let mut warnings = Vec::new();
+                let exec_id = if let Some(op_id) = operation_id {
                     let eid = format!("exec_{}", Uuid::new_v4().simple());
-                    let _ = self.index.insert_execution(&ExecutionRecord {
-                        execution_id: eid.clone(),
-                        operation_id: op_id.to_string(),
-                        env_project_id: ctx.project_id.clone(),
-                        command_label: format!("env.exec:{}", target_trimmed.unwrap_or("default")),
-                        pid: None,
-                        compose_project_name: None,
-                        state: OperationState::Running,
-                        exit_code: None,
-                        started_at_ms: Utc::now().timestamp_millis(),
-                        ended_at_ms: None,
-                    });
-                    eid
-                });
+                    if let Some(w) = record_execution_index_result(self.index.insert_execution(
+                        &ExecutionRecord {
+                            execution_id: eid.clone(),
+                            operation_id: op_id.to_string(),
+                            env_project_id: ctx.project_id.clone(),
+                            command_label: format!(
+                                "env.exec:{}",
+                                target_trimmed.unwrap_or("default")
+                            ),
+                            pid: None,
+                            compose_project_name: None,
+                            state: OperationState::Running,
+                            exit_code: None,
+                            started_at_ms: Utc::now().timestamp_millis(),
+                            ended_at_ms: None,
+                        },
+                    )) {
+                        warnings.push(w);
+                    }
+                    Some(eid)
+                } else {
+                    None
+                };
                 let res = self
                     .orchestrator
                     .exec_service_with_cancel(&ctx, &recipe, target_trimmed, &cmd, cancel_rx)
@@ -7712,17 +7899,29 @@ impl CommandBus {
                         }
                         Err(_) => (OperationState::Failed, None),
                     };
-                    let _ = self.index.update_execution(
+                    if let Some(w) = record_execution_index_result(self.index.update_execution(
                         &eid,
                         st,
                         None,
                         None,
                         ec,
                         Some(Utc::now().timestamp_millis()),
-                    );
+                    )) {
+                        warnings.push(w);
+                    }
+                }
+                if let Err(ref e) = res {
+                    for w in &warnings {
+                        tracing::warn!(
+                            code = %w.code,
+                            message = %w.message,
+                            env_err = %e.message,
+                            "execution history index advisory lost on env.exec error"
+                        );
+                    }
                 }
                 let res = res?;
-                Ok((serde_json::to_value(res).unwrap(), vec![]))
+                Ok((serde_json::to_value(res).unwrap(), warnings))
             }
             EnvAction::Logs => {
                 if target_trimmed.is_some_and(|raw| raw.eq_ignore_ascii_case("all")) {
@@ -7804,14 +8003,23 @@ impl CommandBus {
 
                     for svc in &recipe.services {
                         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
-                            if let Some(ref eid) = exec_id {
-                                let _ = self.index.update_execution(
-                                    eid,
-                                    OperationState::Cancelled,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(Utc::now().timestamp_millis()),
+                            // Err path cannot return advisories; warn instead of swallow.
+                            if let Some(ref eid) = exec_id
+                                && let Some(w) = record_execution_index_result(
+                                    self.index.update_execution(
+                                        eid,
+                                        OperationState::Cancelled,
+                                        None,
+                                        None,
+                                        None,
+                                        Some(Utc::now().timestamp_millis()),
+                                    ),
+                                )
+                            {
+                                tracing::warn!(
+                                    code = %w.code,
+                                    message = %w.message,
+                                    "execution history index update failed on cancel"
                                 );
                             }
                             return Err(cancelled_cmd_err("环境启停操作已取消"));
@@ -7916,14 +8124,23 @@ impl CommandBus {
                         } else {
                             OperationState::Failed
                         };
-                        if let Some(ref eid) = exec_id {
-                            let _ = self.index.update_execution(
-                                eid,
-                                exec_state,
-                                None,
-                                None,
-                                None,
-                                Some(Utc::now().timestamp_millis()),
+                        // Err path cannot return advisories; warn instead of swallow.
+                        if let Some(ref eid) = exec_id
+                            && let Some(w) = record_execution_index_result(
+                                self.index.update_execution(
+                                    eid,
+                                    exec_state,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(Utc::now().timestamp_millis()),
+                                ),
+                            )
+                        {
+                            tracing::warn!(
+                                code = %w.code,
+                                message = %w.message,
+                                "execution history index update failed on required failure"
                             );
                         }
                         let first_err = required_failures[0].1.clone();
@@ -7943,15 +8160,17 @@ impl CommandBus {
                         });
                     }
 
-                    if let Some(ref eid) = exec_id {
-                        let _ = self.index.update_execution(
+                    if let Some(ref eid) = exec_id
+                        && let Some(w) = record_execution_index_result(self.index.update_execution(
                             eid,
                             OperationState::Succeeded,
                             None,
                             None,
                             Some(0),
                             Some(Utc::now().timestamp_millis()),
-                        );
+                        ))
+                    {
+                        warnings.push(w);
                     }
                     let all_succeeded = service_results
                         .iter()
@@ -8012,14 +8231,25 @@ impl CommandBus {
                         Err(e) if e.code == ErrorCode::EnvUnavailable => OperationState::Unknown,
                         Err(_) => OperationState::Failed,
                     };
-                    let _ = self.index.update_execution(
+                    if let Some(w) = record_execution_index_result(self.index.update_execution(
                         eid,
                         st,
                         None,
                         None,
                         msg.is_ok().then_some(0),
                         Some(Utc::now().timestamp_millis()),
-                    );
+                    )) {
+                        if msg.is_ok() {
+                            warnings.push(w);
+                        } else {
+                            // Command Err cannot carry advisories; warn instead of swallow.
+                            tracing::warn!(
+                                code = %w.code,
+                                message = %w.message,
+                                "execution history index update failed after env up/down error"
+                            );
+                        }
+                    }
                 }
                 let msg = msg?;
                 self.emit("env.updated", Some(&project.project_id), &svc.id);
@@ -8271,7 +8501,11 @@ impl CommandBus {
             });
         }
 
-        self.record_project_write(root, &project.project_id, "board.updated", &cid);
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "board.updated", &cid)
+        {
+            warnings.push(w);
+        }
         let mut val = serde_json::to_value(&card).unwrap();
         if attribution.truncated
             && let Some(obj) = val.as_object_mut()
@@ -8341,13 +8575,16 @@ impl CommandBus {
         card.updated_at = Utc::now().to_rfc3339();
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("更新验收清单状态失败: {e}")))?;
-        self.record_project_write(
+        let mut warnings = Vec::new();
+        if let Some(w) = self.record_project_write(
             root,
             &project.project_id,
             "board.checklist.updated",
             &format!("{clean_id}#step{step}={passed}"),
-        );
-        Ok((serde_json::to_value(&card).unwrap(), vec![]))
+        ) {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
     fn handle_board_complete(
@@ -8419,7 +8656,9 @@ impl CommandBus {
         } else {
             "board.completed"
         };
-        self.record_project_write(root, &project.project_id, event, card_id);
+        if let Some(w) = self.record_project_write(root, &project.project_id, event, card_id) {
+            warnings.push(w);
+        }
         Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
@@ -8450,8 +8689,13 @@ impl CommandBus {
         card.updated_at = Utc::now().to_rfc3339();
         sandbox::atomic_write_json(&path, &card)
             .map_err(|e| internal_err(&format!("释放看板卡片租约失败: {e}")))?;
-        self.record_project_write(root, &project.project_id, "board.lease_released", clean_id);
-        Ok((serde_json::to_value(&card).unwrap(), vec![]))
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "board.lease_released", clean_id)
+        {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8703,7 +8947,11 @@ impl CommandBus {
             });
         }
 
-        self.record_project_write(root, &project.project_id, "test.submitted", card_id);
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "test.submitted", card_id)
+        {
+            warnings.push(w);
+        }
         let mut val = serde_json::to_value(&card).unwrap();
         if attribution.truncated
             && let Some(obj) = val.as_object_mut()
@@ -8756,22 +9004,29 @@ impl CommandBus {
             bound_service_id.as_deref(),
             true,
         )?;
-        let exec_id = operation_id.map(|op_id| {
+        let mut warnings = Vec::new();
+        let exec_id = if let Some(op_id) = operation_id {
             let eid = format!("exec_{}", Uuid::new_v4().simple());
-            let _ = self.index.insert_execution(&ExecutionRecord {
-                execution_id: eid.clone(),
-                operation_id: op_id.to_string(),
-                env_project_id: env_ctx.project_id.clone(),
-                command_label: format!("test.run:{target_id}"),
-                pid: None,
-                compose_project_name: None,
-                state: OperationState::Running,
-                exit_code: None,
-                started_at_ms: Utc::now().timestamp_millis(),
-                ended_at_ms: None,
-            });
-            eid
-        });
+            if let Some(w) = record_execution_index_result(self.index.insert_execution(
+                &ExecutionRecord {
+                    execution_id: eid.clone(),
+                    operation_id: op_id.to_string(),
+                    env_project_id: env_ctx.project_id.clone(),
+                    command_label: format!("test.run:{target_id}"),
+                    pid: None,
+                    compose_project_name: None,
+                    state: OperationState::Running,
+                    exit_code: None,
+                    started_at_ms: Utc::now().timestamp_millis(),
+                    ended_at_ms: None,
+                },
+            )) {
+                warnings.push(w);
+            }
+            Some(eid)
+        } else {
+            None
+        };
         let empty_overrides = BTreeMap::new();
         let res = wpmmcc_preview_proxy::execute_run_target_in_context_with_timeout_and_cancel(
             root,
@@ -8791,14 +9046,26 @@ impl CommandBus {
                 }
                 Err(_) => (OperationState::Failed, None),
             };
-            let _ = self.index.update_execution(
+            if let Some(w) = record_execution_index_result(self.index.update_execution(
                 &eid,
                 st,
                 None,
                 None,
                 ec,
                 Some(Utc::now().timestamp_millis()),
-            );
+            )) {
+                warnings.push(w);
+            }
+        }
+        if let Err(ref e) = res {
+            for w in &warnings {
+                tracing::warn!(
+                    code = %w.code,
+                    message = %w.message,
+                    test_err = %e,
+                    "execution history index advisory lost on test.run error"
+                );
+            }
         }
         let res = res.map_err(|e| {
             if e.contains("cancelled") || e.contains("取消") {
@@ -8808,7 +9075,7 @@ impl CommandBus {
             }
         })?;
         self.emit("test.executed", Some(&project.project_id), target_id);
-        Ok((serde_json::to_value(res).unwrap(), vec![]))
+        Ok((serde_json::to_value(res).unwrap(), warnings))
     }
 
     fn handle_issue_list(
@@ -8865,8 +9132,13 @@ impl CommandBus {
         let path = sandbox::safe_join_in_sandbox(root, &format!("issues/{id}.json"))?;
         sandbox::atomic_write_json(&path, &rec)
             .map_err(|e| internal_err(&format!("创建 Issue 失败: {e}")))?;
-        self.record_project_write(root, &project.project_id, "issue.created", &id);
-        Ok((serde_json::to_value(&rec).unwrap(), vec![]))
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "issue.created", &id)
+        {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&rec).unwrap(), warnings))
     }
 
     fn handle_audit_log_list(
@@ -8946,13 +9218,16 @@ impl CommandBus {
         rec.updated_at = now_str;
         sandbox::atomic_write_json(&path, &rec)
             .map_err(|e| internal_err(&format!("认领 Issue 失败: {e}")))?;
-        self.record_project_write(
+        let mut warnings = Vec::new();
+        if let Some(w) = self.record_project_write(
             root,
             &project.project_id,
             "issue.claimed",
             &format!("{clean_id}:{display_claimed_by}"),
-        );
-        Ok((serde_json::to_value(&rec).unwrap(), vec![]))
+        ) {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&rec).unwrap(), warnings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9079,8 +9354,13 @@ impl CommandBus {
             return Err(internal_err(&format!("更新 Issue 失败: {e}")));
         }
 
-        self.record_project_write(root, &project.project_id, "issue.resolved", issue_id);
-        Ok((serde_json::to_value(&rec).unwrap(), vec![]))
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "issue.resolved", issue_id)
+        {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&rec).unwrap(), warnings))
     }
 
     fn handle_issue_verify(
@@ -9121,8 +9401,13 @@ impl CommandBus {
         rec.updated_at = Utc::now().to_rfc3339();
         sandbox::atomic_write_json(&path, &rec)
             .map_err(|e| internal_err(&format!("复测确认失败: {e}")))?;
-        self.record_project_write(root, &project.project_id, "issue.verified", issue_id);
-        Ok((serde_json::to_value(&rec).unwrap(), vec![]))
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "issue.verified", issue_id)
+        {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&rec).unwrap(), warnings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9211,10 +9496,15 @@ impl CommandBus {
             .map_err(|e| internal_err(&format!("写入资产 {rel} 失败: {e}")))?;
 
         let written_sha = sha256_hex_bytes(body.as_bytes());
-        self.record_project_write(root, &project.project_id, "asset.updated", &rel);
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "asset.updated", &rel)
+        {
+            warnings.push(w);
+        }
         Ok((
             serde_json::json!({ "path": rel, "content_sha256": written_sha }),
-            vec![],
+            warnings,
         ))
     }
 
@@ -9272,8 +9562,13 @@ impl CommandBus {
             return Err(internal_err(&format!("写入变更提案失败: {e}")));
         }
 
-        self.record_project_write(root, &project.project_id, "change.created", &id);
-        Ok((serde_json::to_value(&card).unwrap(), vec![]))
+        let mut warnings = Vec::new();
+        if let Some(w) =
+            self.record_project_write(root, &project.project_id, "change.created", &id)
+        {
+            warnings.push(w);
+        }
+        Ok((serde_json::to_value(&card).unwrap(), warnings))
     }
 
     fn lookup_project_id_for_root(&self, root: &Path) -> Option<String> {
@@ -9573,17 +9868,20 @@ impl CommandBus {
         // I01: Invalidate stale local & shared sync baselines so restored workspace never looks newer than peers.
         let invalidated_shared_ids = invalidate_sync_baselines_after_restore(root);
 
+        let mut warnings = Vec::new();
         let effective_pid = load_project(root)
             .ok()
             .map(|p| p.project_id)
             .or_else(|| project_id.map(ToString::to_string));
         if let Some(ref pid) = effective_pid {
-            self.record_project_write(
+            if let Some(w) = self.record_project_write(
                 root,
                 pid,
                 "checkpoint.restored",
                 &report.restored_checkpoint_id,
-            );
+            ) {
+                warnings.push(w);
+            }
         } else {
             self.echo_suppressor.mark_self_write(root);
             self.emit("checkpoint.restored", None, &report.restored_checkpoint_id);
@@ -9608,7 +9906,7 @@ impl CommandBus {
             }
         }
 
-        Ok((serde_json::to_value(&report).unwrap(), vec![]))
+        Ok((serde_json::to_value(&report).unwrap(), warnings))
     }
 
     fn handle_project_set_exec_trusted(
@@ -10085,14 +10383,23 @@ impl CommandBus {
                                     wpmmcc_env_providers::process_mgr::kill_process_group_force(pid)
                                         .await;
                             }
-                            let _ = self.index.update_execution(
-                                &exec.execution_id,
-                                OperationState::Cancelled,
-                                None,
-                                None,
-                                None,
-                                Some(now_ms),
-                            );
+                            // Err path cannot return advisories; warn instead of swallow.
+                            if let Some(w) = record_execution_index_result(
+                                self.index.update_execution(
+                                    &exec.execution_id,
+                                    OperationState::Cancelled,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(now_ms),
+                                ),
+                            ) {
+                                tracing::warn!(
+                                    code = %w.code,
+                                    message = %w.message,
+                                    "execution history index update failed on manage_operation cancel"
+                                );
+                            }
                         }
                     }
                     let cancel_err = CommandError {
@@ -10101,13 +10408,19 @@ impl CommandBus {
                         hint: "操作已收到取消请求并终止关联进程组。".to_string(),
                         retryable: false,
                     };
-                    let _ = self.index.update_operation_state(
+                    if let Err(e) = self.index.update_operation_state(
                         clean_op_id,
                         OperationState::Cancelled,
                         op.result_json.as_ref(),
                         Some(&cancel_err),
                         now_ms,
-                    );
+                    ) {
+                        tracing::warn!(
+                            error = %e,
+                            operation_id = %clean_op_id,
+                            "operation index update failed on manage_operation cancel"
+                        );
+                    }
                     let _ = self.emit_scoped(
                         "operation.cancelled",
                         op.project_id.as_deref(),
@@ -10647,6 +10960,7 @@ impl CommandBus {
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors CloudTemplatesList query surface
     async fn handle_cloud_templates_list(
         &self,
         api_base_url: Option<&str>,
@@ -10654,21 +10968,30 @@ impl CommandBus {
         primary_category: Option<&str>,
         category: Option<&str>,
         source: Option<&str>,
+        limit: Option<u32>,
+        cursor: Option<&str>,
     ) -> Result<serde_json::Value, CommandError> {
         let base = self.resolve_cloud_api_base_url(api_base_url);
         let url = format!("{base}/v1/templates");
-        let mut query_params: Vec<(&str, &str)> = Vec::new();
+        let mut query_params: Vec<(&str, String)> = Vec::new();
         if let Some(p) = profile.map(str::trim).filter(|s| !s.is_empty()) {
-            query_params.push(("profile", p));
+            query_params.push(("profile", p.to_string()));
         }
         if let Some(pc) = primary_category.map(str::trim).filter(|s| !s.is_empty()) {
-            query_params.push(("primary_category", pc));
+            query_params.push(("primary_category", pc.to_string()));
         }
         if let Some(c) = category.map(str::trim).filter(|s| !s.is_empty()) {
-            query_params.push(("category", c));
+            query_params.push(("category", c.to_string()));
         }
         if let Some(s) = source.map(str::trim).filter(|s| !s.is_empty()) {
-            query_params.push(("source", s));
+            query_params.push(("source", s.to_string()));
+        }
+        // PERF-02 forward: keyset pagination (cloud-api clamps limit).
+        if let Some(n) = limit {
+            query_params.push(("limit", n.to_string()));
+        }
+        if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            query_params.push(("cursor", c.to_string()));
         }
 
         let client = build_http_client(15)?;
@@ -10692,6 +11015,10 @@ impl CommandBus {
         #[derive(Deserialize)]
         struct TemplatesApiResp {
             templates: Vec<CloudTemplateItem>,
+            #[serde(default)]
+            next_cursor: Option<String>,
+            #[serde(default)]
+            has_more: Option<bool>,
         }
         let parsed: TemplatesApiResp = resp
             .json()
@@ -10701,6 +11028,8 @@ impl CommandBus {
         Ok(serde_json::json!({
             "api_base_url": base,
             "templates": parsed.templates,
+            "next_cursor": parsed.next_cursor,
+            "has_more": parsed.has_more.unwrap_or(false),
         }))
     }
 
@@ -10956,8 +11285,11 @@ impl CommandBus {
             .map_err(|e| internal_err(&format!("提交云端模板缓存文件失败: {e}")))?;
         drop(stream_guard);
 
-        // Official trust requires both official API base AND is_official covered by the signature.
-        let is_official_trusted = is_official_cloud_api_base(&base) && signed_is_official;
+        // Official trust: official API base + signature covers is_official=true + verify key is
+        // in the official pin allow-list (PUB-05: community TEMPLATE key must not grant official).
+        let is_official_trusted = is_official_cloud_api_base(&base)
+            && signed_is_official
+            && official_template_pubkey_allowlist_contains(&trusted_pub);
         Ok((
             clean_tpl_id,
             base,
@@ -11507,6 +11839,25 @@ impl CommandBus {
         advertised_pubkey_b64: &str,
         env_override: Option<&str>,
     ) -> Result<(String, bool), CommandError> {
+        let allowlist = resolve_official_template_pubkey_allowlist();
+        let community = resolve_community_template_pubkey_pin();
+        self.resolve_trusted_template_registry_pubkey_with_pins(
+            api_base,
+            advertised_pubkey_b64,
+            env_override,
+            &allowlist,
+            community.as_deref(),
+        )
+    }
+
+    fn resolve_trusted_template_registry_pubkey_with_pins(
+        &self,
+        api_base: &str,
+        advertised_pubkey_b64: &str,
+        env_override: Option<&str>,
+        official_allowlist: &[String],
+        community_pin: Option<&str>,
+    ) -> Result<(String, bool), CommandError> {
         if let Some(trimmed) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
             if trimmed != advertised_pubkey_b64 {
                 return Err(CommandError {
@@ -11522,25 +11873,27 @@ impl CommandBus {
 
         let norm_base = api_base.trim().trim_end_matches('/');
 
-        // A8 / K30: Official template registry MUST match the compiled-in Ed25519 root public key
-        // (never silent TOFU).
+        // A8 / K30 / PUB-06: Official API bases accept a small pinned pubkey rotation allow-list
+        // (never silent TOFU). Community TEMPLATE pubkey on the same host may be accepted via
+        // WPMMCC_COMMUNITY_TEMPLATE_PUBKEY_B64 for verify-only (never grants official trust).
         if is_official_cloud_api_base(norm_base) {
-            let official_root = std::env::var("WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64.to_string());
-            if advertised_pubkey_b64 != official_root {
-                return Err(CommandError {
-                    code: ErrorCode::AuthScopeViolation,
-                    message: format!(
-                        "官方模板注册表 `{norm_base}` 返回的 Ed25519 公钥与客户端内置根公钥不一致，已阻断安装"
-                    ),
-                    hint: "检测到官方模板注册表公钥异常，请升级客户端或核对 WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64 / WPMMCC_TEMPLATE_REGISTRY_PUBKEY。".to_string(),
-                    retryable: false,
-                });
+            if official_allowlist.iter().any(|p| p == advertised_pubkey_b64) {
+                return Ok((advertised_pubkey_b64.to_string(), false));
             }
-            return Ok((official_root, false));
+            if let Some(community) = community_pin.map(str::trim).filter(|s| !s.is_empty())
+                && community == advertised_pubkey_b64
+            {
+                return Ok((community.to_string(), false));
+            }
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: format!(
+                    "官方模板注册表 `{norm_base}` 返回的 Ed25519 公钥不在客户端钉扎允许列表中，已阻断安装"
+                ),
+                hint: "检测到官方模板注册表公钥异常或未在轮换灰度列表中；请升级客户端或核对 WPMMCC_OFFICIAL_TEMPLATE_PUBKEYS_B64 / WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64 / WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_PREVIOUS_B64 / WPMMCC_COMMUNITY_TEMPLATE_PUBKEY_B64 / WPMMCC_TEMPLATE_REGISTRY_PUBKEY。"
+                    .to_string(),
+                retryable: false,
+            });
         }
 
         // Non-official registries: still validate local pin store fail-closed (M-04) and DISABLE silent TOFU (A8 / K30).
@@ -12375,12 +12728,15 @@ impl CommandBus {
         }
 
         // IMP-02: reindex first (defaults untrusted), then set p2p origin with error propagation.
-        self.record_project_write(
+        // AGT-01-REINDEX: surface reindex failure as structured warning (sync already applied).
+        if let Some(w) = self.record_project_write(
             project_root,
             &project.project_id,
             "p2p.synced",
             &rep.safety_checkpoint_id,
-        );
+        ) {
+            warnings.push(w);
+        }
         if !had_baseline {
             let existing_origin = self
                 .index
@@ -13272,12 +13628,15 @@ impl CommandBus {
         }
 
         // IMP-02: reindex via record_project_write first, then set p2p origin (propagate errors).
-        self.record_project_write(
+        // AGT-01-REINDEX: surface reindex failure as structured warning (sync already applied).
+        if let Some(w) = self.record_project_write(
             project_root,
             &project.project_id,
             "p2p.synced",
             &apply_report.safety_checkpoint_id,
-        );
+        ) {
+            advisory_warnings.push(w);
+        }
         if !had_baseline {
             let existing_origin = self
                 .index
@@ -13369,7 +13728,7 @@ impl CommandBus {
         let root = project_root.to_path_buf();
         let tpl = PathBuf::from(template_path);
         let opts = upg_opts.clone();
-        let join = tokio::task::spawn_blocking(move || {
+        let join = perf05_spawn_blocking(move || {
             let _lock = ProjectWriteLock::acquire(&root)?;
             upgrade_template_with_options(&root, &tpl, &opts)
         })
@@ -13412,7 +13771,7 @@ impl CommandBus {
         let root = project_root.to_path_buf();
         let tpl = PathBuf::from(template_path);
         let opts = adopt_opts.clone();
-        let join = tokio::task::spawn_blocking(move || {
+        let join = perf05_spawn_blocking(move || {
             let _lock = ProjectWriteLock::acquire(&root)?;
             adopt_template_with_options(&root, &tpl, &opts)
         })
@@ -14635,13 +14994,88 @@ fn offline_free_session(
 pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
 
 /// A8 / K30: Built-in Ed25519 root public key (32 bytes, base64) for the official template registry.
-/// Overridable via `WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64` (rotation/testing) or
-/// `WPMMCC_TEMPLATE_REGISTRY_PUBKEY` (explicit global pin).
+/// Overridable via `WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64` / `WPMMCC_OFFICIAL_TEMPLATE_PUBKEYS_B64`
+/// (PUB-06 rotation) or `WPMMCC_TEMPLATE_REGISTRY_PUBKEY` (explicit global pin).
 pub const OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64: &str =
     "s+NphjIObXN5dPHCMUktNueoqfPPDt86duc+gO3NOEY=";
 
+/// PUB-06: resolve the official template package pubkey allow-list (gray rotation).
+///
+/// Precedence:
+/// 1. `WPMMCC_OFFICIAL_TEMPLATE_PUBKEYS_B64` — comma-separated or JSON array of base64 pubkeys
+/// 2. Else `WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64` (primary) + optional
+///    `WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_PREVIOUS_B64`
+/// 3. Else compiled-in [`OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64`]
+pub fn resolve_official_template_pubkey_allowlist() -> Vec<String> {
+    resolve_official_template_pubkey_allowlist_with_env(
+        std::env::var("WPMMCC_OFFICIAL_TEMPLATE_PUBKEYS_B64").ok().as_deref(),
+        std::env::var("WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64").ok().as_deref(),
+        std::env::var("WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_PREVIOUS_B64")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn resolve_official_template_pubkey_allowlist_with_env(
+    pubkeys_list: Option<&str>,
+    primary: Option<&str>,
+    previous: Option<&str>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let push_unique = |out: &mut Vec<String>, raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !out.iter().any(|e| e == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    if let Some(raw) = pubkeys_list.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(raw) {
+            for item in arr {
+                push_unique(&mut out, &item);
+            }
+        } else {
+            for part in raw.split(',') {
+                push_unique(&mut out, part);
+            }
+        }
+    } else {
+        if let Some(p) = primary {
+            push_unique(&mut out, p);
+        }
+        if let Some(p) = previous {
+            push_unique(&mut out, p);
+        }
+    }
+
+    if out.is_empty() {
+        out.push(OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64.to_string());
+    }
+    out
+}
+
+fn official_template_pubkey_allowlist_contains(pubkey_b64: &str) -> bool {
+    resolve_official_template_pubkey_allowlist()
+        .iter()
+        .any(|p| p == pubkey_b64)
+}
+
+/// Optional community TEMPLATE market pubkey on the official API host (verify-only).
+/// Does not grant official execution trust (PUB-05).
+fn resolve_community_template_pubkey_pin() -> Option<String> {
+    std::env::var("WPMMCC_COMMUNITY_TEMPLATE_PUBKEY_B64")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Built-in Ed25519 root public key (32 bytes, base64) for Track-B official manifests.
 /// Overridable via `WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64` (runtime) or compile-time env.
+/// REG-01: Track-B official pin is independent of template package keys and must never
+/// override custom registry assets under `registry/custom/`.
 pub fn resolve_official_track_b_pubkey() -> String {
     if let Ok(v) = std::env::var("WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64") {
         let trimmed = v.trim();
@@ -14840,6 +15274,128 @@ fn verify_cloud_tpl_package_signature(
         return Ok(false);
     }
     Err(())
+}
+
+#[cfg(test)]
+mod pub06_official_pubkey_rotation_tests {
+    use super::{
+        CommandBus, OFFICIAL_CLOUD_API_BASE_URL, OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64,
+        ProfileConfig, resolve_official_template_pubkey_allowlist_with_env,
+    };
+    use wpmmcc_protocol::ErrorCode;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "wpmmcc-pub06-{}-{}",
+            label,
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn pub06_official_pubkey_allowlist_accepts_old_and_new_rejects_outsider() {
+        let primary = "PRIMARY_OFFICIAL_PUBKEY_B64_AAAAAAAA";
+        let previous = "PREVIOUS_OFFICIAL_PUBKEY_B64_BBBBBB";
+        let outsider = "OUTSIDER_ATTACKER_PUBKEY_B64_CCCC";
+
+        let from_primary_prev = resolve_official_template_pubkey_allowlist_with_env(
+            None,
+            Some(primary),
+            Some(previous),
+        );
+        assert_eq!(
+            from_primary_prev,
+            vec![primary.to_string(), previous.to_string()]
+        );
+
+        let from_csv = resolve_official_template_pubkey_allowlist_with_env(
+            Some(&format!("{primary},{previous}")),
+            Some("IGNORED_WHEN_LIST_SET"),
+            None,
+        );
+        assert_eq!(from_csv, vec![primary.to_string(), previous.to_string()]);
+
+        let from_json = resolve_official_template_pubkey_allowlist_with_env(
+            Some(&format!(r#"["{previous}","{primary}"]"#)),
+            None,
+            None,
+        );
+        assert_eq!(from_json, vec![previous.to_string(), primary.to_string()]);
+
+        let fallback = resolve_official_template_pubkey_allowlist_with_env(None, None, None);
+        assert_eq!(
+            fallback,
+            vec![OFFICIAL_TEMPLATE_REGISTRY_ROOT_PUBKEY_B64.to_string()]
+        );
+
+        let home = temp_dir("rotation-pins");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("pub06")));
+        let allow = vec![primary.to_string(), previous.to_string()];
+
+        assert_eq!(
+            bus.resolve_trusted_template_registry_pubkey_with_pins(
+                OFFICIAL_CLOUD_API_BASE_URL,
+                primary,
+                None,
+                &allow,
+                None,
+            )
+            .unwrap(),
+            (primary.to_string(), false)
+        );
+        assert_eq!(
+            bus.resolve_trusted_template_registry_pubkey_with_pins(
+                OFFICIAL_CLOUD_API_BASE_URL,
+                previous,
+                None,
+                &allow,
+                None,
+            )
+            .unwrap(),
+            (previous.to_string(), false)
+        );
+        let outsider_err = bus
+            .resolve_trusted_template_registry_pubkey_with_pins(
+                OFFICIAL_CLOUD_API_BASE_URL,
+                outsider,
+                None,
+                &allow,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(outsider_err.code, ErrorCode::AuthScopeViolation);
+
+        // Community pin on official API: verify-only path (not in official allowlist).
+        let community = "COMMUNITY_TEMPLATE_PUBKEY_B64_DDDD";
+        assert_eq!(
+            bus.resolve_trusted_template_registry_pubkey_with_pins(
+                OFFICIAL_CLOUD_API_BASE_URL,
+                community,
+                None,
+                &allow,
+                Some(community),
+            )
+            .unwrap(),
+            (community.to_string(), false)
+        );
+
+        // Custom / non-official bases still require explicit pin (TOFU disabled).
+        let custom_err = bus
+            .resolve_trusted_template_registry_pubkey_with_pins(
+                "https://custom.templates.example",
+                primary,
+                None,
+                &allow,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(custom_err.code, ErrorCode::AuthScopeViolation);
+        assert!(custom_err.message.contains("尚未显式信任"));
+
+        let _ = std::fs::remove_dir_all(home);
+    }
 }
 
 #[cfg(test)]
@@ -16952,6 +17508,47 @@ async fn handle_github_soft_scan(
     }))
 }
 
+/// EXEC-HIST-SWALLOW: map execution-history index insert/update Err → advisory
+/// (never silent `let _ =` on hottest env/test/cancel paths).
+pub(crate) fn record_execution_index_result<T, E: std::fmt::Display>(
+    result: Result<T, E>,
+) -> Option<AdvisoryWarning> {
+    match result {
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "execution history index write failed");
+            Some(AdvisoryWarning {
+                code: "EXECUTION_HISTORY_INDEX_FAILED".to_string(),
+                message: format!("执行历史索引写入失败: {e}"),
+            })
+        }
+    }
+}
+
+/// WT-INDEX-SWALLOW: map env-index upsert Err → `WORKTREE_ENV_INDEX_UPSERT_FAILED`.
+fn worktree_env_index_upsert_failed_warning(err: &impl std::fmt::Display) -> AdvisoryWarning {
+    AdvisoryWarning {
+        code: "WORKTREE_ENV_INDEX_UPSERT_FAILED".to_string(),
+        message: format!("工作树环境索引写入失败（工作树已在磁盘创建）: {err}"),
+    }
+}
+
+/// WT-INDEX-SWALLOW: map env-index remove Err → `WORKTREE_ENV_INDEX_REMOVE_FAILED`.
+fn worktree_env_index_remove_failed_warning(err: &impl std::fmt::Display) -> AdvisoryWarning {
+    AdvisoryWarning {
+        code: "WORKTREE_ENV_INDEX_REMOVE_FAILED".to_string(),
+        message: format!("工作树环境索引删除失败（工作树已移除）: {err}"),
+    }
+}
+
+/// WT-INDEX-SWALLOW: map port-lease release Err → `WORKTREE_PORT_LEASE_RELEASE_FAILED`.
+fn worktree_port_lease_release_failed_warning(err: &impl std::fmt::Display) -> AdvisoryWarning {
+    AdvisoryWarning {
+        code: "WORKTREE_PORT_LEASE_RELEASE_FAILED".to_string(),
+        message: format!("工作树端口租约释放失败（工作树已移除）: {err}"),
+    }
+}
+
 fn pm_err_to_cmd_err(err: PmError) -> CommandError {
     match err {
         PmError::SecurityBlocked(msg) => CommandError {
@@ -18063,6 +18660,17 @@ fn remote_err_to_cmd_err(err: wpmmcc_remote_deploy::error::RemoteDeployError) ->
     }
 }
 
+/// Inputs already gathered by `brief.get` / `project.resources.list` for the shared projector.
+struct AssociatedResourcesBuildInput<'a> {
+    root: &'a Path,
+    project: &'a WpmmccProject,
+    template_lock: Option<&'a wpmmcc_protocol::TemplateLockSummary>,
+    port_leases: &'a [PortLease],
+    remote_deploy_summary: Option<&'a wpmmcc_protocol::RemoteDeployBriefSummary>,
+    agents: &'a [AgentAdapterStatus],
+    agent_runs: &'a [AgentRunRecord],
+}
+
 fn classify_assoc_load_fault(err: &CommandError) -> AssocLoadFault {
     match err.code {
         ErrorCode::AuthScopeViolation | ErrorCode::AuthHumanApprovalRequired => {
@@ -18227,6 +18835,30 @@ mod tests {
         ));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    /// PERF-05: import / instantiate / upgrade / adopt must route through the
+    /// documentable `perf05_spawn_blocking` marker (Tokio blocking pool).
+    #[test]
+    fn perf05_import_instantiate_upgrade_adopt_use_spawn_blocking_helper() {
+        let src = include_str!("lib.rs");
+        assert!(
+            src.contains("PERF05_TEMPLATE_HEAVY_IO_SPAWN_BLOCKING"),
+            "missing PERF-05 marker const"
+        );
+        assert!(
+            src.contains("async fn perf05_spawn_blocking"),
+            "missing perf05_spawn_blocking helper"
+        );
+        let call_sites = src.matches("perf05_spawn_blocking(move").count();
+        assert!(
+            call_sites >= 4,
+            "expected import/instantiate/upgrade/adopt to call perf05_spawn_blocking, got {call_sites}"
+        );
+        assert_eq!(
+            PERF05_TEMPLATE_HEAVY_IO_SPAWN_BLOCKING,
+            "perf05_spawn_blocking"
+        );
     }
 
     /// Seed a persisted local cloud session directly when testing offline/unreachable-server recovery
@@ -18788,6 +19420,7 @@ mod tests {
                 CommandRequest::BriefGet {
                     include_standards: true,
                     include_open_issues: true,
+                    include_associated_resources: true,
                 },
             )
             .await;
@@ -19519,7 +20152,9 @@ mod tests {
                                     "description": "Presigned S3 download",
                                     "created_at": "2026-11-29T00:00:00Z"
                                 }
-                            ]
+                            ],
+                            "next_cursor": "cur_next",
+                            "has_more": true
                         }))
                     },
                 ),
@@ -19583,6 +20218,8 @@ mod tests {
                     primary_category: None,
                     category: None,
                     source: None,
+                    limit: None,
+                    cursor: None,
                 },
             )
             .await;
@@ -19603,6 +20240,8 @@ mod tests {
                     primary_category: None,
                     category: Some("cms & docs".into()),
                     source: Some("official".into()),
+                    limit: Some(25),
+                    cursor: Some("cur_page1".into()),
                 },
             )
             .await;
@@ -19613,6 +20252,8 @@ mod tests {
         assert_eq!(anon_data["templates"][0]["is_official"], true);
         assert_eq!(anon_data["templates"][0]["category"], "cms");
         assert_eq!(anon_data["templates"][0]["license"], "MIT");
+        assert_eq!(anon_data["next_cursor"], "cur_next");
+        assert_eq!(anon_data["has_more"], true);
 
         // 3) Install via relative `/v1/cdn/...` URL (A8/K30: non-official registry requires explicit trust pin first!)
         bus.pin_template_registry_pubkey(&api_url, &state_ref.registry_signer.public_key_b64)
@@ -19674,6 +20315,8 @@ mod tests {
                     primary_category: None,
                     category: None,
                     source: None,
+                    limit: None,
+                    cursor: None,
                 },
             )
             .await;
@@ -19690,6 +20333,8 @@ mod tests {
             assert_eq!(queries[0].get("profile").map(String::as_str), Some("web"));
             assert_eq!(queries[0].get("category").map(String::as_str), Some("cms & docs"));
             assert_eq!(queries[0].get("source").map(String::as_str), Some("official"));
+            assert_eq!(queries[0].get("limit").map(String::as_str), Some("25"));
+            assert_eq!(queries[0].get("cursor").map(String::as_str), Some("cur_page1"));
             assert!(queries[1].is_empty());
         }
 
@@ -21290,6 +21935,76 @@ profile = "script"
         let _ = fs::remove_dir_all(home);
     }
 
+    /// WT-INDEX-SWALLOW: Err → AdvisoryWarning helpers must emit stable codes
+    /// (never silent `let _ =` on worktree env index / port lease cleanup).
+    #[test]
+    fn wt_index_swallow_err_maps_to_advisory_warnings() {
+        let upsert = worktree_env_index_upsert_failed_warning(&"simulated upsert failure");
+        assert_eq!(upsert.code, "WORKTREE_ENV_INDEX_UPSERT_FAILED");
+        assert!(
+            upsert.message.contains("工作树环境索引写入失败")
+                && upsert.message.contains("simulated upsert failure"),
+            "unexpected upsert message: {}",
+            upsert.message
+        );
+
+        let remove = worktree_env_index_remove_failed_warning(&"simulated remove failure");
+        assert_eq!(remove.code, "WORKTREE_ENV_INDEX_REMOVE_FAILED");
+        assert!(
+            remove.message.contains("工作树环境索引删除失败")
+                && remove.message.contains("simulated remove failure"),
+            "unexpected remove message: {}",
+            remove.message
+        );
+
+        let lease = worktree_port_lease_release_failed_warning(&"simulated lease failure");
+        assert_eq!(lease.code, "WORKTREE_PORT_LEASE_RELEASE_FAILED");
+        assert!(
+            lease.message.contains("工作树端口租约释放失败")
+                && lease.message.contains("simulated lease failure"),
+            "unexpected lease message: {}",
+            lease.message
+        );
+    }
+
+    /// EXEC-HIST-SWALLOW: `record_execution_index_result` maps Err → stable advisory code.
+    #[test]
+    fn exec_hist_swallow_err_maps_to_advisory_warning() {
+        assert!(record_execution_index_result::<(), &str>(Ok(())).is_none());
+        assert!(record_execution_index_result::<bool, &str>(Ok(true)).is_none());
+
+        let warn = record_execution_index_result::<(), _>(Err("simulated index failure"))
+            .expect("Err must map to AdvisoryWarning");
+        assert_eq!(warn.code, "EXECUTION_HISTORY_INDEX_FAILED");
+        assert!(
+            warn.message.contains("执行历史索引写入失败")
+                && warn.message.contains("simulated index failure"),
+            "unexpected message: {}",
+            warn.message
+        );
+    }
+
+    /// AGT-01-REINDEX: `record_project_write` must surface reindex failures as
+    /// `PROJECT_INDEX_REINDEX_FAILED` (never `let _ =` swallow).
+    #[tokio::test]
+    async fn agt01_reindex_failure_surfaces_structured_warning() {
+        let home = temp_dir("agt01-reindex-warn");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("agt01r")));
+        let root = home.join("broken");
+        fs::create_dir_all(&root).unwrap();
+        // Missing wpmmcc.json → reindex_project_from_fs fails closed.
+        let warn = bus
+            .record_project_write(&root, "proj_missing_meta", "board.updated", "TASK-x")
+            .expect("AGT-01-REINDEX: reindex failure must return AdvisoryWarning");
+        assert_eq!(warn.code, "PROJECT_INDEX_REINDEX_FAILED");
+        assert!(
+            warn.message.contains("索引刷新失败") || warn.message.contains("wpmmcc.json"),
+            "unexpected message: {}",
+            warn.message
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
     #[tokio::test]
     async fn agt01_agent_card_write_on_new_clone_does_not_auto_trust() {
         let home = temp_dir("agt01-clone-write");
@@ -21314,7 +22029,12 @@ profile = "script"
         )
         .unwrap();
         // Simulate Agent first write path (record_project_write → reindex).
-        bus.record_project_write(&clone, &proj.project_id, "board.updated", "TASK-1");
+        let reindex_warn =
+            bus.record_project_write(&clone, &proj.project_id, "board.updated", "TASK-1");
+        assert!(
+            reindex_warn.is_none(),
+            "valid project reindex must succeed: {reindex_warn:?}"
+        );
         let indexed = bus.index.get_project(&proj.project_id).unwrap().unwrap();
         assert!(
             !indexed.exec_trusted_by_human,
@@ -22380,8 +23100,17 @@ profile = "script"
                 },
             )
             .await;
-        assert!(st1.ok);
-        let ports1 = st1.data.unwrap()["allocated_ports"].as_object().unwrap().clone();
+        assert!(st1.ok, "st1 failed: {:?}", st1.error);
+        let ports1 = st1.data.as_ref().unwrap()["allocated_ports"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            ports1.contains_key("web") && ports1.contains_key("api"),
+            "st1 allocated_ports missing web/api: keys={:?} data={:?}",
+            ports1.keys().collect::<Vec<_>>(),
+            st1.data
+        );
 
         let st2 = bus
             .dispatch(
@@ -22394,8 +23123,17 @@ profile = "script"
                 },
             )
             .await;
-        assert!(st2.ok);
-        let ports2 = st2.data.unwrap()["allocated_ports"].as_object().unwrap().clone();
+        assert!(st2.ok, "st2 failed: {:?}", st2.error);
+        let ports2 = st2.data.as_ref().unwrap()["allocated_ports"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            ports2.contains_key("web") && ports2.contains_key("api"),
+            "st2 allocated_ports missing web/api: keys={:?} data={:?}",
+            ports2.keys().collect::<Vec<_>>(),
+            st2.data
+        );
 
         let p1_web = ports1["web"].as_u64().unwrap();
         let p2_web = ports2["web"].as_u64().unwrap();
@@ -24739,6 +25477,7 @@ profile = "script"
                 CommandRequest::BriefGet {
                     include_standards: true,
                     include_open_issues: true,
+                    include_associated_resources: true,
                 },
             )
             .await;
@@ -24757,6 +25496,7 @@ profile = "script"
                 CommandRequest::BriefGet {
                     include_standards: false,
                     include_open_issues: true,
+                    include_associated_resources: true,
                 },
             )
             .await;
@@ -25671,6 +26411,7 @@ profile = "script"
                 CommandRequest::BriefGet {
                     include_standards: true,
                     include_open_issues: false,
+                    include_associated_resources: true,
                 },
             )
             .await;
@@ -25697,6 +26438,7 @@ profile = "script"
                     CommandRequest::BriefGet {
                         include_standards: true,
                         include_open_issues: false,
+                    include_associated_resources: true,
                     },
                 )
                 .await;
@@ -30488,6 +31230,7 @@ prepare_cmd = "echo \"api:$PORT:$WPMMCC_PORT:$WPMMCC_SERVICE_ID\""
                 CommandRequest::BriefGet {
                     include_standards: true,
                     include_open_issues: true,
+                    include_associated_resources: true,
                 },
             )
             .await;
@@ -31206,6 +31949,7 @@ compose_service = "db"
                 CommandRequest::BriefGet {
                     include_standards: false,
                     include_open_issues: false,
+                    include_associated_resources: true,
                 },
             )
             .await;
@@ -31732,6 +32476,7 @@ compose_service = "db"
                 CommandRequest::BriefGet {
                     include_standards: true,
                     include_open_issues: true,
+                    include_associated_resources: true,
                 },
             )
             .await;
@@ -32282,6 +33027,115 @@ compose_service = "db"
                 .unwrap()
                 .status,
             IssueStatus::Closed
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    /// T10: `brief.get` can attach associated-resources narrow projection (template /
+    /// container / server) without adding MCP tools; opt-out leaves the field absent.
+    #[tokio::test]
+    async fn t10_brief_associated_resources_four_domain_narrow_projection() {
+        let home = temp_dir("t10-brief-assoc");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t10")));
+        let proj = home.join("proj");
+        let init = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "T10 Assoc".into(),
+                    profile: ProjectProfile::Web,
+                    overwrite: false,
+                },
+            )
+            .await;
+        assert!(init.ok, "init failed: {:?}", init.error);
+        let pid = init.project_id.clone().unwrap();
+
+        // Seed a template lock so the template domain row is present.
+        let lock = serde_json::json!({
+            "schema_version": "1.0",
+            "template_id": "tpl_t10_demo",
+            "template_version": "1.2.3",
+            "source_path": "official/tpl_t10_demo",
+            "origin_kind": "official",
+            "logical_source": "official/tpl_t10_demo",
+            "managed_files": {},
+            "updated_at": "2026-12-09T00:00:00Z"
+        });
+        fs::write(proj.join(".template-lock.json"), lock.to_string()).unwrap();
+
+        // Preferred web port lease → container/port domain rows.
+        let _ = bus
+            .index
+            .allocate_port_with_hint(&pid, "web", Some(18310))
+            .expect("allocate web port");
+
+        let with_assoc = bus
+            .dispatch(
+                &CallerContext::AgentMcp {
+                    session_project_id: Some(pid.clone()),
+                    session_id: "t10-assoc".into(),
+                },
+                Some(&proj),
+                CommandRequest::BriefGet {
+                    include_standards: false,
+                    include_open_issues: false,
+                    include_associated_resources: true,
+                },
+            )
+            .await;
+        assert!(with_assoc.ok, "brief+assoc failed: {:?}", with_assoc.error);
+        let data: ProjectBriefData =
+            serde_json::from_value(with_assoc.data.unwrap()).expect("brief data");
+        let assoc = data
+            .associated_resources
+            .expect("associated_resources must be present when opted in");
+        assert_eq!(assoc.project_id, pid);
+        let kinds: Vec<_> = assoc.rows.iter().map(|r| r.kind).collect();
+        assert!(
+            kinds.contains(&AssociatedResourceKindDto::Project),
+            "missing project row: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&AssociatedResourceKindDto::Template),
+            "missing template row: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&AssociatedResourceKindDto::PortLease)
+                || kinds.contains(&AssociatedResourceKindDto::RuntimeService),
+            "missing container/port row: {kinds:?}"
+        );
+        let tpl = assoc
+            .rows
+            .iter()
+            .find(|r| r.kind == AssociatedResourceKindDto::Template)
+            .unwrap();
+        assert_eq!(tpl.id, "tpl_t10_demo");
+        assert_eq!(tpl.presence, AssociatedResourcePresence::Present);
+
+        let without = bus
+            .dispatch(
+                &CallerContext::AgentMcp {
+                    session_project_id: Some(pid.clone()),
+                    session_id: "t10-assoc".into(),
+                },
+                Some(&proj),
+                CommandRequest::BriefGet {
+                    include_standards: false,
+                    include_open_issues: false,
+                    include_associated_resources: false,
+                },
+            )
+            .await;
+        assert!(without.ok, "brief opt-out failed: {:?}", without.error);
+        let data2: ProjectBriefData =
+            serde_json::from_value(without.data.unwrap()).expect("brief data2");
+        assert!(
+            data2.associated_resources.is_none(),
+            "opt-out must omit associated_resources"
         );
 
         let _ = fs::remove_dir_all(home);

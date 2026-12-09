@@ -17,6 +17,11 @@ wpmmcc-runtime-mgr = { workspace = true }
 wpmmcc-hw-advisor = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+shlex = "2"
+tree-sitter = "0.26"
+tree-sitter-bash = "0.25"
+tree-sitter-yaml = "0.7"
 chrono = { workspace = true }
 uuid = { workspace = true }
 thiserror = { workspace = true }

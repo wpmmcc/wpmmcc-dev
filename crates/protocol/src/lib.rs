@@ -1283,7 +1283,10 @@ pub fn normalize_template_category_pair(
 pub const MAX_TPLPKG_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Metadata stored inside `.tplpkg` (`template.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+///
+/// COMP-01-REMAIN: unknown JSON keys are preserved via `extra_unknown_fields` so
+/// upgrade/import/inspect round-trips never silently drop forward-compat fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplateManifest {
     pub schema_version: String,
     pub template_id: String,
@@ -1306,6 +1309,11 @@ pub struct TemplateManifest {
     pub signature_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrations: Option<TemplateMigrations>,
+    /// Residual map for unknown `template.json` keys (forward-compat; not content-hashed).
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[specta(skip)]
+    #[schemars(skip)]
+    pub extra_unknown_fields: BTreeMap<String, serde_json::Value>,
 }
 
 /// Summary of the workspace `.template-lock.json` provenance & managed-file binding.
@@ -3092,6 +3100,10 @@ pub struct ProjectBriefData {
     /// Relative paths under docs/ / specs/req-* / knowledge/ / run.json for human document UI.
     #[serde(default)]
     pub project_asset_files: Vec<String>,
+    /// T10: ID-stable associated-resources narrow projection (template/container/server/…).
+    /// Opt-in via `BriefGet.include_associated_resources`; never invents IDs; MCP stays 11/0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub associated_resources: Option<AssociatedResourcesReportDto>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
@@ -3145,6 +3157,9 @@ pub enum CommandRequest {
     BriefGet {
         include_standards: bool,
         include_open_issues: bool,
+        /// When true, attach T10 associated-resources narrow projection (template/container/server).
+        #[serde(default = "default_true_bool")]
+        include_associated_resources: bool,
     },
     SpecGet,
     SpecPropose {
@@ -3580,6 +3595,12 @@ pub enum CommandRequest {
         category: Option<String>,
         #[serde(default)]
         source: Option<String>,
+        /// PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50).
+        #[serde(default)]
+        limit: Option<u32>,
+        /// PERF-02 forward: opaque keyset cursor from a prior `next_cursor`.
+        #[serde(default)]
+        cursor: Option<String>,
     },
     CloudTemplatePreview {
         #[serde(default)]
@@ -4604,6 +4625,8 @@ mod tests {
                 primary_category: None,
                 category: None,
                 source: None,
+                limit: None,
+                cursor: None,
             },
             CommandRequest::CloudTemplatePreview {
                 api_base_url: None,
@@ -4687,11 +4710,13 @@ mod tests {
                 primary_category: None,
                 category: None,
                 source: None,
+                limit: None,
+                cursor: None,
             }
         );
 
         let filtered_req: CommandRequest = serde_json::from_str(
-            r#"{"command":"cloud_templates_list","params":{"api_base_url":"https://api.wpmmcc.dev","profile":"web","category":"cms","source":"official"}}"#,
+            r#"{"command":"cloud_templates_list","params":{"api_base_url":"https://api.wpmmcc.dev","profile":"web","category":"cms","source":"official","limit":25,"cursor":"cur_abc"}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -4702,6 +4727,8 @@ mod tests {
                 primary_category: None,
                 category: Some("cms".into()),
                 source: Some("official".into()),
+                limit: Some(25),
+                cursor: Some("cur_abc".into()),
             }
         );
 
@@ -4919,7 +4946,11 @@ mod tests {
             CommandRequest::ProjectOrphanVolumeClear {
                 tombstone_id: "ovt_1".into(),
             },
-            CommandRequest::BriefGet { include_standards: true, include_open_issues: true },
+            CommandRequest::BriefGet {
+                include_standards: true,
+                include_open_issues: true,
+                include_associated_resources: true,
+            },
             CommandRequest::SpecGet,
             CommandRequest::SpecPropose {
                 title: "t".into(),
@@ -5190,6 +5221,8 @@ mod tests {
                 primary_category: None,
                 category: None,
                 source: None,
+                limit: None,
+                cursor: None,
             },
             CommandRequest::CloudTemplatePreview {
                 api_base_url: None,

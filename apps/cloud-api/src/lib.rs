@@ -21,7 +21,7 @@ use std::time::Duration as StdDuration;
 
 use axum::{
     Json, Router,
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Query},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -37,8 +37,9 @@ use crate::db::CloudDb;
 use crate::payment_providers::{WechatCertStatus, WechatCertStore, WechatPlatformCertEntry};
 use crate::pg_store::PgMirrorStore;
 use crate::security::{
-    CloudMetrics, InviteRedeemRateLimiter, PublishUploadRateLimiter, SecurityMiddlewareState,
-    SharedRateLimiter, TemplateScanLimiter, build_cors_layer, default_cors_origins_from_env,
+    CdnDownloadRateLimiter, CloudMetrics, InviteRedeemRateLimiter, PublishUploadRateLimiter,
+    SecurityMiddlewareState, SharedRateLimiter, TemplateScanLimiter, build_cors_layer,
+    default_cdn_download_limit_from_env, default_cors_origins_from_env,
     default_invite_redeem_limit_from_env, default_publish_upload_limit_from_env,
     default_rate_limit_from_env, default_trust_proxy_headers_from_env, prometheus_metrics,
     rate_limit_middleware,
@@ -118,11 +119,17 @@ pub struct CloudState {
     pub storage_dir: PathBuf,
     pub object_store: TemplateObjectStore,
     pub relay_signing_key: Arc<Ed25519KeyPair>,
-    /// H05 / PUB-06: template package envelope key — must stay distinct from relay tickets
-    /// and Track-B registry signing (`WPMMCC_REGISTRY_SIGNING_*`).
+    /// H05 / PUB-06: community template package envelope key — must stay distinct from relay
+    /// tickets, Track-B registry signing (`WPMMCC_REGISTRY_SIGNING_*`), and the official
+    /// template key (`WPMMCC_OFFICIAL_TEMPLATE_SIGNING_*`). REG-01: this key never signs or
+    /// overrides custom Track-B registry assets.
     pub template_signing_key: Arc<Ed25519KeyPair>,
-    /// True when template key was loaded from `WPMMCC_TEMPLATE_SIGNING_*` (not auto-gen).
+    /// True when community template key was loaded from `WPMMCC_TEMPLATE_SIGNING_*` (not auto-gen).
     pub template_signing_key_from_env: bool,
+    /// H05 / PUB-05: independent official template package key (`is_official=true` only).
+    pub official_template_signing_key: Arc<Ed25519KeyPair>,
+    /// True when official template key was loaded from `WPMMCC_OFFICIAL_TEMPLATE_SIGNING_*`.
+    pub official_template_signing_key_from_env: bool,
     pub registry_signing_key: Arc<Ed25519KeyPair>,
     /// True when Track-B key was loaded from `WPMMCC_REGISTRY_SIGNING_*` (not auto-gen).
     pub registry_signing_key_from_env: bool,
@@ -141,6 +148,8 @@ pub struct CloudState {
     pub publish_upload_limiter: Arc<PublishUploadRateLimiter>,
     /// H05 / PUB-04: in-memory per-user + per-IP invite redeem window counter.
     pub invite_redeem_limiter: Arc<InviteRedeemRateLimiter>,
+    /// Dedicated local CDN download budget (per signed uid and per client IP).
+    pub cdn_download_limiter: Arc<CdnDownloadRateLimiter>,
     /// PUB-02: global ≈ CPU/2 + per-user 1 concurrency for archive scans.
     pub template_scan_limiter: Arc<TemplateScanLimiter>,
     pub trust_proxy_headers: bool,
@@ -251,6 +260,8 @@ impl CloudState {
         let kp = load_or_create_relay_signing_key(&storage_dir)?;
         let (template_kp, template_signing_key_from_env) =
             load_or_create_template_signing_key(&storage_dir)?;
+        let (official_template_kp, official_template_signing_key_from_env) =
+            load_or_create_official_template_signing_key(&storage_dir)?;
         let (registry_kp, registry_signing_key_from_env) =
             registry_dist::load_or_create_registry_signing_key(&storage_dir)?;
         let registry_bundle_dir = registry_dist::resolve_registry_bundle_dir_from_env();
@@ -355,6 +366,8 @@ impl CloudState {
             relay_signing_key: Arc::new(kp),
             template_signing_key: Arc::new(template_kp),
             template_signing_key_from_env,
+            official_template_signing_key: Arc::new(official_template_kp),
+            official_template_signing_key_from_env,
             registry_signing_key: Arc::new(registry_kp),
             registry_signing_key_from_env,
             registry_bundle_dir,
@@ -373,6 +386,9 @@ impl CloudState {
             )),
             invite_redeem_limiter: Arc::new(InviteRedeemRateLimiter::new(
                 default_invite_redeem_limit_from_env(),
+            )),
+            cdn_download_limiter: Arc::new(CdnDownloadRateLimiter::new(
+                default_cdn_download_limit_from_env(),
             )),
             template_scan_limiter: Arc::new(TemplateScanLimiter::new()),
             trust_proxy_headers: default_trust_proxy_headers_from_env(),
@@ -446,6 +462,11 @@ impl CloudState {
 
     pub fn with_invite_redeem_limit_per_min(mut self, limit_per_min: u32) -> Self {
         self.invite_redeem_limiter = Arc::new(InviteRedeemRateLimiter::new(limit_per_min));
+        self
+    }
+
+    pub fn with_cdn_download_limit_per_min(mut self, limit_per_min: u32) -> Self {
+        self.cdn_download_limiter = Arc::new(CdnDownloadRateLimiter::new(limit_per_min));
         self
     }
 
@@ -673,8 +694,29 @@ impl CloudState {
         B64.encode(self.template_signing_key.public_key().as_ref())
     }
 
+    pub fn official_template_public_key_b64(&self) -> String {
+        B64.encode(self.official_template_signing_key.public_key().as_ref())
+    }
+
+    /// Acquire/CDN advertise the pubkey that signed this package (official vs community).
+    pub fn package_signing_public_key_b64(&self, is_official: bool) -> String {
+        if is_official {
+            self.official_template_public_key_b64()
+        } else {
+            self.template_public_key_b64()
+        }
+    }
+
     pub fn registry_public_key_b64(&self) -> String {
         B64.encode(self.registry_signing_key.public_key().as_ref())
+    }
+
+    fn package_signing_key(&self, is_official: bool) -> &Ed25519KeyPair {
+        if is_official {
+            self.official_template_signing_key.as_ref()
+        } else {
+            self.template_signing_key.as_ref()
+        }
     }
 
     pub fn with_registry_bundle_dir(mut self, dir: Option<PathBuf>) -> Result<Self, CloudError> {
@@ -701,15 +743,17 @@ impl CloudState {
         // H05 / PUB-05: envelope v2 covers is_official so clients fail-closed on unsigned flips.
         // compat: since 2026-12, keep v2 helper for already-signed packages / unit fixtures;
         // production acquire/CDN emit v2.1 via `sign_template_package_v2_1`.
+        // Official packages use the independent official key; community keeps TEMPLATE key.
         let payload =
             cloud_tpl_canonical_message_v2(tpl_id, version, package_sha256, is_official);
-        let sig = self.template_signing_key.sign(payload.as_bytes());
+        let sig = self.package_signing_key(is_official).sign(payload.as_bytes());
         B64.encode(sig.as_ref())
     }
 
     /// H05 / PUB-05: sign `wpmmcc-cloud-tpl-v2.1` covering `is_official` + `owner_id` +
     /// `visibility`. Production acquire/CDN emit this envelope and wire the claims for
     /// client verify; unsigned flips of those fields fail-closed.
+    /// `is_official=true` → `WPMMCC_OFFICIAL_TEMPLATE_SIGNING_*`; otherwise TEMPLATE key.
     pub fn sign_template_package_v2_1(
         &self,
         tpl_id: &str,
@@ -727,7 +771,7 @@ impl CloudState {
             owner_id,
             visibility,
         );
-        let sig = self.template_signing_key.sign(payload.as_bytes());
+        let sig = self.package_signing_key(is_official).sign(payload.as_bytes());
         B64.encode(sig.as_ref())
     }
 
@@ -824,12 +868,17 @@ impl CloudState {
             }
         }
 
-        // H05 / PUB-06: template package signing must use an explicit WPMMCC_TEMPLATE_* key
-        // (never the auto-generated relay ticket key). Track-B already uses
-        // WPMMCC_REGISTRY_SIGNING_* — require it in production too.
+        // H05 / PUB-05+06: community TEMPLATE, official TEMPLATE, and Track-B REGISTRY keys
+        // must be explicit in production (never auto-gen / never shared with relay).
         if !self.template_signing_key_from_env {
             return Err(
-                "生产模式拒绝启动: 缺少 WPMMCC_TEMPLATE_SIGNING_PKCS8_B64 或 WPMMCC_TEMPLATE_SIGNING_KEY_PATH（模板包签名密钥须与 relay 票据密钥分离）"
+                "生产模式拒绝启动: 缺少 WPMMCC_TEMPLATE_SIGNING_PKCS8_B64 或 WPMMCC_TEMPLATE_SIGNING_KEY_PATH（社区模板包签名密钥须与 relay 票据密钥分离）"
+                    .to_string(),
+            );
+        }
+        if !self.official_template_signing_key_from_env {
+            return Err(
+                "生产模式拒绝启动: 缺少 WPMMCC_OFFICIAL_TEMPLATE_SIGNING_PKCS8_B64 或 WPMMCC_OFFICIAL_TEMPLATE_SIGNING_KEY_PATH（官方模板包须使用独立签名密钥）"
                     .to_string(),
             );
         }
@@ -841,26 +890,32 @@ impl CloudState {
         }
         let relay_pub = self.relay_public_key_b64();
         let template_pub = self.template_public_key_b64();
+        let official_pub = self.official_template_public_key_b64();
         let registry_pub = self.registry_public_key_b64();
-        if template_pub == relay_pub {
-            return Err(
-                "生产模式拒绝启动: 模板包签名公钥与 relay 票据公钥相同，禁止共用同一把密钥"
-                    .to_string(),
-            );
-        }
-        if template_pub == registry_pub || relay_pub == registry_pub {
-            return Err(
-                "生产模式拒绝启动: 模板包 / relay / Track-B 三把 Ed25519 密钥必须两两不同"
-                    .to_string(),
-            );
+        let pubs = [
+            ("社区模板", template_pub.as_str()),
+            ("官方模板", official_pub.as_str()),
+            ("relay 票据", relay_pub.as_str()),
+            ("Track-B 注册表", registry_pub.as_str()),
+        ];
+        for i in 0..pubs.len() {
+            for j in (i + 1)..pubs.len() {
+                if pubs[i].1 == pubs[j].1 {
+                    return Err(format!(
+                        "生产模式拒绝启动: {} 与 {} Ed25519 公钥相同，禁止共用同一把密钥（官方/社区/relay/Track-B 须两两不同；官方密钥不覆盖 REG-01 自定义注册表资产）",
+                        pubs[i].0, pubs[j].0
+                    ));
+                }
+            }
         }
 
         Ok(())
     }
 
-    /// Test/helper: mark TEMPLATE + Track-B keys as env-configured for production readiness.
+    /// Test/helper: mark TEMPLATE + official TEMPLATE + Track-B keys as env-configured.
     pub fn with_signing_keys_marked_from_env(mut self) -> Self {
         self.template_signing_key_from_env = true;
+        self.official_template_signing_key_from_env = true;
         self.registry_signing_key_from_env = true;
         self
     }
@@ -1030,6 +1085,10 @@ pub fn build_router(state: CloudState) -> Router {
             post(templates::create_invite_code),
         )
         .route(
+            "/v1/templates/{id}/invite-codes/deactivate",
+            post(templates::deactivate_invite_code),
+        )
+        .route(
             "/v1/templates/{id}/grants/webhook",
             post(templates::grant_webhook),
         )
@@ -1082,6 +1141,10 @@ pub fn build_router(state: CloudState) -> Router {
         .route(
             "/v1/admin/templates/{id}/unsuspend",
             post(admin::unsuspend_template),
+        )
+        .route(
+            "/v1/admin/templates/{id}/versions/{version}/promote",
+            post(templates::admin_promote_template_version),
         )
         .route("/v1/admin/overview", get(admin::overview))
         .route(
@@ -1197,11 +1260,21 @@ async fn relay_public_key(
 
 async fn template_public_key(
     axum::extract::State(state): axum::extract::State<CloudState>,
+    Query(query): Query<BTreeMap<String, String>>,
 ) -> impl IntoResponse {
+    let community = state.template_public_key_b64();
+    let official = state.official_template_public_key_b64();
+    // Compat: `public_key_b64` stays community unless `?kind=official`.
+    let public_key_b64 = match query.get("kind").map(|s| s.as_str()) {
+        Some("official") => official.clone(),
+        _ => community.clone(),
+    };
     Json(serde_json::json!({
         "ok": true,
         "algorithm": "ed25519",
-        "public_key_b64": state.template_public_key_b64()
+        "public_key_b64": public_key_b64,
+        "community_public_key_b64": community,
+        "official_public_key_b64": official,
     }))
 }
 
@@ -1373,6 +1446,63 @@ fn load_or_create_template_signing_key(
         .map_err(|_| CloudError::Internal("生成模板包 Ed25519 签名私钥失败".to_string()))?;
     let kp = Ed25519KeyPair::from_pkcs8(doc.as_ref())
         .map_err(|_| CloudError::Internal("解析模板包 Ed25519 签名私钥失败".to_string()))?;
+    write_pkcs8_key_file_0600(&key_path, doc.as_ref())?;
+    Ok((kp, false))
+}
+
+/// H05 / PUB-05: official template package signing key, distinct from community TEMPLATE,
+/// relay tickets, and Track-B REGISTRY. Prefer `WPMMCC_OFFICIAL_TEMPLATE_SIGNING_PKCS8_B64`
+/// / `WPMMCC_OFFICIAL_TEMPLATE_SIGNING_KEY_PATH`; development may auto-generate
+/// `cloud-official-template-ed25519.pkcs8` at mode 0600.
+/// Returns `(keypair, loaded_from_env)`.
+fn load_or_create_official_template_signing_key(
+    storage_dir: &Path,
+) -> Result<(Ed25519KeyPair, bool), CloudError> {
+    if let Ok(b64) = std::env::var("WPMMCC_OFFICIAL_TEMPLATE_SIGNING_PKCS8_B64") {
+        let trimmed = b64.trim();
+        if !trimmed.is_empty() {
+            let bytes = B64.decode(trimmed.as_bytes()).map_err(|_| {
+                CloudError::Internal(
+                    "WPMMCC_OFFICIAL_TEMPLATE_SIGNING_PKCS8_B64 不是有效 Base64".to_string(),
+                )
+            })?;
+            let kp = Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
+                CloudError::Internal(
+                    "WPMMCC_OFFICIAL_TEMPLATE_SIGNING_PKCS8_B64 不是有效 Ed25519 PKCS#8"
+                        .to_string(),
+                )
+            })?;
+            return Ok((kp, true));
+        }
+    }
+
+    if let Ok(path_str) = std::env::var("WPMMCC_OFFICIAL_TEMPLATE_SIGNING_KEY_PATH") {
+        let trimmed = path_str.trim();
+        if !trimmed.is_empty() {
+            let bytes = fs::read(Path::new(trimmed)).map_err(|e| {
+                CloudError::Internal(format!("读取官方模板包签名私钥 `{trimmed}` 失败: {e}"))
+            })?;
+            let kp = Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| {
+                CloudError::Internal("官方模板包签名私钥文件不是有效 Ed25519 PKCS#8".to_string())
+            })?;
+            return Ok((kp, true));
+        }
+    }
+
+    let key_path = storage_dir.join("cloud-official-template-ed25519.pkcs8");
+    if key_path.is_file()
+        && let Ok(bytes) = fs::read(&key_path)
+        && let Ok(kp) = Ed25519KeyPair::from_pkcs8(&bytes)
+    {
+        return Ok((kp, false));
+    }
+
+    let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| {
+        CloudError::Internal("生成官方模板包 Ed25519 签名私钥失败".to_string())
+    })?;
+    let kp = Ed25519KeyPair::from_pkcs8(doc.as_ref()).map_err(|_| {
+        CloudError::Internal("解析官方模板包 Ed25519 签名私钥失败".to_string())
+    })?;
     write_pkcs8_key_file_0600(&key_path, doc.as_ref())?;
     Ok((kp, false))
 }
@@ -1757,6 +1887,117 @@ mod tests {
         handle.abort();
     }
 
+    async fn success_json(req: reqwest::RequestBuilder) -> serde_json::Value {
+        req.send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn http_status(req: reqwest::RequestBuilder) -> StatusCode {
+        req.send().await.unwrap().status()
+    }
+
+    #[tokio::test]
+    async fn h05_semver_build_conflict_with_non_latest_gray_version() {
+        let (_dir, state, base, handle) = spawn_cloud("h05-gray-build-conflict").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_, tok) = register_and_pay(&client, &base, "owner@h05-gray.test", true).await;
+        let pkg = B64.encode(make_spec_tplpkg("web", vec![]));
+        let publish = client.post(format!("{base}/v1/templates")).bearer_auth(&tok);
+        let published = success_json(publish.json(&serde_json::json!({
+                "slug": "gray-build", "name": "Gray build", "profile": "web",
+                "visibility": "free_public", "version": "1.0.0", "tplpkg_b64": pkg
+        }))).await;
+        let id = published["template_id"].as_str().unwrap();
+        let upload = |version: &str| {
+            client.post(format!("{base}/v1/templates/{id}/versions"))
+                .bearer_auth(&tok)
+                .json(&serde_json::json!({ "version": version, "rollout": "gray", "tplpkg_b64": pkg }))
+        };
+
+        let (a, b) = tokio::join!(
+            http_status(upload("1.1.0-beta.1+1")),
+            http_status(upload("1.1.0-beta.1+2")),
+        );
+        let mut statuses = [a, b];
+        statuses.sort();
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+        let retry = upload("1.1.0-beta.1").send().await.unwrap();
+        assert_eq!(retry.status(), StatusCode::CONFLICT);
+        assert_eq!(retry.json::<serde_json::Value>().await.unwrap()["code"], "CONFLICT");
+        let conn = state.db.conn.lock().unwrap();
+        let (latest, count): (String, i64) = conn.query_row(
+            "SELECT latest_version, (SELECT count(*) FROM template_versions WHERE template_id = ?1)
+             FROM templates WHERE id = ?1",
+            params![id], |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(latest, "1.0.0");
+        assert_eq!(count, 2);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn h05_author_deactivates_one_invite_on_active_template() {
+        let (_dir, state, base, handle) = spawn_cloud("h05-invite-deactivate").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_, owner) = register_and_pay(&client, &base, "owner@h05-invite.test", true).await;
+        let (_, buyer) = register_and_pay(&client, &base, "buyer@h05-invite.test", true).await;
+        let pkg = B64.encode(make_spec_tplpkg("web", vec![]));
+        let publish = |token: &str| {
+            client.post(format!("{base}/v1/templates")).bearer_auth(token)
+                .json(&serde_json::json!({
+                    "slug": "invite-owner", "name": "Invites", "profile": "web",
+                    "visibility": "designated_paid", "version": "1.0.0", "tplpkg_b64": pkg
+                }))
+        };
+        let published = success_json(publish(&owner)).await;
+        let id = published["template_id"].as_str().unwrap();
+        let other = success_json(publish(&buyer)).await;
+        let other_id = other["template_id"].as_str().unwrap();
+        let create = || {
+            client.post(format!("{base}/v1/templates/{id}/invite-codes"))
+                .bearer_auth(&owner)
+                .json(&serde_json::json!({ "max_uses": 5 }))
+        };
+        let invite = success_json(create()).await;
+        let sibling = success_json(create()).await;
+        let code = invite["invite_code"].as_str().unwrap();
+        let deactivate = |id: &str| {
+            client.post(format!("{base}/v1/templates/{id}/invite-codes/deactivate"))
+                .json(&serde_json::json!({ "code": code }))
+        };
+        let redeem = |token: &str, code: &str| {
+            client.post(format!("{base}/v1/templates/redeem"))
+                .bearer_auth(token)
+                .json(&serde_json::json!({ "code": code }))
+        };
+
+        assert_eq!(http_status(deactivate(id)).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(http_status(deactivate(id).bearer_auth(&buyer)).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(http_status(deactivate(other_id).bearer_auth(&buyer)).await, StatusCode::NOT_FOUND);
+        assert_eq!(http_status(redeem(&buyer, code)).await, StatusCode::OK);
+        for _ in 0..2 {
+            assert_eq!(http_status(deactivate(id).bearer_auth(&owner)).await, StatusCode::OK);
+        }
+        // Disabled beats even the "already granted" shortcut. A fresh redeemer also gets no grant.
+        for token in [&buyer, &owner] {
+            assert_eq!(http_status(redeem(token, code)).await, StatusCode::NOT_FOUND);
+        }
+        let active = success_json(redeem(&buyer, sibling["invite_code"].as_str().unwrap())).await;
+        assert_eq!(active["already_granted"], true, "deactivation must not revoke prior grants");
+        let used: i64 = state.db.conn.lock().unwrap().query_row(
+            "SELECT used_count FROM template_invite_codes WHERE code_hash = ?1",
+            params![templates::hash_invite_code(&state.internal_hmac_secret, code)], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(used, 1);
+        handle.abort();
+    }
+
     /// H05 / PUB-03: author delist (status=suspended) + grant revoke (revoked_at) fail-closed.
     /// Public acquire refusal keeps stable `QUOTA_EXCEEDED`; list hides delisted templates.
     #[tokio::test]
@@ -1879,6 +2120,19 @@ mod tests {
             .unwrap();
         assert_eq!(outsider_revoke.status(), StatusCode::UNAUTHORIZED);
 
+        // Use an issued, unconsumed URL so the nonce gate passes and we actually exercise delist.
+        let acquired: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{free_id}/acquire"))
+            .bearer_auth(&buyer_tok)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let free_download = acquired["download_url"].as_str().unwrap();
         let delist = client
             .post(format!("{base}/v1/templates/{free_id}/delist"))
             .bearer_auth(&owner_tok)
@@ -1930,20 +2184,8 @@ mod tests {
         let delisted_body: serde_json::Value = acq_delisted.json().await.unwrap();
         assert_eq!(delisted_body["code"], "QUOTA_EXCEEDED");
 
-        // Craft a still-valid CDN HMAC (uid+nonce bound); delisted status must refuse with stable QUOTA_EXCEEDED.
-        let exp = (Utc::now() + chrono::Duration::seconds(120)).timestamp();
-        let bind_uid = "usr_crafted_delist";
-        let nonce = "n_delist_crafted";
-        let msg = crate::templates::cdn_auth_message(&free_id, "1.0.0", exp, bind_uid, nonce);
-        let sig_b64 = crate::sign_hmac_b64(&state.cdn_hmac_secret, msg.as_bytes());
-        let sig_url = {
-            use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-            URL_SAFE_NO_PAD.encode(sig_b64.as_bytes())
-        };
         let cdn_denied = client
-            .get(format!(
-                "{base}/v1/cdn/templates/{free_id}/1.0.0?exp={exp}&uid={bind_uid}&n={nonce}&sig={sig_url}"
-            ))
+            .get(format!("{base}{free_download}"))
             .send()
             .await
             .unwrap();
@@ -2437,6 +2679,83 @@ mod tests {
         handle.abort();
     }
 
+    /// PUB-02-CHUNKED: unauthenticated / unpaid chunked upload (no Content-Length) must still
+    /// fail closed on the pre-body gate without calling the body-buffering handler.
+    ///
+    /// Honest transport limit: TCP may still deliver peer bytes after the response until the
+    /// client closes; the server does **not** fully buffer the body into app memory because
+    /// `check_community_publish_pre_body` returns before `next.run` / Bytes extractors.
+    #[tokio::test]
+    async fn pub02_chunked_unauth_and_unpaid_reject_without_full_body_buffer() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let (_dir, _state, base, handle) = spawn_cloud("pub02-chunked-pre-body").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, free_tok) =
+            register_and_pay(&client, &base, "pub02-chunked@quota.test", false).await;
+        let addr = base.trim_start_matches("http://");
+
+        // 1) Unauthenticated + Transfer-Encoding: chunked → 401 without waiting for body.
+        {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut socket = BufReader::new(stream);
+            let headers = format!(
+                "POST /v1/templates/upload HTTP/1.1\r\nHost: {addr}\r\n\
+                 Content-Type: application/octet-stream\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            // Do not send any chunk body — server must answer from headers alone.
+            let mut status = String::new();
+            tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+                .await
+                .expect("PUB-02-CHUNKED: unauth chunked upload must reject without body")
+                .unwrap();
+            assert!(
+                status.starts_with("HTTP/1.1 401 "),
+                "expected pre-body UNAUTHORIZED for chunked unauth, got {status:?}"
+            );
+        }
+
+        // 2) Unpaid auth + chunked → QUOTA_EXCEEDED without buffering a body.
+        {
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut socket = BufReader::new(stream);
+            let headers = format!(
+                "POST /v1/templates/upload HTTP/1.1\r\nHost: {addr}\r\n\
+                 Authorization: Bearer {free_tok}\r\n\
+                 Content-Type: application/octet-stream\r\n\
+                 X-Template-Slug: pub02-chunked\r\n\
+                 X-Template-Name: PUB02 Chunked\r\n\
+                 X-Template-Profile: web\r\n\
+                 X-Template-Visibility: free_public\r\n\
+                 X-Template-Version: 1.0.0\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            let mut status = String::new();
+            tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+                .await
+                .expect("PUB-02-CHUNKED: unpaid chunked upload must reject without body")
+                .unwrap();
+            assert!(
+                status.starts_with("HTTP/1.1 403 "),
+                "expected pre-body QUOTA_EXCEEDED 403 for chunked unpaid, got {status:?}"
+            );
+            let mut rest = String::new();
+            tokio::time::timeout(StdDuration::from_secs(5), socket.read_to_string(&mut rest))
+                .await
+                .expect("response body")
+                .unwrap();
+            assert!(
+                rest.contains(r#""code":"QUOTA_EXCEEDED"#),
+                "stable quota code required for chunked unpaid: {rest}"
+            );
+        }
+
+        handle.abort();
+    }
+
     /// PUB-02-ADMIN: unauthenticated admin binary upload with known Content-Length must
     /// 401 before 100-continue / body buffering (auth gate; community quota intentionally skipped).
     #[tokio::test]
@@ -2615,6 +2934,217 @@ mod tests {
             rest.contains(r#""code":"RATE_LIMITED"#),
             "stable RATE_LIMITED code required: {rest}"
         );
+
+        handle.abort();
+    }
+
+    /// Cheap H05 R1 harness smoke: N concurrent unpaid uploads with large Content-Length
+    /// + Expect:100-continue must all reject pre-body (403) without buffering declared bodies.
+    ///
+    /// Full concurrency RSS baseline is gated by `WPMMCC_R1_UPLOAD_MEM=1` (see sibling test).
+    #[tokio::test]
+    async fn h05_r1_concurrent_unpaid_uploads_pre_body_reject_smoke() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let (_dir, _state, base, handle) = spawn_cloud("h05-r1-mem-smoke").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let concurrent = 4usize;
+        let mut tokens = Vec::with_capacity(concurrent);
+        for i in 0..concurrent {
+            let (_uid, tok) = register_and_pay(
+                &client,
+                &base,
+                &format!("h05-r1-smoke-{i}@quota.test"),
+                false,
+            )
+            .await;
+            tokens.push(tok);
+        }
+
+        let addr = base.trim_start_matches("http://").to_string();
+        let declared = template_scan::MAX_TPLPKG_BYTES;
+        let mut joins = Vec::with_capacity(concurrent);
+        for (i, tok) in tokens.into_iter().enumerate() {
+            let addr = addr.clone();
+            joins.push(tokio::spawn(async move {
+                let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                let mut socket = BufReader::new(stream);
+                let headers = format!(
+                    "POST /v1/templates/upload HTTP/1.1\r\nHost: {addr}\r\n\
+                     Authorization: Bearer {tok}\r\n\
+                     Content-Type: application/octet-stream\r\n\
+                     X-Template-Slug: h05-r1-smoke-{i}\r\n\
+                     X-Template-Name: H05 R1 Smoke {i}\r\n\
+                     X-Template-Profile: web\r\n\
+                     X-Template-Visibility: free_public\r\n\
+                     X-Template-Version: 1.0.0\r\n\
+                     Content-Length: {declared}\r\n\
+                     Expect: 100-continue\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                let mut status = String::new();
+                tokio::time::timeout(StdDuration::from_secs(5), socket.read_line(&mut status))
+                    .await
+                    .expect("pre-body reject must not wait on body")
+                    .unwrap();
+                assert!(
+                    status.starts_with("HTTP/1.1 403 "),
+                    "worker {i}: expected 403 QUOTA_EXCEEDED, got {status:?}"
+                );
+                assert!(
+                    !status.starts_with("HTTP/1.1 100 "),
+                    "worker {i}: must not 100-continue before reject"
+                );
+                let mut rest = String::new();
+                let _ = tokio::time::timeout(StdDuration::from_secs(5), socket.read_to_string(&mut rest))
+                    .await;
+                assert!(
+                    rest.contains(r#""code":"QUOTA_EXCEEDED"#),
+                    "worker {i}: stable quota code required: {rest}"
+                );
+            }));
+        }
+        for j in joins {
+            j.await.unwrap();
+        }
+        handle.abort();
+    }
+
+    /// Optional R1 lab: N concurrent unpaid/over-limit uploads while sampling process RSS.
+    ///
+    /// Gate: `WPMMCC_R1_UPLOAD_MEM=1`. Writes a summary JSON path via `WPMMCC_R1_UPLOAD_MEM_OUT`
+    /// when set. Honesty: this is an in-process lab baseline (not a production SLO); RSS is
+    /// approximate (`ps` RSS on macOS / Linux); buffered-bytes claim is inferential from
+    /// pre-body reject (no Expect:100 → body not requested), not a precise allocator trace.
+    #[tokio::test]
+    async fn h05_r1_concurrent_upload_resident_memory_baseline() {
+        if std::env::var("WPMMCC_R1_UPLOAD_MEM").ok().as_deref() != Some("1") {
+            // Always-compiled; CI stays cheap. Run via scripts/measure-r1-upload-resident-memory.py.
+            return;
+        }
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        fn sample_rss_bytes() -> Option<u64> {
+            let pid = std::process::id().to_string();
+            let out = std::process::Command::new("ps")
+                .args(["-o", "rss=", "-p", &pid])
+                .output()
+                .ok()?;
+            let s = String::from_utf8_lossy(&out.stdout);
+            let kb: u64 = s.trim().split_whitespace().next()?.parse().ok()?;
+            Some(kb.saturating_mul(1024))
+        }
+
+        let concurrent: usize = std::env::var("WPMMCC_R1_UPLOAD_MEM_N")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20);
+        let (_dir, _state, base, handle) = spawn_cloud("h05-r1-mem-baseline").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut tokens = Vec::with_capacity(concurrent);
+        for i in 0..concurrent {
+            let (_uid, tok) = register_and_pay(
+                &client,
+                &base,
+                &format!("h05-r1-mem-{i}@quota.test"),
+                false,
+            )
+            .await;
+            tokens.push(tok);
+        }
+
+        let rss_before = sample_rss_bytes();
+        let mut peak = rss_before.unwrap_or(0);
+        let addr = base.trim_start_matches("http://").to_string();
+        let declared = template_scan::MAX_TPLPKG_BYTES;
+        let mut joins = Vec::with_capacity(concurrent);
+        for (i, tok) in tokens.into_iter().enumerate() {
+            let addr = addr.clone();
+            joins.push(tokio::spawn(async move {
+                let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+                let mut socket = BufReader::new(stream);
+                let headers = format!(
+                    "POST /v1/templates/upload HTTP/1.1\r\nHost: {addr}\r\n\
+                     Authorization: Bearer {tok}\r\n\
+                     Content-Type: application/octet-stream\r\n\
+                     X-Template-Slug: h05-r1-mem-{i}\r\n\
+                     X-Template-Name: H05 R1 Mem {i}\r\n\
+                     X-Template-Profile: web\r\n\
+                     X-Template-Visibility: free_public\r\n\
+                     X-Template-Version: 1.0.0\r\n\
+                     Content-Length: {declared}\r\n\
+                     Expect: 100-continue\r\nConnection: close\r\n\r\n"
+                );
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                let mut status = String::new();
+                tokio::time::timeout(StdDuration::from_secs(10), socket.read_line(&mut status))
+                    .await
+                    .expect("pre-body reject")
+                    .unwrap();
+                assert!(
+                    status.starts_with("HTTP/1.1 403 "),
+                    "worker {i}: expected 403, got {status:?}"
+                );
+                let mut rest = String::new();
+                let _ = tokio::time::timeout(StdDuration::from_secs(5), socket.read_to_string(&mut rest))
+                    .await;
+                status
+            }));
+        }
+
+        // Sample RSS while workers run.
+        let sampler = tokio::spawn(async move {
+            let mut peak_local = peak;
+            for _ in 0..40 {
+                if let Some(rss) = sample_rss_bytes() {
+                    peak_local = peak_local.max(rss);
+                }
+                tokio::time::sleep(StdDuration::from_millis(25)).await;
+            }
+            peak_local
+        });
+
+        for j in joins {
+            let _ = j.await.unwrap();
+        }
+        peak = sampler.await.unwrap().max(peak);
+        let rss_after = sample_rss_bytes();
+        if let Some(after) = rss_after {
+            peak = peak.max(after);
+        }
+
+        let delta = match (rss_before, rss_after) {
+            (Some(b), Some(a)) => Some(a.saturating_sub(b)),
+            _ => None,
+        };
+        // Declared bodies are 64 MiB each; if the app buffered all N bodies, RSS delta would
+        // approach N * 64 MiB. Pre-body reject should keep delta far below that.
+        let declared_total = (declared as u64).saturating_mul(concurrent as u64);
+        if let Some(d) = delta {
+            assert!(
+                d < declared_total / 4,
+                "RSS delta {d} too close to declared body total {declared_total}; \
+                 suspected full-body buffering (R1 lab heuristic)"
+            );
+        }
+
+        if let Ok(out) = std::env::var("WPMMCC_R1_UPLOAD_MEM_OUT") {
+            let summary = serde_json::json!({
+                "concurrent": concurrent,
+                "declared_body_bytes_each": declared,
+                "declared_body_bytes_total": declared_total,
+                "rss_before_bytes": rss_before,
+                "rss_after_bytes": rss_after,
+                "rss_peak_bytes": peak,
+                "rss_delta_bytes": delta,
+                "honesty": [
+                    "in-process cloud-api only; not a production SLO",
+                    "RSS via `ps -o rss=` is approximate (includes allocator arenas)",
+                    "buffered-bytes not measured directly; inferred from pre-body 403 + Expect:100-continue"
+                ]
+            });
+            let _ = std::fs::write(&out, format!("{}\n", serde_json::to_string_pretty(&summary).unwrap()));
+        }
 
         handle.abort();
     }
@@ -4338,12 +4868,21 @@ mod tests {
                 CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL);
                 CREATE TABLE billing_orders (order_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, sku TEXT NOT NULL, amount_cents INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
                 CREATE TABLE templates (id TEXT PRIMARY KEY, owner_user_id TEXT NOT NULL, slug TEXT NOT NULL, name TEXT NOT NULL, profile TEXT NOT NULL, visibility TEXT NOT NULL, latest_version TEXT NOT NULL, status TEXT NOT NULL, file_path TEXT NOT NULL, package_sha256 TEXT NOT NULL, description TEXT NOT NULL, created_at TEXT NOT NULL);
+                CREATE TABLE template_invite_codes (code_hash TEXT PRIMARY KEY, template_id TEXT NOT NULL REFERENCES templates(id), max_uses INTEGER NOT NULL, used_count INTEGER NOT NULL DEFAULT 0, expires_at TEXT, created_at TEXT NOT NULL);
+                INSERT INTO templates VALUES ('legacy', 'legacy_owner', 'legacy', 'Legacy', 'web', 'designated_paid', '1.0.0', 'active', 'f', 'h', '', '2026-01-01');
+                INSERT INTO template_invite_codes VALUES ('legacy_hash', 'legacy', 5, 2, NULL, '2026-01-01');
                 ",
             )
             .unwrap();
         }
         let upgraded = CloudDb::open(&db_path).unwrap();
         let conn = upgraded.conn.lock().unwrap();
+        let legacy_invite: (i64, Option<String>) = conn.query_row(
+            "SELECT used_count, disabled_at FROM template_invite_codes WHERE code_hash = 'legacy_hash'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap();
+        assert_eq!(legacy_invite, (2, None));
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM admin_audit_logs",
@@ -4963,6 +5502,225 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(acq["version"], "1.0.0", "grantees must still get prior latest");
+
+        handle.abort();
+    }
+
+    /// PUB-07: promote library/admin promotes an existing gray version to latest.
+    #[tokio::test]
+    async fn pub07_promote_gray_version_updates_latest() {
+        let (_dir, state, base, handle) = spawn_cloud("pub07-promote-gray").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "pub07@promote.test", true).await;
+
+        let pkg_v1 = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v1")]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "pub07-promote",
+                "name": "PUB07 Promote",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg_v1)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
+
+        let pkg_v2 = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v2")]);
+        let gray: serde_json::Value = client
+            .post(format!("{base}/v1/templates/{tpl_id}/versions"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "version": "1.1.0",
+                "changelog": "gray only",
+                "tplpkg_b64": B64.encode(&pkg_v2),
+                "rollout": "gray"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(gray["promoted"], false);
+        assert_eq!(gray["latest_version"], "1.0.0");
+
+        // Library path
+        let promoted = templates::promote_gray_version_to_latest(&state, &tpl_id, "1.1.0")
+            .await
+            .expect("promote gray");
+        assert_eq!(promoted.previous_latest_version, "1.0.0");
+        assert_eq!(promoted.latest_version, "1.1.0");
+
+        let latest: String = {
+            let conn = state.db.conn.lock().expect("db lock");
+            conn.query_row(
+                "SELECT latest_version FROM templates WHERE id = ?1",
+                params![tpl_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(latest, "1.1.0");
+
+        // Publish another gray and promote via admin HTTP (dry-run sample, no mail).
+        let pkg_v3 = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v3")]);
+        let gray2 = client
+            .post(format!("{base}/v1/templates/{tpl_id}/versions"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "version": "1.2.0",
+                "changelog": "gray 2",
+                "tplpkg_b64": B64.encode(&pkg_v3),
+                "rollout": "gray"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(gray2.status().is_success());
+
+        let admin: serde_json::Value = client
+            .post(format!(
+                "{base}/v1/admin/templates/{tpl_id}/versions/1.2.0/promote?gray_sample_percent=100&gray_sample_seed=7"
+            ))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin["ok"], true);
+        assert_eq!(admin["latest_version"], "1.2.0");
+        assert_eq!(admin["promoted"], true);
+        assert_eq!(admin["notify_dry_run"]["mail_sent"], false);
+        assert_eq!(admin["notify_dry_run"]["mode"], "full");
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pub07_promote_missing_version_404() {
+        let (_dir, state, base, handle) = spawn_cloud("pub07-promote-404").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "pub07@miss.test", true).await;
+
+        let pkg = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v1")]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "pub07-miss",
+                "name": "PUB07 Miss",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
+
+        let err = templates::promote_gray_version_to_latest(&state, &tpl_id, "9.9.9")
+            .await
+            .expect_err("missing version");
+        assert!(matches!(err, CloudError::NotFound(_)));
+
+        let http = client
+            .post(format!(
+                "{base}/v1/admin/templates/{tpl_id}/versions/9.9.9/promote"
+            ))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http.status(), StatusCode::NOT_FOUND);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pub07_promote_downgrade_409() {
+        let (_dir, state, base, handle) = spawn_cloud("pub07-promote-409").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_uid, tok) = register_and_pay(&client, &base, "pub07@down.test", true).await;
+
+        let pkg_v1 = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v1")]);
+        let pub_r: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "slug": "pub07-down",
+                "name": "PUB07 Down",
+                "profile": "web",
+                "visibility": "free_public",
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg_v1)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tpl_id = pub_r["template_id"].as_str().unwrap().to_string();
+
+        // Gray 1.1.0 then full 1.2.0 so 1.1.0 remains as a stored older candidate.
+        let pkg_v11 = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v11")]);
+        let gray = client
+            .post(format!("{base}/v1/templates/{tpl_id}/versions"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "version": "1.1.0",
+                "changelog": "gray",
+                "tplpkg_b64": B64.encode(&pkg_v11),
+                "rollout": "gray"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(gray.status().is_success());
+
+        let pkg_v12 = make_spec_tplpkg("web", vec![("scaffold/README.md", b"v12")]);
+        let full = client
+            .post(format!("{base}/v1/templates/{tpl_id}/versions"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "version": "1.2.0",
+                "changelog": "full",
+                "tplpkg_b64": B64.encode(&pkg_v12),
+                "rollout": "full"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(full.status().is_success());
+
+        let err = templates::promote_gray_version_to_latest(&state, &tpl_id, "1.1.0")
+            .await
+            .expect_err("downgrade");
+        assert!(matches!(err, CloudError::Conflict(_)));
+
+        let http = client
+            .post(format!(
+                "{base}/v1/admin/templates/{tpl_id}/versions/1.1.0/promote"
+            ))
+            .header("X-Admin-Secret", "admin_sec")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(http.status(), StatusCode::CONFLICT);
 
         handle.abort();
     }
@@ -6628,7 +7386,7 @@ mod tests {
             .unwrap();
         let dl_a = acq_a["download_url"].as_str().unwrap().to_string();
 
-        // 3. Publish 1.0.0+2 (bytes B) and reject underscore version on /versions
+        // 3. Reject an invalid version and a build-only bump, then publish a patch upgrade.
         let bad_v = client
             .post(format!("{base}/v1/templates/{tpl_id}/versions"))
             .bearer_auth(&tok)
@@ -6641,11 +7399,22 @@ mod tests {
             .unwrap();
         assert_eq!(bad_v.status(), StatusCode::BAD_REQUEST);
 
-        let pub_b = client
+        let build_only = client
             .post(format!("{base}/v1/templates/{tpl_id}/versions"))
             .bearer_auth(&tok)
             .json(&serde_json::json!({
                 "version": "1.0.0+2",
+                "tplpkg_b64": B64.encode(&pkg_b)
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(build_only.status(), StatusCode::CONFLICT);
+        let pub_b = client
+            .post(format!("{base}/v1/templates/{tpl_id}/versions"))
+            .bearer_auth(&tok)
+            .json(&serde_json::json!({
+                "version": "1.0.1+2",
                 "tplpkg_b64": B64.encode(&pkg_b)
             }))
             .send()
@@ -6666,7 +7435,7 @@ mod tests {
             .unwrap();
         assert_eq!(dup_a.status(), StatusCode::CONFLICT);
 
-        // 5. Historical 1.0.0+1 bytes A AND new 1.0.0+2 bytes B are BOTH intact and stored under immutable UUID keys!
+        // 5. Historical 1.0.0+1 bytes A and new 1.0.1+2 bytes B remain under immutable UUID keys.
         let got_a = client
             .get(format!("{base}{dl_a}"))
             .send()
@@ -9451,11 +10220,60 @@ mod tests {
         assert_eq!(pub_resp["ok"], true);
         assert_eq!(pub_resp["algorithm"], "ed25519");
         let meta_pub_b64 = pub_resp["public_key_b64"].as_str().unwrap().to_string();
-        assert_eq!(meta_pub_b64, state.template_public_key_b64());
+        let community = state.template_public_key_b64();
+        let official = state.official_template_public_key_b64();
+        assert_eq!(meta_pub_b64, community, "compat: public_key_b64 defaults to community");
+        assert_eq!(
+            pub_resp["community_public_key_b64"].as_str().unwrap(),
+            community
+        );
+        assert_eq!(
+            pub_resp["official_public_key_b64"].as_str().unwrap(),
+            official
+        );
         assert_ne!(
-            state.template_public_key_b64(),
+            community, official,
+            "META-PUBKEY-SPLIT: community and official template keys must be distinct"
+        );
+        assert_ne!(
+            community,
             state.relay_public_key_b64(),
             "PUB-06: /v1/meta/template-public-key must not equal relay ticket key"
+        );
+
+        let kind_official: serde_json::Value = client
+            .get(format!("{base}/v1/meta/template-public-key?kind=official"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            kind_official["public_key_b64"].as_str().unwrap(),
+            official,
+            "?kind=official selects official in public_key_b64"
+        );
+        assert_eq!(
+            kind_official["community_public_key_b64"].as_str().unwrap(),
+            community
+        );
+        assert_eq!(
+            kind_official["official_public_key_b64"].as_str().unwrap(),
+            official
+        );
+
+        let kind_community: serde_json::Value = client
+            .get(format!("{base}/v1/meta/template-public-key?kind=community"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            kind_community["public_key_b64"].as_str().unwrap(),
+            community
         );
 
         let (uid, tok) = register_and_pay(&client, &base, "signer@tpl.test", true).await;
@@ -9676,6 +10494,121 @@ mod tests {
             .unwrap();
         assert_eq!(cdn_sig, pkg_sig);
 
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn h05_cdn_download_rate_limit_by_signed_uid_and_ip_before_file_open() {
+        let dir = TempDir::new("h05-cdn-limit");
+        let state = CloudState::new(
+            CloudDb::open_in_memory().unwrap(),
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap()
+        .with_allow_mock_checkout_fallback(true)
+        .with_rate_limit_per_min(0) // Exercise CDN, not auth/acquire middleware.
+        .with_cdn_download_limit_per_min(1)
+        .with_trust_proxy_headers(true);
+        let (base, handle) = spawn_cloud_with_state(state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (_, owner) = register_and_pay(&client, &base, "owner@cdn-limit.test", true).await;
+        let pkg = make_spec_tplpkg("web", vec![]);
+        let published: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner)
+            .json(&serde_json::json!({
+                "slug": "h05-cdn-limit", "name": "CDN limit", "profile": "web",
+                "visibility": "free_public", "version": "1.0.0", "tplpkg_b64": B64.encode(&pkg)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let id = published["template_id"].as_str().unwrap();
+        let acquire = async |signed_in: bool| {
+            let mut req = client.post(format!("{base}/v1/templates/{id}/acquire"));
+            if signed_in {
+                req = req.bearer_auth(&owner);
+            }
+            let acq: serde_json::Value = req
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            format!("{base}{}", acq["download_url"].as_str().unwrap())
+        };
+        let download = async |url: String, ip: &str| {
+            client
+                .get(url)
+                .header("X-Forwarded-For", ip)
+                .send()
+                .await
+                .unwrap()
+        };
+        async fn assert_limited(resp: reqwest::Response) {
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            let retry: u64 = resp.headers()["Retry-After"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((1..=60).contains(&retry));
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(body["code"], "RATE_LIMITED");
+            assert_eq!(body["retry_after_secs"], retry);
+        }
+
+        let ip_a = "192.0.2.1";
+        let ip_b = "192.0.2.2";
+        let first = acquire(true).await;
+        let ok = download(first.clone(), ip_a).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert_eq!(ok.bytes().await.unwrap().as_ref(), pkg.as_slice());
+        // Even when saturated, a spent URL is an auth failure, not a 429.
+        assert_eq!(
+            download(first, ip_a).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_limited(download(acquire(true).await, ip_b).await).await; // same signed uid
+        assert_limited(download(acquire(false).await, ip_a).await).await; // same IP, no uid
+        for fresh_ip in [ip_b, "192.0.2.3"] {
+            assert_eq!(
+                download(acquire(false).await, fresh_ip).await.status(),
+                StatusCode::OK
+            );
+        }
+
+        // Missing bytes would produce 404 if the handler reached File::open.
+        let path: String = state
+            .db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT file_path FROM template_versions WHERE template_id = ?1 AND version = '1.0.0'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        fs::remove_file(path).unwrap();
+        let limited = acquire(false).await;
+        assert_limited(download(limited.clone(), ip_b).await).await;
+        assert_eq!(
+            download(limited, ip_b).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
         handle.abort();
     }
 
@@ -10295,6 +11228,18 @@ mod tests {
         assert_ne!(state.template_public_key_b64(), state.relay_public_key_b64());
         assert_ne!(state.template_public_key_b64(), state.registry_public_key_b64());
         assert_ne!(state.relay_public_key_b64(), state.registry_public_key_b64());
+        assert_ne!(
+            state.official_template_public_key_b64(),
+            state.template_public_key_b64()
+        );
+        assert_ne!(
+            state.official_template_public_key_b64(),
+            state.registry_public_key_b64()
+        );
+        assert_ne!(
+            state.official_template_public_key_b64(),
+            state.relay_public_key_b64()
+        );
 
         let err = state
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
@@ -10308,6 +11253,151 @@ mod tests {
             .with_signing_keys_marked_from_env()
             .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
             .is_ok());
+    }
+
+    #[test]
+    fn pub05_official_and_community_keys_cross_verify_fail_closed() {
+        let dir = TempDir::new("pub05-cross-key");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap();
+
+        let tpl_id = "tpl_cross_key";
+        let version = "2.0.0";
+        let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let owner = "user_owner";
+        let visibility = "free_public";
+
+        let official_sig = state.sign_template_package_v2_1(
+            tpl_id, version, sha, true, owner, visibility,
+        );
+        let community_sig = state.sign_template_package_v2_1(
+            tpl_id, version, sha, false, owner, visibility,
+        );
+        let official_pub = state.official_template_public_key_b64();
+        let community_pub = state.template_public_key_b64();
+        assert_ne!(official_pub, community_pub);
+        assert_eq!(
+            state.package_signing_public_key_b64(true),
+            official_pub
+        );
+        assert_eq!(
+            state.package_signing_public_key_b64(false),
+            community_pub
+        );
+
+        assert_eq!(
+            verify_cloud_tpl_package_signature_v2_1(
+                &official_pub,
+                tpl_id,
+                version,
+                sha,
+                &official_sig,
+                true,
+                owner,
+                visibility,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_cloud_tpl_package_signature_v2_1(
+                &community_pub,
+                tpl_id,
+                version,
+                sha,
+                &community_sig,
+                false,
+                owner,
+                visibility,
+            ),
+            Ok(false)
+        );
+
+        // Cross-key verify must fail-closed.
+        assert!(
+            verify_cloud_tpl_package_signature_v2_1(
+                &community_pub,
+                tpl_id,
+                version,
+                sha,
+                &official_sig,
+                true,
+                owner,
+                visibility,
+            )
+            .is_err(),
+            "official sig must not verify under community TEMPLATE pubkey"
+        );
+        assert!(
+            verify_cloud_tpl_package_signature_v2_1(
+                &official_pub,
+                tpl_id,
+                version,
+                sha,
+                &community_sig,
+                false,
+                owner,
+                visibility,
+            )
+            .is_err(),
+            "community sig must not verify under official pubkey"
+        );
+
+        // Dev auto-gen should have created a distinct official key file at 0600.
+        let official_path = dir.0.join("storage/cloud-official-template-ed25519.pkcs8");
+        assert!(official_path.is_file(), "dev auto-gen official key missing");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&official_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "official key file must be 0600, got {mode:#o}");
+        }
+    }
+
+    #[test]
+    fn pub05_production_requires_official_key_and_rejects_collision() {
+        let dir = TempDir::new("pub05-prod-official");
+        let db = CloudDb::open(&dir.0.join("cloud.sqlite")).unwrap();
+        let mut state = CloudState::new(
+            db,
+            dir.0.join("storage"),
+            "strong_billing_secret_123456".into(),
+            "strong_internal_secret_123456".into(),
+            "strong_cdn_secret_123456".into(),
+            "strong_admin_secret_123456".into(),
+        )
+        .unwrap()
+        .with_grant_hmac_secret("strong_grant_secret_123456".into());
+
+        // TEMPLATE + REGISTRY marked, but official still auto-gen → fail closed.
+        state.template_signing_key_from_env = true;
+        state.registry_signing_key_from_env = true;
+        state.official_template_signing_key_from_env = false;
+        let err = state
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .expect_err("missing official TEMPLATE signing key must fail closed");
+        assert!(
+            err.contains("WPMMCC_OFFICIAL_TEMPLATE_SIGNING"),
+            "unexpected err: {err}"
+        );
+
+        // Force official pubkey to collide with community TEMPLATE → fail closed.
+        state.official_template_signing_key = state.template_signing_key.clone();
+        state.official_template_signing_key_from_env = true;
+        let collide = state
+            .validate_production_readiness_with_flags("0.0.0.0:8787", Some("production"), false)
+            .expect_err("official/community pubkey collision must fail closed");
+        assert!(
+            collide.contains("官方模板") && collide.contains("社区模板"),
+            "unexpected collision err: {collide}"
+        );
     }
 
     #[tokio::test]
@@ -16570,8 +17660,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 79, "expected 79 Axum route paths");
-        assert_eq!(router_ops.len(), 85, "expected 85 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 81, "expected 81 Axum route paths");
+        assert_eq!(router_ops.len(), 87, "expected 87 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
@@ -18772,7 +19862,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn track_b_registry_bundle_single_asset_etag_and_admin_reload() {
+    async fn reg_02_track_b_registry_bundle_single_asset_etag_and_admin_reload() {
         let (_dir, state, base, handle) = spawn_cloud("track-b-dist").await;
         let bundle_dir = TempDir::new("track-b-bundle-dir");
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -18814,12 +19904,19 @@ mod tests {
             assert_eq!(env["asset_kind"], asset);
             assert!(!env["key_id"].as_str().unwrap_or("").is_empty());
             assert!(!env["expires_at"].as_str().unwrap_or("").is_empty());
+            assert!(!env["issued_at"].as_str().unwrap_or("").is_empty());
+            assert!(env["sequence"].as_u64().unwrap_or(0) > 0);
+            // New signs use schema_version=2 / wpmmcc-registry-v2 (schema in canonical).
+            let schema = env["schema_version"].as_u64().unwrap_or(1);
+            assert!(schema >= 2, "new registry envelopes should sign schema_version>=2");
             let msg = format!(
-                "wpmmcc-registry-v1\n{}\n{}\n{}\n{}\n{}",
+                "wpmmcc-registry-v2\n{schema}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 env["version"].as_str().unwrap(),
                 env["asset_kind"].as_str().unwrap(),
                 env["key_id"].as_str().unwrap(),
                 env["expires_at"].as_str().unwrap(),
+                env["issued_at"].as_str().unwrap(),
+                env["sequence"].as_u64().unwrap(),
                 env["payload_json"].as_str().unwrap()
             );
             let pub_bytes = B64.decode(pub_b64.as_bytes()).unwrap();
@@ -18839,6 +19936,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cached_res.status(), StatusCode::NOT_MODIFIED);
+        let timing: serde_json::Value = serde_json::from_slice(
+            cached_res.headers()["x-wpmmcc-registry-timing"].as_bytes(),
+        ).unwrap();
+        assert_eq!(timing.as_object().unwrap().len(), registry_dist::REGISTRY_ASSET_NAMES.len());
+        for &asset in registry_dist::REGISTRY_ASSET_NAMES {
+            let env = &bundle_json["envelopes"][asset];
+            assert_eq!(timing[asset], serde_json::json!([env["issued_at"], env["expires_at"]]));
+        }
 
         // Single asset endpoint works with or without `.json` suffix
         let single_res = client
@@ -18847,8 +19952,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(single_res.status(), StatusCode::OK);
+        let single_etag = single_res.headers()[axum::http::header::ETAG].clone();
         let single_env: registry_dist::SignedRegistryEnvelope = single_res.json().await.unwrap();
         assert_eq!(single_env.asset_kind, "mirrors.json");
+        let single_304 = client.get(format!("{base}/v1/meta/registry/mirrors.json"))
+            .header(axum::http::header::IF_NONE_MATCH, single_etag)
+            .send().await.unwrap();
+        assert_eq!(single_304.status(), StatusCode::NOT_MODIFIED);
+        let single_timing: serde_json::Value = serde_json::from_slice(
+            single_304.headers()["x-wpmmcc-registry-timing"].as_bytes(),
+        ).unwrap();
+        assert_eq!(single_timing, serde_json::json!({"mirrors.json": timing["mirrors.json"]}));
 
         // Update mirrors.json in bundle dir + reload via admin API (only if dir configured via state override)
         let custom_mirrors: serde_json::Value = {

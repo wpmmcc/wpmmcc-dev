@@ -37,7 +37,8 @@ use crate::daemon::{
     write_daemon_info_atomic,
 };
 use crate::{
-    CallerContext, CommandBus, L3PendingRequest, ProfileConfig, WorkspaceServiceSummary,
+    record_execution_index_result, CallerContext, CommandBus, L3PendingRequest, ProfileConfig,
+    WorkspaceServiceSummary,
     caller_audit_identity, canonical_project_scope, canonical_request_sha256,
     requires_l3_human_approval,
 };
@@ -739,14 +740,20 @@ fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str, 
             for exec in execs {
                 if let Some(pid) = exec.pid {
                     let alive = sys.process(Pid::from_u32(pid)).is_some();
-                    if !alive {
-                        let _ = bus.index().update_execution(
+                    if !alive
+                        && let Some(w) = record_execution_index_result(bus.index().update_execution(
                             &exec.execution_id,
                             OperationState::Unknown,
                             None,
                             None,
                             None,
                             Some(Utc::now().timestamp_millis()),
+                        ))
+                    {
+                        tracing::warn!(
+                            code = %w.code,
+                            message = %w.message,
+                            "execution history index update failed on startup orphan reconcile"
                         );
                     }
                 }
@@ -2202,14 +2209,20 @@ async fn handle_cancel_operation(
                     let _ =
                         wpmmcc_env_providers::process_mgr::kill_process_group_force(pid).await;
                 }
-                let _ = state.bus.index().update_execution(
+                if let Some(w) = record_execution_index_result(state.bus.index().update_execution(
                     &exec.execution_id,
                     OperationState::Cancelled,
                     None,
                     None,
                     None,
                     Some(now_ms),
-                );
+                )) {
+                    tracing::warn!(
+                        code = %w.code,
+                        message = %w.message,
+                        "execution history index update failed on owner cancel"
+                    );
+                }
             }
         }
         let should_emit_cancel = {
@@ -2233,13 +2246,19 @@ async fn handle_cancel_operation(
                     hint: "操作已收到取消请求并终止关联进程组。".to_string(),
                     retryable: false,
                 };
-                let _ = state.bus.index().update_operation_state(
+                if let Err(e) = state.bus.index().update_operation_state(
                     &id,
                     OperationState::Cancelled,
                     latest.result_json.as_ref(),
                     Some(&cancel_err),
                     now_ms,
-                );
+                ) {
+                    tracing::warn!(
+                        error = %e,
+                        operation_id = %id,
+                        "operation index update failed on owner cancel"
+                    );
+                }
                 cancelled_set.insert(id.clone())
             }
         };

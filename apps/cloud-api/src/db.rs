@@ -368,9 +368,6 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             UNIQUE (template_id, version)
         );
         CREATE INDEX IF NOT EXISTS idx_template_versions_tpl ON template_versions (template_id, created_at DESC);
-        -- PERF-02: keyset pagination for catalog list
-        CREATE INDEX IF NOT EXISTS idx_templates_list_keyset
-            ON templates (status, visibility, is_official, created_at DESC, id DESC);
 
         CREATE TABLE IF NOT EXISTS template_grants (
             template_id TEXT NOT NULL REFERENCES templates(id),
@@ -388,6 +385,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             max_uses INTEGER NOT NULL,
             used_count INTEGER NOT NULL DEFAULT 0,
             expires_at TEXT,
+            disabled_at TEXT,
             created_at TEXT NOT NULL
         );
 
@@ -594,7 +592,8 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     // H05 / PUB-03 §4.3: author delist remembers prior status so relist cannot auto-approve.
     ensure_sqlite_column(conn, "templates", "author_delist_prior_status", "TEXT")?;
     ensure_sqlite_column(conn, "templates", "author_delist_prior_review_status", "TEXT")?;
-    // PERF-02: existing DBs may predate the keyset index (CREATE TABLE IF NOT EXISTS skips it).
+    ensure_sqlite_column(conn, "template_invite_codes", "disabled_at", "TEXT")?;
+    // PERF-02: create this only after legacy templates have acquired `is_official`.
     conn.execute_batch(
         "CREATE INDEX IF NOT EXISTS idx_templates_list_keyset
             ON templates (status, visibility, is_official, created_at DESC, id DESC);",

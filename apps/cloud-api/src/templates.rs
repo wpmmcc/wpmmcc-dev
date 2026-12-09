@@ -29,7 +29,7 @@ use crate::{
         MAX_PUBLISHED_TEMPLATES, OFFICIAL_SYSTEM_USER_ID, count_user_published_templates,
         is_user_active_paid_member,
     },
-    security::client_ip_from_headers,
+    security::{client_ip_from_headers, extract_client_ip, rate_limited_response},
     sign_hmac_b64,
     storage::{hmac_sha256_hex, normalize_clean_object_key},
     template_scan::{
@@ -398,6 +398,80 @@ pub fn resolve_version_rollout(
     }
     // Fail-closed default for paid ACL templates: do not promote without explicit full.
     Ok(VersionRollout::Gray)
+}
+
+/// PUB-07: deterministic gray-rollout sampler (≈`percent`% of grantee ids).
+///
+/// Pure helper ready for a future timed auto-promote job — **not** wired to
+/// production scheduled promote. Uses blake3(`seed` ‖ `\0` ‖ `id`) so results
+/// are stable across runs/platforms. `percent` is clamped to `0..=100`.
+pub fn sample_grantee_ids_for_gray(
+    percent: u8,
+    seed: u64,
+    grantee_ids: &[String],
+) -> Vec<String> {
+    let percent = percent.min(100);
+    if percent == 0 || grantee_ids.is_empty() {
+        return Vec::new();
+    }
+    if percent == 100 {
+        return grantee_ids.to_vec();
+    }
+    grantee_ids
+        .iter()
+        .filter(|id| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&seed.to_le_bytes());
+            hasher.update(b"\0");
+            hasher.update(id.as_bytes());
+            let digest = hasher.finalize();
+            let bucket = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) % 100;
+            bucket < u64::from(percent)
+        })
+        .cloned()
+        .collect()
+}
+
+/// PUB-07 notify planning helper.
+///
+/// Full promote (library / admin) makes the version `latest` for **all** grantees;
+/// staged gray notify is still future work. This wrapper documents that intent and
+/// reuses [`sample_grantee_ids_for_gray`]: `percent=100` ≡ notify-all dry-run set;
+/// lower percents preview a stable gray cohort without sending mail.
+pub fn plan_gray_promote_recipients(
+    percent: u8,
+    seed: u64,
+    all_grantee_ids: &[String],
+) -> Vec<String> {
+    sample_grantee_ids_for_gray(percent, seed, all_grantee_ids)
+}
+
+/// Best-effort delete of a just-written CDN object after persist/scan failure.
+/// Never fails the primary error path: logs + metrics on Err, ignores missing.
+async fn best_effort_delete_published_object(
+    state: &CloudState,
+    obj_key: &str,
+    context: &str,
+) {
+    match state.object_store.delete_object(obj_key).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::debug!(
+                object_key = %obj_key,
+                context,
+                "PUB orphan cleanup: object already missing"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                object_key = %obj_key,
+                context,
+                "PUB orphan cleanup failed"
+            );
+            state.metrics.inc_cdn_orphan_cleanup_failed();
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -980,7 +1054,12 @@ pub async fn admin_publish_official_version(
     };
 
     if let Err(err) = persist_new_template_version(&state, &rec).await {
-        let _ = state.object_store.delete_object(&obj_key).await;
+        best_effort_delete_published_object(
+            &state,
+            &obj_key,
+            "admin_official_version_persist_failed",
+        )
+        .await;
         return Err(err);
     }
 
@@ -1105,7 +1184,12 @@ pub async fn publish_template_version(
     };
 
     if let Err(err) = persist_new_template_version(&state, &rec).await {
-        let _ = state.object_store.delete_object(&obj_key).await;
+        best_effort_delete_published_object(
+            &state,
+            &obj_key,
+            "community_version_persist_failed",
+        )
+        .await;
         return Err(err);
     }
 
@@ -1248,7 +1332,12 @@ async fn publish_template_bytes(
     };
 
     if let Err(err) = insert_template_and_version(state, &rec).await {
-        let _ = state.object_store.delete_object(&obj_key).await;
+        best_effort_delete_published_object(
+            state,
+            &obj_key,
+            "community_publish_persist_failed",
+        )
+        .await;
         return Err(err);
     }
 
@@ -1375,7 +1464,12 @@ async fn publish_official_template_bytes(
     };
 
     if let Err(err) = insert_template_and_version(state, &rec).await {
-        let _ = state.object_store.delete_object(&obj_key).await;
+        best_effort_delete_published_object(
+            state,
+            &obj_key,
+            "admin_official_publish_persist_failed",
+        )
+        .await;
         return Err(err);
     }
 
@@ -1553,30 +1647,33 @@ async fn ensure_version_not_duplicate(
     version: &str,
     latest_version: &str,
 ) -> Result<(), CloudError> {
-    if latest_version == version {
-        return Err(CloudError::Conflict(format!("模板版本 `{version}` 已存在")));
-    }
-    // H05 / PUB-08: refuse SemVer core downgrades before scan/store (fail-closed).
+    // PUB-08 gates publication before scan/store; ISS16's immutable object keys are unchanged.
     ensure_semver_not_downgrade(latest_version, version)?;
 
     let exists = if let Some(pg) = &state.pg_store {
         pg.template_version_exists(tpl_id, version).await?
     } else {
         let conn = state.db.conn.lock().expect("db lock");
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT 1 FROM template_versions WHERE template_id = ?1 AND version = ?2",
-                params![tpl_id, version],
-                |r| r.get(0),
-            )
-            .optional()?;
-        found.is_some()
+        sqlite_template_version_exists(&conn, tpl_id, version)?
     };
 
     if exists {
         return Err(CloudError::Conflict(format!("模板版本 `{version}` 已存在")));
     }
     Ok(())
+}
+
+fn sqlite_template_version_exists(
+    conn: &rusqlite::Connection,
+    tpl_id: &str,
+    version: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM template_versions
+         WHERE template_id = ?1 AND substr(version, 1, instr(version || '+', '+') - 1) = ?2)",
+        params![tpl_id, semver_without_build(version)],
+        |r| r.get(0),
+    )
 }
 
 async fn persist_new_template_version(
@@ -1588,16 +1685,16 @@ async fn persist_new_template_version(
     }
 
     let mut conn = state.db.conn.lock().expect("db lock");
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let cur_status: Option<String> = tx
+    let target: Option<(String, String)> = tx
         .query_row(
-            "SELECT status FROM templates WHERE id = ?1 AND status != 'deleted'",
+            "SELECT status, latest_version FROM templates WHERE id = ?1 AND status != 'deleted'",
             params![rec.tpl_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(cur_status) = cur_status else {
+    let Some((cur_status, latest)) = target else {
         return Err(CloudError::NotFound("模板不存在".to_string()));
     };
     if rec.admin_actor.is_none() && matches!(cur_status.as_str(), "suspended" | "banned") {
@@ -1605,6 +1702,12 @@ async fn persist_new_template_version(
             "该模板已被平台管理员下架封禁，作者无法通过发布新版本自行恢复，请联系管理员申诉解封。"
                 .to_string(),
         ));
+    }
+
+    // Two uploads may both pass the pre-scan check, including non-promoted gray versions.
+    ensure_semver_not_downgrade(&latest, rec.version)?;
+    if sqlite_template_version_exists(&tx, rec.tpl_id, rec.version)? {
+        return Err(CloudError::Conflict(format!("模板版本 `{}` 已存在", rec.version)));
     }
 
     tx.execute(
@@ -1905,6 +2008,38 @@ pub async fn create_invite_code(
     })))
 }
 
+pub async fn deactivate_invite_code(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath(tpl_id): AxumPath<String>,
+    Json(req): Json<RedeemCodeReq>,
+) -> Result<impl IntoResponse, CloudError> {
+    let authed = auth::authenticate_required(&state, &headers).await?;
+    let code_hash = hash_invite_code(&state.internal_hmac_secret, req.code.trim());
+    if let Some(pg) = &state.pg_store {
+        pg.deactivate_invite_code(&tpl_id, &authed.user_id, &code_hash).await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_template_owner(&tx, &tpl_id, &authed.user_id)?;
+        let matched = tx.execute(
+            "UPDATE template_invite_codes SET disabled_at = COALESCE(disabled_at, ?3)
+             WHERE template_id = ?1 AND code_hash = ?2",
+            params![tpl_id, code_hash, Utc::now().to_rfc3339()],
+        )?;
+        if matched == 0 {
+            return Err(CloudError::NotFound("兑换码无效".to_string()));
+        }
+        tx.commit()?;
+    }
+    // Prefer 200+JSON over 204 so OpenAPI route parity requires response content schemas.
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": tpl_id,
+        "disabled": true
+    })))
+}
+
 /// K03: Build the canonical HMAC-SHA256 signing payload for template grant webhooks,
 /// binding `{template_id}\n{timestamp}\n{nonce}\n` to the raw HTTP request body bytes.
 pub fn build_grant_webhook_signing_payload(
@@ -1948,7 +2083,8 @@ pub async fn redeem_invite_code(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row: Option<(String, i64, i64, Option<String>)> = tx
             .query_row(
-                "SELECT template_id, max_uses, used_count, expires_at FROM template_invite_codes WHERE code_hash = ?1",
+                "SELECT template_id, max_uses, used_count, expires_at FROM template_invite_codes
+                 WHERE code_hash = ?1 AND disabled_at IS NULL",
                 params![code_hash],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -2292,6 +2428,7 @@ pub async fn acquire_template(
     );
 
     // H05 / PUB-05: emit v2.1 covering is_official + owner_id + visibility; wire claims for verify.
+    // Advertise the pubkey that signed this package (official key vs community TEMPLATE key).
     let pkg_signature_b64 = state.sign_template_package_v2_1(
         &tpl_id,
         &version,
@@ -2300,7 +2437,7 @@ pub async fn acquire_template(
         &owner_id,
         &visibility,
     );
-    let registry_public_key_b64 = state.template_public_key_b64();
+    let registry_public_key_b64 = state.package_signing_public_key_b64(is_official);
 
     state.metrics.inc_templates_acquired();
 
@@ -2325,6 +2462,7 @@ pub async fn cdn_download(
     State(state): State<CloudState>,
     AxumPath((tpl_id, version)): AxumPath<(String, String)>,
     Query(q): Query<CdnQuery>,
+    req: Request,
 ) -> Result<Response, CloudError> {
     if Utc::now().timestamp() > q.exp {
         return Err(CloudError::Unauthorized("签名下载链接已过期".to_string()));
@@ -2376,6 +2514,14 @@ pub async fn cdn_download(
                 "CDN 下载 Nonce 无效、已使用或已过期".to_string(),
             ));
         }
+    }
+
+    // Only authenticated, unspent links can spend quota. Even a 429 consumes the
+    // one-time link: acquire a fresh one after Retry-After.
+    let ip = extract_client_ip(&req, state.trust_proxy_headers);
+    if let Err(wait) = state.cdn_download_limiter.check_user_and_ip(bind_uid, &ip) {
+        state.metrics.inc_rate_limited();
+        return Ok(rate_limited_response(wait));
     }
 
     let (status, file_path, pkg_sha, is_official, owner_id, visibility) =
@@ -2454,7 +2600,7 @@ pub async fn cdn_download(
         &owner_id,
         &visibility,
     );
-    let pub_key_b64 = state.template_public_key_b64();
+    let pub_key_b64 = state.package_signing_public_key_b64(is_official);
 
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::OK;
@@ -2552,6 +2698,196 @@ pub async fn admin_suspend_template(
         "ok": true,
         "template_id": tpl_id,
         "status": "suspended"
+    })))
+}
+
+/// Result of promoting a stored gray (or any non-latest) version to `latest_version`.
+#[derive(Debug, Clone)]
+pub struct PromoteGrayVersionResult {
+    pub template_id: String,
+    pub version: String,
+    pub previous_latest_version: String,
+    pub latest_version: String,
+    /// Active grant recipients (for notify dry-run / future staged mail).
+    pub grantee_ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PromoteGrayQuery {
+    /// Optional dry-run gray sample percent for response observability (default 10).
+    #[serde(default)]
+    pub gray_sample_percent: Option<u8>,
+    /// Optional dry-run sample seed (default 0).
+    #[serde(default)]
+    pub gray_sample_seed: Option<u64>,
+}
+
+/// PUB-07 library entry: promote an existing template version to `templates.latest_version`.
+///
+/// Fail-closed when the template is missing, the version row is missing, or the candidate
+/// would SemVer-downgrade vs current latest ([`ensure_semver_not_downgrade`]). Intended for
+/// admin / future cron callers — **not** wired to a production scheduler.
+pub async fn promote_gray_version_to_latest(
+    state: &CloudState,
+    tpl_id: &str,
+    version: &str,
+) -> Result<PromoteGrayVersionResult, CloudError> {
+    validate_semver(version)?;
+    if let Some(pg) = &state.pg_store {
+        return pg.promote_template_version_to_latest(tpl_id, version).await;
+    }
+
+    let mut conn = state.db.conn.lock().expect("db lock");
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let latest: Option<String> = tx
+        .query_row(
+            "SELECT latest_version FROM templates WHERE id = ?1 AND status != 'deleted'",
+            params![tpl_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(previous_latest) = latest else {
+        return Err(CloudError::NotFound("模板不存在".to_string()));
+    };
+
+    let ver_row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT version, file_path, package_sha256 FROM template_versions
+             WHERE template_id = ?1
+               AND substr(version, 1, instr(version || '+', '+') - 1) = ?2
+             LIMIT 1",
+            params![tpl_id, semver_without_build(version)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((stored_version, file_path, package_sha256)) = ver_row else {
+        return Err(CloudError::NotFound(format!(
+            "模板版本 `{version}` 不存在"
+        )));
+    };
+
+    ensure_semver_not_downgrade(&previous_latest, &stored_version)?;
+
+    let changed = tx.execute(
+        "UPDATE templates
+         SET latest_version = ?2,
+             file_path = ?3,
+             package_sha256 = ?4
+         WHERE id = ?1 AND status != 'deleted'",
+        params![tpl_id, stored_version, file_path, package_sha256],
+    )?;
+    if changed == 0 {
+        return Err(CloudError::NotFound("模板不存在".to_string()));
+    }
+
+    let grantee_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT grantee_user_id FROM template_grants
+             WHERE template_id = ?1 AND revoked_at IS NULL
+             ORDER BY grantee_user_id",
+        )?;
+        let rows = stmt.query_map(params![tpl_id], |r| r.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+
+    tx.commit()?;
+
+    Ok(PromoteGrayVersionResult {
+        template_id: tpl_id.to_string(),
+        version: stored_version.clone(),
+        previous_latest_version: previous_latest,
+        latest_version: stored_version,
+        grantee_ids,
+    })
+}
+
+/// Admin route `POST /v1/admin/templates/{id}/versions/{version}/promote`.
+///
+/// Promotes a stored gray version to latest. Response includes a notify dry-run sample
+/// (no mail). Scheduler/cron auto-promote remains open.
+pub async fn admin_promote_template_version(
+    State(state): State<CloudState>,
+    headers: HeaderMap,
+    AxumPath((tpl_id, version)): AxumPath<(String, String)>,
+    Query(q): Query<PromoteGrayQuery>,
+) -> Result<impl IntoResponse, CloudError> {
+    let actor = admin::verify_admin_role(
+        &state,
+        &headers,
+        &[AdminRole::SuperAdmin, AdminRole::TemplateReviewer],
+    )
+    .await?
+    .actor;
+
+    let result = promote_gray_version_to_latest(&state, &tpl_id, &version).await?;
+
+    let sample_percent = q.gray_sample_percent.unwrap_or(10);
+    let sample_seed = q.gray_sample_seed.unwrap_or(0);
+    let gray_sample =
+        plan_gray_promote_recipients(sample_percent, sample_seed, &result.grantee_ids);
+    // Full promote ⇒ notify-all dry-run set (percent=100); gray sampling is preview only.
+    let full_recipients =
+        plan_gray_promote_recipients(100, sample_seed, &result.grantee_ids);
+
+    if let Some(pg) = &state.pg_store {
+        pg.admin_insert_audit_log(
+            &actor,
+            "template.version.promote",
+            &tpl_id,
+            &serde_json::json!({
+                "version": result.version,
+                "previous_latest_version": result.previous_latest_version,
+            }),
+        )
+        .await?;
+    } else {
+        let mut conn = state.db.conn.lock().expect("db lock");
+        let tx = conn.transaction()?;
+        admin::insert_sqlite_audit_log(
+            &tx,
+            &actor,
+            "template.version.promote",
+            &tpl_id,
+            &serde_json::json!({
+                "version": result.version,
+                "previous_latest_version": result.previous_latest_version,
+            }),
+        )?;
+        tx.commit()?;
+    }
+
+    tracing::info!(
+        actor = %actor,
+        template_id = %result.template_id,
+        version = %result.version,
+        previous_latest = %result.previous_latest_version,
+        "template.version.promoted"
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "template_id": result.template_id,
+        "version": result.version,
+        "previous_latest_version": result.previous_latest_version,
+        "latest_version": result.latest_version,
+        "promoted": true,
+        "notify_dry_run": {
+            "mode": "full",
+            "grantee_count": result.grantee_ids.len(),
+            "full_recipient_ids": full_recipients,
+            "gray_sample_preview": {
+                "percent": sample_percent.min(100),
+                "seed": sample_seed,
+                "recipient_ids": gray_sample,
+            },
+            "mail_sent": false,
+            "note": "scheduler/cron auto-promote still open; this endpoint is manual/library only"
+        }
     })))
 }
 
@@ -3855,9 +4191,13 @@ pub fn validate_semver(version: &str) -> Result<(), CloudError> {
     Ok(())
 }
 
+pub(crate) fn semver_without_build(version: &str) -> &str {
+    version.split_once('+').map_or(version, |(v, _)| v)
+}
+
 /// Core SemVer tuple (major, minor, patch) after stripping pre-release / build metadata.
 fn semver_core_tuple(version: &str) -> Option<(u64, u64, u64)> {
-    let no_build = version.split_once('+').map(|(core, _)| core).unwrap_or(version);
+    let no_build = semver_without_build(version);
     let core = no_build
         .split_once('-')
         .map(|(core, _)| core)
@@ -3873,15 +4213,15 @@ fn semver_core_tuple(version: &str) -> Option<(u64, u64, u64)> {
 }
 
 fn semver_prerelease(version: &str) -> Option<&str> {
-    let no_build = version.split_once('+').map(|(core, _)| core).unwrap_or(version);
-    no_build.split_once('-').map(|(_, pre)| pre)
+    semver_without_build(version).split_once('-').map(|(_, pre)| pre)
 }
 
 /// H05 / PUB-08 fail-closed guard: refuse publishes that would move `latest_version`
-/// backwards by SemVer core precedence. Build-metadata-only bumps (`1.0.0+1` → `1.0.0+2`)
-/// stay allowed so ISS16 content-addressed uploads keep working; exact string duplicates
-/// remain a separate Conflict from [`ensure_version_not_duplicate`].
+/// backwards by SemVer core precedence. Build metadata never distinguishes two releases.
 pub fn ensure_semver_not_downgrade(latest: &str, candidate: &str) -> Result<(), CloudError> {
+    if semver_without_build(latest) == semver_without_build(candidate) {
+        return Err(CloudError::Conflict(format!("模板版本 `{candidate}` 已存在")));
+    }
     let latest_core = semver_core_tuple(latest).ok_or_else(|| {
         CloudError::BadRequest(format!("当前 latest_version `{latest}` 无法解析为 SemVer"))
     })?;
@@ -3901,7 +4241,7 @@ pub fn ensure_semver_not_downgrade(latest: &str, candidate: &str) -> Result<(), 
     }
 
     // Same major.minor.patch: a release (no pre) after a pre-release is an upgrade;
-    // a pre-release after a release is a downgrade. Distinct build metadata alone is OK.
+    // a pre-release after a release is a downgrade.
     match (semver_prerelease(latest), semver_prerelease(candidate)) {
         (None, Some(_)) => Err(CloudError::Conflict(format!(
             "模板版本 `{candidate}` 低于当前 latest_version `{latest}`（H05/PUB-08 SemVer 禁止降级）"
@@ -4403,12 +4743,19 @@ mod h05_semver_downgrade_tests {
     }
 
     #[test]
-    fn h05_semver_allows_upgrade_and_build_metadata_bump() {
+    fn h05_semver_allows_upgrade_but_rejects_build_only_bump() {
         assert!(ensure_semver_not_downgrade("1.0.0", "1.0.1").is_ok());
         assert!(ensure_semver_not_downgrade("1.0.0", "2.0.0").is_ok());
         assert!(ensure_semver_not_downgrade("1.0.0-beta.1", "1.0.0").is_ok());
-        // ISS16: content-addressed build bumps share core SemVer but remain publishable.
-        assert!(ensure_semver_not_downgrade("1.0.0+1", "1.0.0+2").is_ok());
+        assert!(ensure_semver_not_downgrade("1.0.0-beta.1+1", "1.0.0-beta.2+1").is_ok());
+        for (latest, candidate) in [
+            ("1.0.0+1", "1.0.0+2"),
+            ("1.0.0", "1.0.0+2"),
+            ("1.0.0+1", "1.0.0"),
+            ("1.0.0-beta.1+1", "1.0.0-beta.1+2"),
+        ] {
+            assert!(is_conflict(ensure_semver_not_downgrade(latest, candidate).unwrap_err()));
+        }
     }
 }
 
@@ -4573,8 +4920,11 @@ mod h05_signature_envelope_v2_tests {
         CloudState,
     };
     use crate::templates::{
-        VersionRollout, resolve_version_rollout, validate_invite_max_uses,
+        VersionRollout, plan_gray_promote_recipients, resolve_version_rollout,
+        sample_grantee_ids_for_gray, validate_invite_max_uses,
     };
+    use super::best_effort_delete_published_object;
+    use std::sync::atomic::Ordering;
     use base64::{Engine, engine::general_purpose::STANDARD as B64};
     use ring::signature::{UnparsedPublicKey, ED25519};
     use std::fs;
@@ -4610,6 +4960,85 @@ mod h05_signature_envelope_v2_tests {
     }
 
     #[test]
+    fn pub07_sample_grantee_ids_for_gray_percent_seed_stability() {
+        let ids: Vec<String> = (0..100).map(|i| format!("usr_{i:03}")).collect();
+        assert!(sample_grantee_ids_for_gray(0, 42, &ids).is_empty());
+        assert_eq!(sample_grantee_ids_for_gray(100, 42, &ids), ids);
+        // percent > 100 clamps to 100
+        assert_eq!(sample_grantee_ids_for_gray(255, 7, &ids), ids);
+
+        let a = sample_grantee_ids_for_gray(25, 99, &ids);
+        let b = sample_grantee_ids_for_gray(25, 99, &ids);
+        assert_eq!(a, b, "same seed must be stable");
+        assert!(!a.is_empty());
+        assert!(a.len() < ids.len());
+        // Different seed should usually differ (not required for correctness, but
+        // catches accidental seed-ignoring implementations).
+        let c = sample_grantee_ids_for_gray(25, 100, &ids);
+        assert_ne!(a, c);
+
+        // plan_gray_promote_recipients is a documented thin wrapper; full=100 ≡ all.
+        assert_eq!(plan_gray_promote_recipients(100, 99, &ids), ids);
+        assert_eq!(plan_gray_promote_recipients(25, 99, &ids), a);
+    }
+
+    #[tokio::test]
+    async fn cdn_orphan_log_best_effort_delete_surfaces_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "wpmmcc-cdn-orphan-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let db = CloudDb::open(&dir.join("cloud.sqlite")).unwrap();
+        let state = CloudState::new(
+            db,
+            dir.join("storage"),
+            "bill_sec".into(),
+            "internal_sec".into(),
+            "cdn_sec".into(),
+            "admin_sec".into(),
+        )
+        .unwrap();
+
+        let before = state
+            .metrics
+            .cdn_orphan_cleanup_failed_total
+            .load(Ordering::Relaxed);
+
+        // Missing object → Ok(false): debug/ignore, no counter bump.
+        best_effort_delete_published_object(
+            &state,
+            "templates/tpl_x/ver_missing.tplpkg",
+            "unit_test_missing",
+        )
+        .await;
+        assert_eq!(
+            state
+                .metrics
+                .cdn_orphan_cleanup_failed_total
+                .load(Ordering::Relaxed),
+            before
+        );
+
+        // Directory-prefix key → Err: warn path + counter bump (still best-effort).
+        best_effort_delete_published_object(
+            &state,
+            "templates/tpl_x/",
+            "unit_test_bad_key",
+        )
+        .await;
+        assert_eq!(
+            state
+                .metrics
+                .cdn_orphan_cleanup_failed_total
+                .load(Ordering::Relaxed),
+            before + 1
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn stab06_invite_max_uses_range_contract() {
         assert_eq!(validate_invite_max_uses(1).unwrap(), 1);
         assert_eq!(validate_invite_max_uses(10_000).unwrap(), 10_000);
@@ -4640,14 +5069,20 @@ mod h05_signature_envelope_v2_tests {
         let version = "1.0.0";
         let sha = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
         let sig_b64 = state.sign_template_package(tpl_id, version, sha, true);
-        let pub_b64 = state.template_public_key_b64();
+        // PUB-05: official packages are signed with the independent official key.
+        let pub_b64 = state.official_template_public_key_b64();
         let pub_bytes = B64.decode(pub_b64.as_bytes()).unwrap();
         let sig_bytes = B64.decode(sig_b64.as_bytes()).unwrap();
         let pk = UnparsedPublicKey::new(&ED25519, &pub_bytes);
         assert_ne!(
             state.template_public_key_b64(),
             state.relay_public_key_b64(),
-            "PUB-06: template package key must differ from relay ticket key"
+            "PUB-06: community template package key must differ from relay ticket key"
+        );
+        assert_ne!(
+            state.official_template_public_key_b64(),
+            state.template_public_key_b64(),
+            "PUB-05: official template key must differ from community TEMPLATE key"
         );
 
         let ok_msg = cloud_tpl_canonical_message_v2(tpl_id, version, sha, true);
@@ -4657,6 +5092,15 @@ mod h05_signature_envelope_v2_tests {
         assert!(
             pk.verify(flipped.as_bytes(), &sig_bytes).is_err(),
             "flipping is_official without resign must fail"
+        );
+
+        // Cross-key: community TEMPLATE pubkey must not verify an official signature.
+        let community_pub_bytes =
+            B64.decode(state.template_public_key_b64().as_bytes()).unwrap();
+        let community_pk = UnparsedPublicKey::new(&ED25519, &community_pub_bytes);
+        assert!(
+            community_pk.verify(ok_msg.as_bytes(), &sig_bytes).is_err(),
+            "official package must not verify under community TEMPLATE pubkey"
         );
 
         // v1 message must not verify a v2 signature (clients may accept legacy v1 separately).
