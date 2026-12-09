@@ -994,6 +994,8 @@ export async function publishTemplateVersion(
     Authorization: `Bearer ${token.trim()}`,
     "X-Template-Version": encodeHeaderValue(params.version),
     "X-Template-Changelog": encodeHeaderValue(params.changelog ?? ""),
+    // PUB-07: creator "发布新版本" is an intentional living upgrade — promote full, not gray.
+    "X-Wpmmcc-Version-Rollout": "full",
   };
 
   const resp = await fetch(
