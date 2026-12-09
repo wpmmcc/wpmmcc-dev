@@ -518,10 +518,18 @@ models = ["qwen2.5:7b-instruct-q4_K_M"]
             &executable,
             r#"#!/usr/bin/env python3
 from http.server import BaseHTTPRequestHandler, HTTPServer
-import json, os
+import json, os, socketserver
 from pathlib import Path
 models_dir = Path(os.environ["OLLAMA_MODELS"])
 models_dir.mkdir(parents=True, exist_ok=True)
+# Match project_model_servers fixture: reuse + explicit bind so macOS CI
+# does not lose the probe TcpListener's TIME_WAIT race.
+class LocalHttpServer(HTTPServer):
+    allow_reuse_address = True
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = self.server_address[0]
+        self.server_port = self.server_address[1]
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.reply({"models": []})
@@ -544,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 host, _, port = os.environ["OLLAMA_HOST"].rpartition(":")
-HTTPServer((host, int(port)), Handler).serve_forever()
+LocalHttpServer((host, int(port)), Handler).serve_forever()
 "#,
         )
         .unwrap();
