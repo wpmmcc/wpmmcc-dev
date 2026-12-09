@@ -174,6 +174,8 @@ class LocalMockHarness:
         self.cloud_url = ""
         self.relay_url = ""
         self.checks_passed = 0
+        self.template_official_pubkey_b64 = ""
+        self.template_community_pubkey_b64 = ""
         self.validation_keypair = generate_keypair()
 
     def evidence(self, package: Path, level: str = "env_live") -> dict:
@@ -244,7 +246,12 @@ class LocalMockHarness:
         st_tpk, tpk_resp = http_json(f"{self.cloud_url}/v1/meta/template-public-key")
         self.assert_true(st_tpk == 200 and bool(tpk_resp.get("public_key_b64")), "template public key fetch failed")
         # A8/K30: Non-official template registries disable silent TOFU; explicitly pin test cloud-api pubkey for test profiles.
+        # Official packages advertise official_public_key_b64; community packages advertise community/public_key_b64.
         tpl_pub_b64 = str(tpk_resp["public_key_b64"])
+        official_pub_b64 = str(tpk_resp.get("official_public_key_b64") or tpl_pub_b64)
+        community_pub_b64 = str(tpk_resp.get("community_public_key_b64") or tpl_pub_b64)
+        self.template_official_pubkey_b64 = official_pub_b64
+        self.template_community_pubkey_b64 = community_pub_b64
         for prof in ("mock-free", "mock-paid-collab", "mock-paid-creator"):
             prof_dir = self.home_dir / f".wpmmcc-dev-{prof}"
             prof_dir.mkdir(parents=True, exist_ok=True)
@@ -336,6 +343,11 @@ class LocalMockHarness:
     ) -> tuple[int, dict[str, Any]]:
         env = isolated_fixture_env(self.home_dir)
         env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
+        # Dual-key localhost registry: official packages advertise official pubkey.
+        if self.template_official_pubkey_b64:
+            env["WPMMCC_OFFICIAL_TEMPLATE_PUBKEY_B64"] = self.template_official_pubkey_b64
+        if self.template_community_pubkey_b64:
+            env["WPMMCC_COMMUNITY_TEMPLATE_PUBKEY_B64"] = self.template_community_pubkey_b64
 
         def _invoke(ui_ticket: str | None = None) -> tuple[int, dict[str, Any]]:
             cmd = [str(self.cli_bin), "--json", "--profile", profile]

@@ -11897,20 +11897,30 @@ impl CommandBus {
         }
 
         // Non-official registries: still validate local pin store fail-closed (M-04) and DISABLE silent TOFU (A8 / K30).
+        // A single host may advertise community *or* official package keys; once the operator has
+        // pinned the registry, accept the explicit official allow-list / community pin env keys too.
         let pins = self.load_trusted_template_registries()?;
         if let Some(existing) = pins.get(norm_base) {
-            if existing != advertised_pubkey_b64 {
-                return Err(CommandError {
-                    code: ErrorCode::AuthScopeViolation,
-                    message: format!(
-                        "模板注册表 `{norm_base}` 的 Ed25519 公钥发生未授权变更，已阻断安装"
-                    ),
-                    hint: "如确认该仓库轮换了签名公钥，请人工核验后执行 `wpmmcc-dev template trust-reset`（或在桌面端重置信任钉扎）或设置 WPMMCC_TEMPLATE_REGISTRY_PUBKEY。"
-                        .to_string(),
-                    retryable: false,
-                });
+            if existing == advertised_pubkey_b64 {
+                return Ok((existing.clone(), false));
             }
-            return Ok((existing.clone(), false));
+            if official_allowlist.iter().any(|p| p == advertised_pubkey_b64) {
+                return Ok((advertised_pubkey_b64.to_string(), false));
+            }
+            if let Some(community) = community_pin.map(str::trim).filter(|s| !s.is_empty())
+                && community == advertised_pubkey_b64
+            {
+                return Ok((community.to_string(), false));
+            }
+            return Err(CommandError {
+                code: ErrorCode::AuthScopeViolation,
+                message: format!(
+                    "模板注册表 `{norm_base}` 的 Ed25519 公钥发生未授权变更，已阻断安装"
+                ),
+                hint: "如确认该仓库轮换了签名公钥，请人工核验后执行 `wpmmcc-dev template trust-reset`（或在桌面端重置信任钉扎）或设置 WPMMCC_TEMPLATE_REGISTRY_PUBKEY。"
+                    .to_string(),
+                retryable: false,
+            });
         }
 
         Err(CommandError {
