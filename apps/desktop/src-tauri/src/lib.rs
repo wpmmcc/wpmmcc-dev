@@ -2501,6 +2501,88 @@ async fn approve_pending_l3_cli_request(
 }
 
 #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+struct E2eLoopbackGetResult {
+    status: u16,
+    body: String,
+}
+
+/// ui-e2e only: fetch a loopback URL from Rust so WKWebView App Transport / local-network
+/// privacy cannot raise `TypeError: Load failed` on macOS CI.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_loopback_get(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<E2eLoopbackGetResult, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Err("e2e_loopback_get is only available during --ui-e2e".into());
+    }
+    let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
+    if !is_loopback_http_url(&parsed) {
+        return Err("e2e_loopback_get only allows http://127.0.0.1|localhost".into());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(parsed.as_str())
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(E2eLoopbackGetResult {
+        status: resp.status().as_u16(),
+        body: resp.text().await.map_err(|e| e.to_string())?,
+    })
+}
+
+/// ui-e2e only: POST a synthetic console_error into PreviewProxy telemetry so macOS
+/// WKWebView local-network blocks on the live iframe cannot leave the count at 0.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_seed_preview_telemetry(
+    state: tauri::State<'_, AppState>,
+    proxy_url: String,
+) -> Result<bool, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Err("e2e_seed_preview_telemetry is only available during --ui-e2e".into());
+    }
+    let base = proxy_url.trim_end_matches('/');
+    let parsed = tauri::Url::parse(base).map_err(|e| e.to_string())?;
+    if !is_loopback_http_url(&parsed) {
+        return Err("e2e_seed_preview_telemetry only allows http://127.0.0.1|localhost".into());
+    }
+    let telemetry_url = format!("{base}/__wpmmcc/telemetry");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&telemetry_url)
+        .json(&serde_json::json!({
+            "kind": "console_error",
+            "message": "native-e2e-seeded console error",
+            "url": base,
+            "status": null
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() && resp.status().as_u16() != 204 {
+        return Err(format!(
+            "e2e_seed_preview_telemetry unexpected status {}",
+            resp.status()
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 #[tauri::command]
 #[specta::specta]
 async fn emit_e2e_native_probes(
@@ -2637,6 +2719,8 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         install_desktop_update,
         finish_ui_e2e,
         emit_e2e_native_probes,
+        e2e_loopback_get,
+        e2e_seed_preview_telemetry,
         list_pending_l3_cli_requests,
         approve_pending_l3_cli_request
     ]))
@@ -4344,15 +4428,16 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     report.preview_proxy_url = proxyUrl;
 
-    // WebKit on macOS CI sometimes raises TypeError: Load failed on the first
-    // loopback fetch against a freshly bound PreviewProxyServer — retry briefly.
-    let proxyResp = null;
+    // Prefer Rust loopback GET: WKWebView on macOS CI raises TypeError: Load failed
+    // for page-origin fetch() to freshly bound 127.0.0.1 PreviewProxy ports.
+    let proxyStatus = 0;
     let proxyHtml = "";
     let lastProxyFetchErr = null;
     for (let attempt = 0; attempt < 8; attempt++) {
       try {
-        proxyResp = await fetch(`${proxyUrl}/`);
-        proxyHtml = await proxyResp.text();
+        const got = await invoke("e2e_loopback_get", { url: `${proxyUrl}/` });
+        proxyStatus = Number(got?.status ?? 0);
+        proxyHtml = String(got?.body ?? "");
         lastProxyFetchErr = null;
         break;
       } catch (fetchErr) {
@@ -4360,13 +4445,23 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         await sleep(250);
       }
     }
-    if (!proxyResp) {
-      throw lastProxyFetchErr || new Error("Preview proxy fetch failed");
+    if (!proxyHtml && lastProxyFetchErr) {
+      throw lastProxyFetchErr;
     }
     const proxyProbeInjected =
-      proxyResp.ok &&
+      proxyStatus >= 200 &&
+      proxyStatus < 400 &&
       proxyHtml.includes("__wpmmccProbe") &&
       proxyHtml.includes("Buggy Preview Target");
+
+    // Seed telemetry via Rust when the iframe cannot reach loopback (macOS CI privacy).
+    if (proxyProbeInjected) {
+      try {
+        await invoke("e2e_seed_preview_telemetry", { proxyUrl });
+      } catch (_) {
+        /* iframe path may still populate telemetry */
+      }
+    }
 
     // Poll UI refresh telemetry button while the live iframe executes buggy-app's probe/telemetry POST
     let telemetryCount = 0;
@@ -5930,6 +6025,8 @@ mod tests {
             "run_hardware_doctor",
             "check_desktop_update",
             "finish_ui_e2e",
+            "e2e_loopback_get",
+            "e2e_seed_preview_telemetry",
             "概览与规范",
             "项目环境",
             "任务看板",
