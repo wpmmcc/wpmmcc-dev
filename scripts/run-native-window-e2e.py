@@ -537,7 +537,8 @@ def main() -> int:
                 and bool(exported_tarball_raw.strip())
                 and pathlib.Path(exported_tarball_raw.strip()).is_file()
             )
-            mirrors_cached_path = profile_data_dir / "registry" / "mirrors.json"
+            # REG-01: custom registry refresh installs under registry/custom/.
+            mirrors_cached_path = profile_data_dir / "registry" / "custom" / "mirrors.json"
             mirrors_cached_exists = mirrors_cached_path.is_file()
             project_dir_still_on_disk = (
                 created_project_dir is not None

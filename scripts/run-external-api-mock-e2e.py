@@ -3280,7 +3280,8 @@ class ExternalMockE2EHarness:
             self.mock_state.runtime_archive_bytes = archive_bytes
 
         profile_data_dir = self.home_dir / f".wpmmcc-dev-{self.profile_name}"
-        mirrors_cached = profile_data_dir / "registry" / "mirrors.json"
+        # REG-01: custom `registry refresh` installs under registry/custom/.
+        mirrors_cached = profile_data_dir / "registry" / "custom" / "mirrors.json"
 
         # Negative: tampered Ed25519 envelope MUST be rejected and NOT written
         _, bad_reg = self.run_cli_interactive_l3(
