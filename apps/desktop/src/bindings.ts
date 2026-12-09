@@ -36,6 +36,16 @@ export const commands = {
 	installDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateInstallDto_Serialize>("install_desktop_update", undefined, options),
 	finishUiE2e: (report: JsonPayload, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("finish_ui_e2e", { report }, options),
 	emitE2eNativeProbes: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("emit_e2e_native_probes", undefined, options),
+	/**
+	 *  ui-e2e only: fetch a loopback URL from Rust so WKWebView App Transport / local-network
+	 *  privacy cannot raise `TypeError: Load failed` on macOS CI.
+	 */
+	e2eLoopbackGet: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<E2eLoopbackGetResult>("e2e_loopback_get", { url }, options),
+	/**
+	 *  ui-e2e only: POST a synthetic console_error into PreviewProxy telemetry so macOS
+	 *  WKWebView local-network blocks on the live iframe cannot leave the count at 0.
+	 */
+	e2eSeedPreviewTelemetry: (proxyUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("e2e_seed_preview_telemetry", { proxyUrl }, options),
 	listPendingL3CliRequests: (options?: InvokeOptions) => __TAURI_INVOKE<L3PendingRequestDto_Serialize[]>("list_pending_l3_cli_requests", undefined, options),
 	approvePendingL3CliRequest: (requestId: string, ttlSecs: number | null, options?: InvokeOptions) => __TAURI_INVOKE<L3ApprovalTicketDto_Serialize>("approve_pending_l3_cli_request", { requestId, ttlSecs }, options),
 };
@@ -1619,6 +1629,11 @@ export type DynamicCommandResponse_Serialize = {
 	data: JsonPayload | null,
 	error: CommandError | null,
 	meta: ResponseMeta_Serialize,
+};
+
+export type E2eLoopbackGetResult = {
+	status: number,
+	body: string,
 };
 
 /**  Environment provider action (`env.control`). */
