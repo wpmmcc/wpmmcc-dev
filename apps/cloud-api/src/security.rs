@@ -103,6 +103,7 @@ pub fn build_cors_layer(origins: &[String]) -> CorsLayer {
             HeaderName::from_static("x-template-license"),
             HeaderName::from_static("x-template-upstream-url"),
             HeaderName::from_static("x-template-changelog"),
+            HeaderName::from_static("x-wpmmcc-version-rollout"),
             HeaderName::from_static("x-validation-bundle"),
             HeaderName::from_static("x-billing-signature"),
             HeaderName::from_static("x-grant-signature"),
