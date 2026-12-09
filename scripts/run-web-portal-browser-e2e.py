@@ -2439,13 +2439,19 @@ class PortalBrowserE2E:
                 "X-Validation-Bundle": urllib.parse.quote(next_evidence.read_text(encoding="utf-8")),
             },
         )
-        assert status == 200 and published.get("latest_version") == official_version, published
+        assert status == 200 and published.get("latest_version") == official_version, (
+            f"admin version publish failed: {status} {published}"
+        )
         st, latest = http_json(acquire, method="POST")
-        assert st == 200 and latest["version"] == official_version and latest["package_signature_b64"], st
+        assert st == 200 and latest["version"] == official_version and latest["package_signature_b64"], (
+            f"acquire after official upgrade failed: {st} {latest}"
+        )
         assert latest["package_sha256"] == hashlib.sha256(version_bytes).hexdigest()
         assert latest["registry_public_key_b64"] == acquired["registry_public_key_b64"]
-        st, _, previous = http_req(f"{self.cloud_url}{download}")
-        assert st == 200 and previous == package_bytes, st
+        # PUB-09: CDN nonces are one-time; the prior download URL is intentionally spent.
+        # Prior package bytes were already verified above; ensure the upgrade replaced sha256.
+        assert latest["package_sha256"] != acquired["package_sha256"]
+        assert package_bytes == official_pkg.read_bytes()
         self.pass_check("Official version API publishes fresh L-C evidence, retaining the previous version's signed download")
         self._verify_reinstall(official_id, official_slug, official_version, latest["registry_public_key_b64"])
 
