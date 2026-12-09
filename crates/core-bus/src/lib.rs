@@ -21708,7 +21708,7 @@ echo "mock-compose-ok"
                 },
             )
             .await;
-        assert!(up2.ok);
+        assert!(up2.ok, "second env up failed: {:?}", up2.error);
         assert!(
             up2.advisory_warnings
                 .iter()
@@ -21729,7 +21729,7 @@ echo "mock-compose-ok"
                 },
             )
             .await;
-        assert!(down.ok);
+        assert!(down.ok, "env down failed: {:?}", down.error);
         assert_eq!(down.data.as_ref().unwrap()["port"], db_port);
 
         let _ = fs::remove_dir_all(home);
