@@ -1568,8 +1568,28 @@ enum RemoteLeaseSub {
     },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Windows default thread stack (~1 MiB) overflows while clap-parsing the large
+    // `Commands` enum / tokio runtime bootstrap. Keep a roomy stack on every OS.
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    let thread = std::thread::Builder::new()
+        .name("wpmmcc-dev-main".into())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime for wpmmcc-dev");
+            rt.block_on(async_main());
+        })
+        .expect("failed to spawn wpmmcc-dev-main thread");
+    match thread.join() {
+        Ok(()) => {}
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn async_main() {
     let cli = Cli::parse();
     let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let emit_json = cli.json || !std::io::stdout().is_terminal();

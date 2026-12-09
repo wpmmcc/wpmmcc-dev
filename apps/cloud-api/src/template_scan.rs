@@ -595,7 +595,12 @@ fn read_entry_streaming_scan<R: Read>(
         };
         scan_text_for_secrets(&combined, location)?;
         if combined.len() > ENTRY_SCAN_OVERLAP_BYTES {
-            carry = combined[combined.len() - ENTRY_SCAN_OVERLAP_BYTES..].to_string();
+            // Overlap must start on a UTF-8 char boundary (CJK/emoji in templates).
+            let mut start = combined.len() - ENTRY_SCAN_OVERLAP_BYTES;
+            while start > 0 && !combined.is_char_boundary(start) {
+                start -= 1;
+            }
+            carry = combined[start..].to_string();
         } else {
             carry = combined;
         }
@@ -938,6 +943,31 @@ mod tests {
             builder.finish().unwrap();
         }
         zstd::stream::encode_all(std::io::Cursor::new(&tar_buf), 3).unwrap()
+    }
+
+    #[test]
+    fn streaming_scan_overlap_survives_multibyte_utf8_boundary() {
+        // Reproduce P0-04 Nightly panic: carry slice must not start mid-codepoint.
+        let mut payload = String::new();
+        while payload.len() < ENTRY_SCAN_CHUNK_BYTES + 64 {
+            payload.push_str("先扫描再发布，模板安全检查重叠窗口。");
+        }
+        let bytes = payload.as_bytes();
+        let mut entry_buf = Vec::new();
+        let mut chunk = vec![0u8; ENTRY_SCAN_CHUNK_BYTES];
+        let mut warnings = Vec::new();
+        let mut floating = Vec::new();
+        read_entry_streaming_scan(
+            &mut std::io::Cursor::new(bytes),
+            MAX_TPLPKG_BYTES + 1,
+            "test/utf8-overlap.txt",
+            &mut entry_buf,
+            &mut chunk,
+            &mut warnings,
+            &mut floating,
+        )
+        .expect("UTF-8 overlap scan must not panic or reject clean CJK text");
+        assert_eq!(entry_buf, bytes);
     }
 
     #[test]

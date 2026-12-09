@@ -929,9 +929,6 @@ class SixPlatformRunner:
         proj_b = self.tmp_root / "plat05-proj-b"
         setup_http_project(proj_a, "Plat05 A", "PLAT05_BODY_A")
         setup_http_project(proj_b, "Plat05 B", "PLAT05_BODY_B")
-        # B3: CLI env up requires prior human exec trust (HumanUi auto-grants; LocalCli does not).
-        self.trust_project_dir(proj_a)
-        self.trust_project_dir(proj_b)
 
         subprocess.run(["git", "init", "-b", "main"], cwd=proj_a, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "plat05@example.com"], cwd=proj_a, check=True, capture_output=True)
@@ -943,8 +940,6 @@ class SixPlatformRunner:
         assert_true(rc_wt == 0 and env_wt.get("ok"), f"PLAT-05 worktree create failed: {env_wt}")
         wt_dir = Path(env_wt["data"]["path"])
         (wt_dir / "site" / "index.html").write_text("<!doctype html><h1>PLAT05_BODY_WORKTREE</h1>\n", encoding="utf-8")
-        # Worktree roots do not inherit exec trust; grant explicitly before env up.
-        self.trust_project_dir(wt_dir)
 
         targets = [
             (proj_a, "PLAT05_BODY_A"),
@@ -954,6 +949,9 @@ class SixPlatformRunner:
         ports: dict[Path, int] = {}
         for d, _ in targets:
             self.active_env_dirs.append((self.profile, d))
+            # B3/H02: trust is bound to one root per project_id. Main + worktree share the
+            # same project_id, so re-bind trust to *this* root immediately before env up.
+            self.trust_project_dir(d)
             rc_u, env_u, err_u = self.run_cli(["env", "up", "--service", "site"], project_dir=d)
             assert_true(rc_u == 0 and env_u.get("ok"), f"PLAT-05 env up failed for {d}: rc={rc_u} env={env_u} stderr={err_u!r}")
             alloc = env_u["data"].get("allocated_ports", {})
