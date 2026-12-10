@@ -597,27 +597,44 @@ class SixPlatformRunner:
         if ui_ticket:
             cmd.extend(["--ui-ticket", ui_ticket])
         cmd.extend(args)
-        # Prefer PIPE capture over TemporaryFile: Windows runners sometimes yield empty
-        # stdout/stderr handles with TemporaryFile inheritance while the CLI still exits.
+        # Windows: avoid PIPE deadlocks (child blocked on full stderr pipe) that can
+        # wedge even subprocess.run(timeout=...) inside a daemon worker thread for the
+        # entire PLAT wall clock. Capture to files instead.
+        out_path = self.tmp_root / f"cli-out-{secrets.token_hex(4)}.txt"
+        err_path = self.tmp_root / f"cli-err-{secrets.token_hex(4)}.txt"
         try:
-            proc = subprocess.run(
-                cmd,
-                env=clean_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=timeout,
-                **_popen_kwargs(),
-            )
-        except FileNotFoundError as exc:
-            return 127, {"_raw": "", "_spawn_error": str(exc)}, str(exc)
-        except subprocess.TimeoutExpired as exc:
-            stdout_txt = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, (bytes, bytearray)) else str(exc.stdout or "")
-            stderr_txt = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, (bytes, bytearray)) else str(exc.stderr or "")
-            return 124, {"_raw": stdout_txt, "_timeout": True}, stderr_txt or f"timeout after {timeout}s: {' '.join(cmd)}"
-        stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
-        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
-        return proc.returncode, extract_json_envelope(stdout_txt), stderr_txt
+            with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        env=clean_env(),
+                        stdin=subprocess.DEVNULL,
+                        stdout=out_f,
+                        stderr=err_f,
+                        **_popen_kwargs(),
+                    )
+                except FileNotFoundError as exc:
+                    return 127, {"_raw": "", "_spawn_error": str(exc)}, str(exc)
+                try:
+                    rc = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    stop_proc(proc)
+                    stdout_txt = out_path.read_text(encoding="utf-8", errors="replace")
+                    stderr_txt = err_path.read_text(encoding="utf-8", errors="replace")
+                    return (
+                        124,
+                        {"_raw": stdout_txt, "_timeout": True},
+                        stderr_txt or f"timeout after {timeout}s: {' '.join(cmd)}",
+                    )
+            stdout_txt = out_path.read_text(encoding="utf-8", errors="replace")
+            stderr_txt = err_path.read_text(encoding="utf-8", errors="replace")
+            return rc, extract_json_envelope(stdout_txt), stderr_txt
+        finally:
+            for p in (out_path, err_path):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     def trust_project_dir(self, project_dir: Path, profile: str | None = None) -> str:
         """Grant B3 exec trust via L3 `projects trust` so CLI env prepare/up/exec can run."""
