@@ -308,7 +308,8 @@ def main() -> int:
     ap.add_argument("--skip-cargo", action="store_true", help="Skip cargo demo/recovery tests")
     args = ap.parse_args()
 
-    cli = args.bin_dir / "wpmmcc-dev"
+    cli_name = "wpmmcc-dev.exe" if os.name == "nt" else "wpmmcc-dev"
+    cli = args.bin_dir / cli_name
     if not cli.is_file():
         print(f"missing CLI: {cli}", file=sys.stderr)
         return 2

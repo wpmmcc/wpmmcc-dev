@@ -117,5 +117,6 @@ PY
       echo "AGENT_LOOP_TICK_full6os_progress $PAYLOAD"
       ;;
   esac
-  sleep "$INTERVAL" || exit 1
+  # Ignore EINTR/non-zero from sleep so the poll loop survives IDE/session signals.
+  sleep "$INTERVAL" || true
 done

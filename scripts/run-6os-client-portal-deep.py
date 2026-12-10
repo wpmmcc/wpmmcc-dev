@@ -245,23 +245,30 @@ def main() -> int:
     elif ui_bin is None or not ui_bin.is_file():
         add("desktop.native_ui", "FAIL", "ui-e2e desktop binary missing on macOS runner")
     else:
-        native = run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "run-native-window-e2e.py"),
-                "--binary",
-                str(ui_bin),
-                "--profile",
-                f"6os-native-{args.platform}",
-                "--timeout",
-                "180",
-            ],
+        # Stream native UI logs to CI (full check summary + report JSON).
+        native_cmd = [
+            sys.executable,
+            str(ROOT / "scripts" / "run-native-window-e2e.py"),
+            "--binary",
+            str(ui_bin),
+            "--profile",
+            f"6os-native-{args.platform}",
+            "--timeout",
+            "240",
+            "--report-copy",
+            str(ROOT / "docs" / f"local-native-window-e2e-{args.platform}.json"),
+        ]
+        log("RUN " + " ".join(native_cmd))
+        native = subprocess.run(
+            native_cmd,
+            cwd=str(ROOT),
+            env=os.environ.copy(),
             timeout=600,
         )
         add(
             "desktop.native_ui",
             "PASS" if native.returncode == 0 else "FAIL",
-            (native.stdout or native.stderr or "")[-600:],
+            f"rc={native.returncode} (see streamed native-window e2e logs above)",
         )
 
     report["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")

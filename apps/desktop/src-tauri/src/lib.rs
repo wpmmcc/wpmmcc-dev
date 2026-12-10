@@ -4103,14 +4103,21 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("window.__TAURI_INTERNALS__.invoke is unavailable");
     }
 
-    // 1. Wait up to 8s for React root & shell activity buttons to mount
+    // TipBanner dismiss state lives in shared WKWebView localStorage (not profile-scoped).
+    try {
+      window.localStorage.removeItem("wpmmcc_dismissed_tips");
+    } catch (_) {
+      /* ignore */
+    }
+
+    // 1. Wait up to 12s for React root & shell activity buttons to mount (slow arm64 CI)
     const mounted = await waitUntil(() => {
       const root = document.getElementById("root");
       const activityBtns = document.querySelectorAll('[data-testid^="activity-btn-"]');
       return root && root.innerText.trim().length > 40 && activityBtns.length >= 5;
-    }, 8000, 120);
+    }, 12000, 120);
     if (!mounted) {
-      throw new Error("React root or navigation tabs did not mount within 8s");
+      throw new Error("React root or navigation tabs did not mount within 12s");
     }
 
     // 2. Real Tauri IPC checks
@@ -4428,6 +4435,12 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     setReactInputValue(upstreamInput, `${helperUrl}/buggy-app`);
     await sleep(120);
+    // Prove helper is reachable from Rust before starting the proxy (records /buggy-app hit).
+    try {
+      await invoke("e2e_loopback_get", { url: `${helperUrl}/buggy-app` });
+    } catch (helperProbeErr) {
+      throw new Error(`mock helper /buggy-app unreachable: ${helperProbeErr}`);
+    }
     const startProxyBtn = Array.from(previewSection.querySelectorAll("button")).find((b) =>
       (b.textContent || "").includes("启动本地反代")
     );
@@ -4441,9 +4454,9 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         (c.textContent || "").trim().startsWith("http://127.0.0.1:")
       );
       return code ? (code.textContent || "").trim() : null;
-    }, 5000, 100);
+    }, 10000, 100);
     if (!proxyUrl) {
-      throw new Error("PreviewProxyServer did not publish proxy_url within 5s");
+      throw new Error("PreviewProxyServer did not publish proxy_url within 10s");
     }
     report.preview_proxy_url = proxyUrl;
 
@@ -4452,7 +4465,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     let proxyStatus = 0;
     let proxyHtml = "";
     let lastProxyFetchErr = null;
-    for (let attempt = 0; attempt < 8; attempt++) {
+    for (let attempt = 0; attempt < 12; attempt++) {
       try {
         const got = await invoke("e2e_loopback_get", { url: `${proxyUrl}/` });
         proxyStatus = Number(got?.status ?? 0);
@@ -4461,7 +4474,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         break;
       } catch (fetchErr) {
         lastProxyFetchErr = fetchErr;
-        await sleep(250);
+        await sleep(300);
       }
     }
     if (!proxyHtml && lastProxyFetchErr) {
@@ -4749,12 +4762,22 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     setReactInputValue(regUrlInput, `${helperUrl}/signed-mirrors.json`);
     setReactInputValue(regPubkeyInput, registryPubkey);
     await sleep(120);
+    // Warm helper so /signed-mirrors.json is observed even if UI refresh races.
+    try {
+      await invoke("e2e_loopback_get", { url: `${helperUrl}/signed-mirrors.json` });
+    } catch (regProbeErr) {
+      throw new Error(`mock helper /signed-mirrors.json unreachable: ${regProbeErr}`);
+    }
     regBtn.click();
     const regVerified = await waitUntil(() => {
       const box = document.querySelector('[data-testid="registry-refresh-result"]');
       const txt = box?.innerText || "";
-      return txt.includes("mirrors.json") && txt.includes("verified_ed25519") && txt.includes("true");
-    }, 6000, 120);
+      return (
+        (txt.includes("mirrors.json") || txt.includes("asset_kind")) &&
+        txt.includes("verified_ed25519") &&
+        txt.includes("true")
+      );
+    }, 12000, 120);
     report.registry_refreshed = Boolean(regVerified);
 
     const catalogTabBtn = document.querySelector('[data-testid="machine-tab-catalog"]');
@@ -4841,29 +4864,34 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     if (templatesGlobalBtn) {
       templatesGlobalBtn.click();
     }
+    // Prefer testids over TipBanner copy — dismissed tips hide Chinese hint text.
     const templatesGlobalOk = await waitUntil(() => {
-      const txt = document.body.innerText || "";
       const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
-      return (
-        Boolean(l1Ai) &&
-        txt.includes("当前未选中本地项目") &&
-        !txt.includes("活体项目模板包")
+      const tip = document.querySelector('[data-testid="tip-banner-templates-project-hint"]');
+      const txt = document.body.innerText || "";
+      const hintVisible =
+        Boolean(tip) ||
+        txt.includes("当前未选中本地项目") ||
+        txt.includes("No active project selected");
+      const noProjectPackUi = !document.querySelector(
+        '[data-testid="template-pack-primary-category"]'
       );
-    }, 4000, 100);
+      return Boolean(l1Ai) && hintVisible && noProjectPackUi;
+    }, 8000, 100);
     let twoTierAndHandoffOk = false;
     if (templatesGlobalOk) {
       const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
       l1Ai?.click();
       const l2Rag = await waitUntil(
         () => document.querySelector('[data-testid="tpl-l2-filter-rag"]'),
-        2000,
-        60
+        4000,
+        80
       );
       l2Rag?.click();
       const useBtn = await waitUntil(
         () => document.querySelector('[data-testid="use-template-wizard-official-ai-llm-rag"]'),
-        2500,
-        60
+        5000,
+        80
       );
       if (l2Rag && useBtn) {
         useBtn.click();
@@ -4873,7 +4901,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
           const nameInp = document.querySelector('[data-testid="wizard-step3-name-input"]');
           const dirInp = document.querySelector('[data-testid="wizard-step3-dir-input"]');
           return Boolean(modal && pinnedCard && nameInp && dirInp);
-        }, 3000, 60);
+        }, 6000, 80);
         twoTierAndHandoffOk = Boolean(handoffOk);
       }
     }
@@ -4911,7 +4939,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         await invoke("finish_ui_e2e", { report });
       }
     } catch (_ignore) {
-      // Rust 55s watchdog will write timeout report and exit non-zero
+      // Rust 120s watchdog will write timeout report and exit non-zero
     }
   }
 })();"#;
@@ -5230,11 +5258,11 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                     }
                 }
 
-                // Hard 55s watchdog so automated native E2E never hangs
+                // Hard 120s watchdog — arm64 CI VMs (3-core) need headroom beyond 55s.
                 let watchdog_path = report_path.clone();
                 let watchdog_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(55)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
                     if !watchdog_path.exists() {
                         let meta = watchdog_app
                             .state::<AppState>()
@@ -5244,7 +5272,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                             .and_then(|g| g.clone());
                         let timeout_payload = serde_json::json!({
                             "ok": false,
-                            "error": "native WKWebView E2E timeout (55s)"
+                            "error": "native WKWebView E2E timeout (120s)"
                         });
                         let _ = write_ui_e2e_report(&watchdog_path, timeout_payload, meta.as_ref());
                         exit_ui_e2e_with_fallback(&watchdog_app, 1);

@@ -419,8 +419,14 @@ def main() -> int:
     parser.add_argument(
         "--timeout",
         type=int,
-        default=70,
-        help="Process timeout in seconds (default: 70)",
+        default=180,
+        help="Process timeout in seconds (default: 180)",
+    )
+    parser.add_argument(
+        "--report-copy",
+        type=pathlib.Path,
+        default=None,
+        help="Optional durable path to copy native-window-e2e-report.json for CI artifacts",
     )
     args = parser.parse_args()
 
@@ -526,6 +532,14 @@ def main() -> int:
             report: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8"))
             print("[INFO] Native WKWebView E2E Report:")
             print(json.dumps(report, indent=2, ensure_ascii=False))
+            if args.report_copy is not None:
+                copy_to = args.report_copy.expanduser().resolve()
+                copy_to.parent.mkdir(parents=True, exist_ok=True)
+                copy_to.write_text(
+                    json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                print(f"[INFO] Copied report to {copy_to}")
 
             created_raw = report.get("created_project_dir")
             if isinstance(created_raw, str) and created_raw.strip():
