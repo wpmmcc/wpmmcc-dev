@@ -255,6 +255,7 @@ jobs:
           name: 6os-client-portal-${{ matrix.platform }}
           path: |
             docs/local-6os-client-portal-${{ matrix.platform }}.json
+            docs/local-native-window-e2e-${{ matrix.platform }}.json
             apps/desktop/src-tauri/target/${{ matrix.target }}/release/bundle/
             target/${{ matrix.target }}/release/bundle/
           if-no-files-found: warn
