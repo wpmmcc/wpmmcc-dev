@@ -466,12 +466,25 @@ export default function OverviewTab({
 
   useEffect(() => {
     if (!showWizard) return;
-    void dispatch(null, { command: "template_catalog_official" }).then((res) => {
-      if (res.ok && res.data && typeof res.data === "object" && "templates" in res.data) {
-        setOfficialTpls((res.data as { templates: OfficialTemplateSummaryDto[] }).templates);
+    let cancelled = false;
+    const loadOfficialCatalog = async () => {
+      // Owner may still be Starting when the wizard first opens (slow CI / ui-e2e).
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (cancelled) return;
+        const res = await dispatch(null, { command: "template_catalog_official" });
+        if (res.ok && res.data && typeof res.data === "object" && "templates" in res.data) {
+          const list = (res.data as { templates: OfficialTemplateSummaryDto[] }).templates;
+          if (list.length > 0) {
+            setOfficialTpls(list);
+            return;
+          }
+        }
+        await new Promise((r) => globalThis.setTimeout(r, 500 * (attempt + 1)));
       }
-    });
+    };
+    void loadOfficialCatalog();
     void dispatch(null, { command: "container_capabilities_list" }).then((res) => {
+      if (cancelled) return;
       if (
         res.ok &&
         res.data &&
@@ -494,6 +507,7 @@ export default function OverviewTab({
         },
       })
         .then((res) => {
+          if (cancelled) return;
           if (res.ok && res.data && typeof res.data === "object" && "templates" in res.data) {
             const list = (res.data as { templates: CloudTemplateItemDto[] }).templates;
             setCloudOfficialTpls(list.filter((item) => item.is_official));
@@ -503,6 +517,9 @@ export default function OverviewTab({
           // Best-effort background official cloud catalog sync; offline catalog stays active.
         });
     }
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showWizard]);
 

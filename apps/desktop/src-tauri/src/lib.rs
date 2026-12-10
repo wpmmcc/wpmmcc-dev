@@ -4120,21 +4120,43 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("React root or navigation tabs did not mount within 12s");
     }
 
+    // 1b. Wait for Owner supervisor Ready before IPC-heavy steps (catalog / hw.doctor).
+    let ownerReady = false;
+    let lastOwnerState = null;
+    {
+      const deadline = Date.now() + 30000;
+      while (Date.now() < deadline) {
+        try {
+          const st = await invoke("get_owner_status");
+          lastOwnerState = st && st.state;
+          if (lastOwnerState === "ready" || lastOwnerState === "Ready") {
+            ownerReady = true;
+            break;
+          }
+        } catch (_) {
+          /* retry */
+        }
+        await sleep(250);
+      }
+    }
+    if (!ownerReady) {
+      throw new Error(`Owner not ready within 30s (state=${lastOwnerState})`);
+    }
+
     // 2. Real Tauri IPC checks
     const profileInfo = await invoke("get_profile_info");
     report.profile_name = profileInfo?.profile_name ?? null;
     report.default_projects_dir = profileInfo?.default_projects_dir ?? null;
 
-    // Owner can still be warming up right after React mount — retry briefly.
     let hwRes = null;
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 6; i++) {
       try {
         hwRes = await invoke("run_hardware_doctor");
       } catch (_) {
         hwRes = null;
       }
       if (hwRes && hwRes.data && hwRes.data.os) break;
-      await sleep(400);
+      await sleep(500);
     }
     report.hw_doctor_ok = Boolean(hwRes && hwRes.data && hwRes.data.os);
     report.hw_os = hwRes?.data?.os ?? null;
@@ -4315,8 +4337,8 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     nextBtn2.click();
 
     // Step 3: Instantiate official built-in Web template (official-web-vite-api)
-    // Catalog is fetched async on wizard open — arm64 CI can take >4s.
-    const createTplBtn = await waitUntil(() => {
+    // Catalog loads async (with retries in OverviewTab); nudge mode toggle if still empty.
+    const findCreateTplBtn = () => {
       const byId = document.querySelector(
         '[data-testid="wizard-use-builtin-official-web-vite-api"]'
       );
@@ -4339,7 +4361,23 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         );
       });
       return preferred || btns[0];
-    }, 20000, 150);
+    };
+    let createTplBtn = await waitUntil(findCreateTplBtn, 12000, 150);
+    if (!createTplBtn) {
+      // Toggle Official mode off/on to re-enter the panel while catalog retries fill in.
+      const modeBtns = Array.from(document.querySelectorAll("button"));
+      const noneMode = modeBtns.find((b) => (b.textContent || "").includes("不使用模板") || (b.textContent || "").includes("No Template"));
+      const officialMode = modeBtns.find((b) => (b.textContent || "").includes("官方免费") || (b.textContent || "").includes("Official Free"));
+      if (noneMode) {
+        noneMode.click();
+        await sleep(200);
+      }
+      if (officialMode) {
+        officialMode.click();
+        await sleep(200);
+      }
+      createTplBtn = await waitUntil(findCreateTplBtn, 20000, 150);
+    }
     if (!createTplBtn) {
       const step3 = document.querySelector('[data-testid="wizard-step3-project-target"]');
       const diag = ((step3 && step3.parentElement) || wizardSection || document).innerText || "";
