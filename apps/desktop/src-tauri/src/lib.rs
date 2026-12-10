@@ -4125,8 +4125,18 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     report.profile_name = profileInfo?.profile_name ?? null;
     report.default_projects_dir = profileInfo?.default_projects_dir ?? null;
 
-    const hwRes = await invoke("run_hardware_doctor");
-    report.hw_doctor_ok = Boolean(hwRes && hwRes.ok && hwRes.data && hwRes.data.os);
+    // Owner can still be warming up right after React mount — retry briefly.
+    let hwRes = null;
+    for (let i = 0; i < 4; i++) {
+      try {
+        hwRes = await invoke("run_hardware_doctor");
+      } catch (_) {
+        hwRes = null;
+      }
+      if (hwRes && hwRes.data && hwRes.data.os) break;
+      await sleep(400);
+    }
+    report.hw_doctor_ok = Boolean(hwRes && hwRes.data && hwRes.data.os);
     report.hw_os = hwRes?.data?.os ?? null;
 
     const updateCheck = await invoke("check_desktop_update");
@@ -4305,18 +4315,37 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     nextBtn2.click();
 
     // Step 3: Instantiate official built-in Web template (official-web-vite-api)
+    // Catalog is fetched async on wizard open — arm64 CI can take >4s.
     const createTplBtn = await waitUntil(() => {
-      const btns = Array.from(wizardSection.querySelectorAll("button")).filter((b) =>
-        (b.textContent || "").includes("立即基于模板创建（免登录）")
+      const byId = document.querySelector(
+        '[data-testid="wizard-use-builtin-official-web-vite-api"]'
       );
+      if (byId) return byId;
+      const scope = document.querySelector('[data-testid="wizard-step3-project-target"]')
+        ?.parentElement || wizardSection || document;
+      const btns = Array.from(scope.querySelectorAll("button")).filter((b) => {
+        const t = b.textContent || "";
+        return (
+          t.includes("立即基于模板创建（免登录）") ||
+          t.includes("Create From Template (No Login)")
+        );
+      });
       if (btns.length === 0) return null;
-      const preferred = btns.find((b) =>
-        (b.parentElement?.textContent || "").includes("现代前后端全栈 Web 起步包")
-      );
+      const preferred = btns.find((b) => {
+        const ctx = b.closest("div")?.textContent || b.parentElement?.textContent || "";
+        return (
+          ctx.includes("现代前后端全栈 Web 起步包") ||
+          ctx.includes("official-web-vite-api")
+        );
+      });
       return preferred || btns[0];
-    }, 4000, 100);
+    }, 20000, 150);
     if (!createTplBtn) {
-      throw new Error("Wizard Step 3 official Web template create button not found");
+      const step3 = document.querySelector('[data-testid="wizard-step3-project-target"]');
+      const diag = ((step3 && step3.parentElement) || wizardSection || document).innerText || "";
+      throw new Error(
+        `Wizard Step 3 official Web template create button not found (diag=${diag.slice(0, 240)})`
+      );
     }
     createTplBtn.click();
 

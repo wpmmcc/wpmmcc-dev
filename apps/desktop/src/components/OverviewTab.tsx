@@ -3263,6 +3263,7 @@ export default function OverviewTab({
                                 <button
                                   type="button"
                                   disabled={wizardBusy}
+                                  data-testid={`wizard-use-builtin-${tpl.template_id}`}
                                   onClick={() => void handleUseBuiltinOfficial(tpl)}
                                   className="rounded-lg bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
                                 >
