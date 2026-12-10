@@ -493,7 +493,13 @@ impl CommandBus {
         requirements: FitRequirementDto,
         force: bool,
     ) -> Result<wpmmcc_protocol::FitDecisionDto, CommandError> {
-        let hw = self.get_cached_hardware_report();
+        // Env starts need a fresh Docker probe; a warm cache can report missing_daemon
+        // right after the engine becomes ready (CI live-compose / first up).
+        let hw = if matches!(intent, FitIntent::EnvUp | FitIntent::DemoRun) {
+            self.collect_hardware_report_fresh()
+        } else {
+            self.get_cached_hardware_report()
+        };
         let policy = fit_engine::load_effective(&self.profile.data_dir, &hw)?;
         let running = self.count_running_stacks().await;
         Ok(fit_engine::evaluate(
@@ -7941,19 +7947,12 @@ impl CommandBus {
         };
 
         if heavy_start {
+            // Capacity Fit only (concurrent stacks + memory reserve). Docker readiness
+            // stays with env-providers so CI/engine wake races are not double-denied here.
             let fit = self
                 .evaluate_host_fit(
                     FitIntent::EnvUp,
-                    FitRequirementDto {
-                        requires_docker: recipe
-                            .services
-                            .iter()
-                            .any(|svc| is_compose_provider(&svc.provider) && svc.compose_file.is_some()),
-                        min_ram_mb: None,
-                        os: None,
-                        arch: None,
-                        requires_agents: vec![],
-                    },
+                    FitRequirementDto::default(),
                     false,
                 )
                 .await?;

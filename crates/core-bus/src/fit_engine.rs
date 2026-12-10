@@ -93,7 +93,7 @@ impl FitPolicyFile {
                     "不支持的 fit-policy schema_version: {}",
                     parsed.schema_version
                 ),
-                hint: format!("当前仅支持 {POLICY_SCHEMA}。").into(),
+                hint: format!("当前仅支持 {POLICY_SCHEMA}。"),
                 retryable: false,
             });
         }
@@ -302,18 +302,20 @@ pub fn evaluate(
     let mut deny = false;
     let mut degrade = false;
 
-    if let Some(os) = req.os.as_deref() {
-        if !os.is_empty() && !os_compatible(os, &hw.os) {
-            deny = true;
-            reasons.push(format!("需要操作系统 {os}，当前为 {}", hw.os));
-            suggested.push("请更换匹配的官方包，或在支持该系统的机器上使用。".into());
-        }
+    if let Some(os) = req.os.as_deref()
+        && !os.is_empty()
+        && !os_compatible(os, &hw.os)
+    {
+        deny = true;
+        reasons.push(format!("需要操作系统 {os}，当前为 {}", hw.os));
+        suggested.push("请更换匹配的官方包，或在支持该系统的机器上使用。".into());
     }
-    if let Some(arch) = req.arch.as_deref() {
-        if !arch.is_empty() && !arch.eq_ignore_ascii_case(&hw.arch) {
-            deny = true;
-            reasons.push(format!("需要架构 {arch}，当前为 {}", hw.arch));
-        }
+    if let Some(arch) = req.arch.as_deref()
+        && !arch.is_empty()
+        && !arch.eq_ignore_ascii_case(&hw.arch)
+    {
+        deny = true;
+        reasons.push(format!("需要架构 {arch}，当前为 {}", hw.arch));
     }
     if req.requires_docker {
         match hw.docker_status.as_ref() {
