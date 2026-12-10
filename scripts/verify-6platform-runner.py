@@ -1449,12 +1449,40 @@ def main() -> int:
         help="Directory containing compiled binaries (auto-discovered if omitted).",
     )
     parser.add_argument("--keep-temp", action="store_true", help="Preserve temp workspace & profiles after exit.")
+    parser.add_argument(
+        "--wall-timeout-secs",
+        type=int,
+        default=int(os.environ.get("WPMMCC_PLAT_WALL_TIMEOUT_SECS", "1500")),
+        help="Hard wall-clock limit for the whole PLAT suite (default 1500s / 25m).",
+    )
     args = parser.parse_args()
 
     bin_dir = auto_discover_bin_dir(args.bin_dir)
     runner = SixPlatformRunner(bin_dir=bin_dir, keep_temp=args.keep_temp)
+    result: dict[str, Any] = {"ok": False, "error": None}
+
+    def _run() -> None:
+        try:
+            result["summary"] = runner.run_all()
+            result["ok"] = True
+        except Exception as exc:  # noqa: BLE001 — surface any PLAT failure to main thread
+            result["error"] = exc
+
+    worker = threading.Thread(target=_run, name="plat6-runner", daemon=True)
     try:
-        runner.run_all()
+        worker.start()
+        worker.join(timeout=max(60, args.wall_timeout_secs))
+        if worker.is_alive():
+            log(
+                f"\n[FAIL] verify-6platform-runner.py exceeded wall timeout "
+                f"({args.wall_timeout_secs}s); aborting hung PLAT suite"
+            )
+            return 1
+        if result["error"] is not None:
+            raise result["error"]
+        if not result.get("ok"):
+            log("\n[FAIL] verify-6platform-runner.py ended without success summary")
+            return 1
         return 0
     except Exception as exc:
         log(f"\n[FAIL] verify-6platform-runner.py failed: {exc}")

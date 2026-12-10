@@ -66,6 +66,9 @@ jobs:
         run: python3 scripts/check-registry-and-images.py --probe-mirrors
 
       - name: 6-Platform Cross-OS Live Verification Runner (PLAT-01..PLAT-07)
+        timeout-minutes: 35
+        env:
+          WPMMCC_PLAT_WALL_TIMEOUT_SECS: "1500"
         run: python scripts/verify-6platform-runner.py --bin-dir target/debug
 
       - name: Q04 OS Keyring smoke (soft-skip when keyring unavailable; never plaintext fallback)

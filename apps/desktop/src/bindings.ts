@@ -37,6 +37,11 @@ export const commands = {
 	finishUiE2e: (report: JsonPayload, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("finish_ui_e2e", { report }, options),
 	emitE2eNativeProbes: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("emit_e2e_native_probes", undefined, options),
 	/**
+	 *  ui-e2e only: re-emit `e2e.native.ping` after the deeplink modal is handled so the
+	 *  status-bar probe is not overwritten by intervening Owner/bus traffic.
+	 */
+	e2eEmitBusPing: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("e2e_emit_bus_ping", undefined, options),
+	/**
 	 *  ui-e2e only: fetch a loopback URL from Rust so WKWebView App Transport / local-network
 	 *  privacy cannot raise `TypeError: Load failed` on macOS CI.
 	 */

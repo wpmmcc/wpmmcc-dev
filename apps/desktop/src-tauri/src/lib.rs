@@ -2603,6 +2603,28 @@ async fn emit_e2e_native_probes(
         },
     );
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    emit_e2e_bus_ping_inner(&app, &state);
+    Ok(true)
+}
+
+/// ui-e2e only: re-emit `e2e.native.ping` after the deeplink modal is handled so the
+/// status-bar probe is not overwritten by intervening Owner/bus traffic.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_emit_bus_ping(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Ok(false);
+    }
+    emit_e2e_bus_ping_inner(&app, &state);
+    Ok(true)
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn emit_e2e_bus_ping_inner(app: &tauri::AppHandle, state: &AppState) {
     let _ = app.emit(
         "wpmmcc://bus-event",
         BusEvent {
@@ -2617,7 +2639,6 @@ async fn emit_e2e_native_probes(
             resync_required: false,
         },
     );
-    Ok(true)
 }
 
 /// Shared Specta DTO type registry reused identically across dev, e2e, and release builds.
@@ -2719,6 +2740,7 @@ fn create_specta_builder() -> Builder<tauri::Wry> {
         install_desktop_update,
         finish_ui_e2e,
         emit_e2e_native_probes,
+        e2e_emit_bus_ping,
         e2e_loopback_get,
         e2e_seed_preview_telemetry,
         list_pending_l3_cli_requests,
@@ -4127,7 +4149,13 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         await waitUntil(() => !document.querySelector('[role="dialog"]'), 2000, 80);
       }
     }
-    await waitUntil(() => {
+    report.deeplink_received = deeplinkModalOpened;
+
+    // Re-emit bus ping after deeplink UI settles — the first ping can be overwritten by
+    // Owner traffic during the auth modal window, leaving status-last-bus-event empty of
+    // e2e.native.ping by the time we sample it.
+    await invoke("e2e_emit_bus_ping");
+    const busSeen = await waitUntil(() => {
       const statusEl = document.querySelector('[data-testid="status-last-bus-event"]');
       const statusText =
         statusEl?.getAttribute("title") ||
@@ -4135,17 +4163,8 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         document.body.innerText ||
         "";
       return statusText.includes("e2e.native.ping") || statusText.includes("native-window-ok");
-    }, 3000, 100);
-    const busStatusEl = document.querySelector('[data-testid="status-last-bus-event"]');
-    const busStatusSnapshot =
-      busStatusEl?.getAttribute("title") ||
-      busStatusEl?.textContent ||
-      document.body.innerText ||
-      "";
-    report.bus_event_received =
-      busStatusSnapshot.includes("e2e.native.ping") ||
-      busStatusSnapshot.includes("native-window-ok");
-    report.deeplink_received = deeplinkModalOpened;
+    }, 5000, 80);
+    report.bus_event_received = Boolean(busSeen);
 
     // 4. Test real DOM language toggle (ensure ZH -> EN -> ZH)
     const langBtn = document.querySelector('button[title="Switch ZH / EN"]');
@@ -6025,6 +6044,7 @@ mod tests {
             "run_hardware_doctor",
             "check_desktop_update",
             "finish_ui_e2e",
+            "e2e_emit_bus_ping",
             "e2e_loopback_get",
             "e2e_seed_preview_telemetry",
             "概览与规范",
