@@ -62,11 +62,18 @@ class GapsHarness:
         if not ok:
             raise AssertionError(f"{check_id}: {detail}")
 
-    def run_cli(self, args: list[str], timeout: float = 90.0) -> tuple[int, dict[str, Any], str]:
+    def run_cli(self, args: list[str], timeout: float = 120.0) -> tuple[int, dict[str, Any], str]:
         cmd = [str(self.cli), "--json", "--profile", self.profile, *args]
         env = os.environ.copy()
+        # dirs::home_dir() on Windows reads USERPROFILE; set both for isolation.
         env["HOME"] = str(self.home)
+        env["USERPROFILE"] = str(self.home)
+        if os.name == "nt":
+            drive, path = os.path.splitdrive(str(self.home.resolve()))
+            env["HOMEDRIVE"] = drive or "C:"
+            env["HOMEPATH"] = path or "\\"
         env.setdefault("WPMMCC_SECRET_BACKEND", "file")
+        log(f"  $ {' '.join(cmd)}")
         proc = subprocess.run(
             cmd,
             env=env,

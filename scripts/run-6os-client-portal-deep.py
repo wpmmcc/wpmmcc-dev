@@ -157,20 +157,25 @@ def main() -> int:
 
     # 2) Core product gaps (Fit/Skills) — CLI path, containerless
     if cli.is_file():
-        gaps = run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "verify-core-product-gaps-e2e.py"),
-                "--bin-dir",
-                str(bin_dir),
-                "--skip-cargo",
-            ],
-            timeout=300,
+        gaps_cmd = [
+            sys.executable,
+            str(ROOT / "scripts" / "verify-core-product-gaps-e2e.py"),
+            "--bin-dir",
+            str(bin_dir),
+            "--skip-cargo",
+        ]
+        log("RUN " + " ".join(gaps_cmd))
+        # Stream on Windows ARM (AV can make each CLI invoke slow; need live progress).
+        gaps = subprocess.run(
+            gaps_cmd,
+            cwd=str(ROOT),
+            env=os.environ.copy(),
+            timeout=600,
         )
         add(
             "client.gaps.fit_skills",
             "PASS" if gaps.returncode == 0 else "FAIL",
-            (gaps.stdout or gaps.stderr or "")[-400:],
+            f"rc={gaps.returncode}",
         )
 
     # 3) In-runner portal stack + Chrome CDP (when browser present)
