@@ -102,8 +102,8 @@ jobs:
           PY
 
       - name: L5 — Cross-OS Protocol, Hardware, CoreBus, CLI/MCP, Providers, P2P, Relay & Cloud Suite
-        # macos-latest previously wedged here for ~2h; keep well under the 180m job budget.
-        timeout-minutes: 45
+        # Bound hung tests (e.g. low-CPU global semaphore deadlocks) without starving cold compiles.
+        timeout-minutes: 60
         run: |
           cargo test --no-fail-fast -p wpmmcc-protocol -p wpmmcc-runtime-mgr -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-core-bus -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
 

@@ -225,6 +225,14 @@ def http_json(
         return st, {"_raw": data.decode("utf-8", errors="replace")}
 
 
+def _popen_kwargs() -> dict[str, Any]:
+    """Windows: avoid console-window / GUI-subsystem stalls when spawning desktop/CLI."""
+    if not IS_WINDOWS:
+        return {}
+    # CREATE_NO_WINDOW=0x08000000 — keep CI headless even for WINDOWSsubsystem binaries.
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is None:
         return
@@ -336,6 +344,7 @@ class CrossOsMcpClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **_popen_kwargs(),
         )
         assert self.proc.stdout is not None and self.proc.stderr is not None
 
@@ -440,6 +449,7 @@ class DesktopUiBridgeHandle:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **_popen_kwargs(),
         )
         assert self.proc.stdout is not None and self.proc.stderr is not None
         try:
@@ -597,9 +607,14 @@ class SixPlatformRunner:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
+                **_popen_kwargs(),
             )
         except FileNotFoundError as exc:
             return 127, {"_raw": "", "_spawn_error": str(exc)}, str(exc)
+        except subprocess.TimeoutExpired as exc:
+            stdout_txt = (exc.stdout or b"").decode("utf-8", errors="replace") if isinstance(exc.stdout, (bytes, bytearray)) else str(exc.stdout or "")
+            stderr_txt = (exc.stderr or b"").decode("utf-8", errors="replace") if isinstance(exc.stderr, (bytes, bytearray)) else str(exc.stderr or "")
+            return 124, {"_raw": stdout_txt, "_timeout": True}, stderr_txt or f"timeout after {timeout}s: {' '.join(cmd)}"
         stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
         stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
         return proc.returncode, extract_json_envelope(stdout_txt), stderr_txt
@@ -652,6 +667,7 @@ class SixPlatformRunner:
     # ------------------------------------------------------------------
     def test_plat01_l3_ui_bridge_ticket(self) -> Path:
         proj = self.tmp_root / "plat01-secret-app"
+        log("[INFO] PLAT-01 init")
         rc, env, err = self.run_cli(["init", "--dir", str(proj), "--name", "Plat01 App", "--project-type", "web"])
         assert_true(
             rc == 0 and env.get("ok"),
@@ -659,6 +675,7 @@ class SixPlatformRunner:
         )
 
         secret_val = "plat6_super_secret_42"
+        log("[INFO] PLAT-01 secret set (expect L3 reject)")
         rc0, env0, _ = self.run_cli(
             ["secret", "set", "--key", "PLAT6_TEST_KEY", "--value", secret_val, "--env-profile", "dev"],
             project_dir=proj,
@@ -675,7 +692,9 @@ class SixPlatformRunner:
         assert m is not None
         req_id = m.group(0)
 
+        log("[INFO] PLAT-01 start ui-bridge")
         bridge = self.get_bridge(self.profile)
+        log("[INFO] PLAT-01 list_pending")
         pending = bridge.list_pending()
         matched = [r for r in pending if r.get("request_id") == req_id]
         assert_true(len(matched) == 1, f"PLAT-01 request {req_id} missing from /api/ui/l3-pending: {pending}")
@@ -1105,6 +1124,7 @@ class SixPlatformRunner:
                 env=clean_env({"WPMMCC_RATE_LIMIT_PER_MIN": "600"}),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                **_popen_kwargs(),
             )
             self.procs.append(cproc)
             deadline = time.monotonic() + 25.0
@@ -1333,6 +1353,7 @@ class SixPlatformRunner:
             capture_output=True,
             text=True,
             timeout=60,
+            **_popen_kwargs(),
         )
         assert_true(
             p_smk.returncode == 0,
@@ -1366,6 +1387,7 @@ class SixPlatformRunner:
             capture_output=True,
             text=True,
             timeout=60,
+            **_popen_kwargs(),
         )
         assert_true(
             p_mcp.returncode == 0,

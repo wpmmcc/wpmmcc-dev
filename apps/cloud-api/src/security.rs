@@ -284,7 +284,11 @@ impl TemplateScanLimiter {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2);
-        let permits = (cpus / 2).max(1);
+        Self::with_global_permits((cpus / 2).max(1))
+    }
+
+    pub fn with_global_permits(permits: usize) -> Self {
+        let permits = permits.max(1);
         Self {
             global: Arc::new(Semaphore::new(permits)),
             per_user: Mutex::new(HashMap::new()),
@@ -907,8 +911,9 @@ mod h05_publish_upload_rate_limit_tests {
 
     #[tokio::test]
     async fn pub02_template_scan_limiter_per_user_is_one() {
-        let lim = TemplateScanLimiter::new();
-        assert!(lim.global_permits >= 1);
+        // Force global>1 so the cross-user concurrency assertion is meaningful on
+        // low-CPU CI runners (available_parallelism()/2 can be 1 on macos-latest).
+        let lim = TemplateScanLimiter::with_global_permits(2);
         let first = lim.acquire("usr_scan").await.expect("first permit");
         // Second acquire for same user must wait; use try_acquire via timeout.
         let blocked = tokio::time::timeout(
@@ -922,8 +927,14 @@ mod h05_publish_upload_rate_limit_tests {
         );
         drop(first);
         let second = lim.acquire("usr_scan").await.expect("after drop");
-        // Different user can proceed concurrently (subject to global).
-        let other = lim.acquire("usr_other").await.expect("other user");
+        // Different user can proceed concurrently when global permits remain.
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            lim.acquire("usr_other"),
+        )
+        .await
+        .expect("other user must not hang")
+        .expect("other user");
         drop(second);
         drop(other);
     }

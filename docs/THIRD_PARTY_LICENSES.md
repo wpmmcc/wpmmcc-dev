@@ -201,7 +201,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `dtoa-short` | `0.3.5` | `MPL-2.0` | https://github.com/upsuper/dtoa-short |
 | `dunce` | `1.0.5` | `CC0-1.0 OR MIT-0 OR Apache-2.0` | https://gitlab.com/kornelski/dunce |
 | `dyn-clone` | `1.0.20` | `MIT OR Apache-2.0` | https://github.com/dtolnay/dyn-clone |
-| `ecdsa` | `0.17.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/signatures |
+| `ecdsa` | `0.17.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/signatures |
 | `ed25519` | `3.0.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/signatures |
 | `ed25519-dalek` | `3.0.0` | `BSD-3-Clause` | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek |
 | `either` | `1.19.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/either |
@@ -423,7 +423,7 @@ Generated automatically from `cargo metadata --format-version 1` by `scripts/gen
 | `osakit` | `0.3.1` | `MIT OR Apache-2.0` | https://github.com/mdevils/rust-osakit |
 | `p256` | `0.14.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
 | `p384` | `0.14.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
-| `p521` | `0.14.0` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
+| `p521` | `0.14.1` | `Apache-2.0 OR MIT` | https://github.com/RustCrypto/elliptic-curves |
 | `pageant` | `0.2.5` | `Apache-2.0` | https://github.com/warp-tech/russh |
 | `pango` | `0.18.3` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
 | `pango-sys` | `0.18.0` | `MIT` | https://github.com/gtk-rs/gtk-rs-core |
