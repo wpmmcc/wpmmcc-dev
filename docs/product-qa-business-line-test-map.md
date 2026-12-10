@@ -79,6 +79,12 @@ python3 scripts/run-product-qa-flow.py --bin-dir target/release
 # 免费本地核心（P0–P5，L10 在 P4），跳过门户/协同/重容器
 python3 scripts/run-product-qa-flow.py --suite free-local --skip-containers
 
+# CI Fast 烟雾（P3 MCP + P4 beginner）；pipefail 包装见 scripts/run-product-qa-flow-ci.sh
+bash scripts/run-product-qa-flow-ci.sh target/debug
+
+# Fit / Skills / 黄金 demo / recovery CTA 核心缺口门禁
+python3 scripts/verify-core-product-gaps-e2e.py --bin-dir target/debug
+
 # 附带旧 B1 安全网
 python3 scripts/run-product-qa-flow.py --include-safety-net --bin-dir target/release
 

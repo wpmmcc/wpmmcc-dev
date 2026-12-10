@@ -34,6 +34,9 @@ test("zh/en T11 remote registration i18n keys stay symmetric", () => {
     "remoteTargetHostKeyRequired",
     "remoteTargetHostKeyInvalid",
     "remoteTargetHostKeyHint",
+    "remoteHostKeyTrustConfirm",
+    "remoteHostKeyObserved",
+    "remoteHostKeyTrustHint",
     "remoteTargetVaultOnlyNote",
     "remoteTargetAssociatedBadge",
     "remoteTargetUnassociatedBadge",
@@ -46,6 +49,23 @@ test("zh/en T11 remote registration i18n keys stay symmetric", () => {
     assert.ok(MESSAGES.zh[key].length > 0);
     assert.ok(MESSAGES.en[key].length > 0);
   }
+});
+
+test("RemoteDeployPanel wires first-trust pin surface (no silent accept)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { dirname, join } = await import("node:path");
+  const here = dirname(fileURLToPath(import.meta.url));
+  const src = readFileSync(
+    join(here, "../src/components/RemoteDeployPanel.tsx"),
+    "utf8"
+  );
+  assert.match(src, /data-testid="remote-host-key-first-trust"/);
+  assert.match(src, /data-testid="remote-host-key-trust-btn"/);
+  assert.match(src, /data-testid="remote-target-host-key-error"/);
+  assert.match(src, /remoteHostKeyTrustConfirm/);
+  assert.match(src, /!n\.host_key_trusted/);
+  assert.match(src, /host_key_sha256:\s*observed\.host_key_sha256/);
 });
 
 test("validateHostKeySha256 accepts OpenSSH SHA256 pins only", () => {

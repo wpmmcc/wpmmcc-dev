@@ -7685,12 +7685,18 @@ impl CommandBus {
         }
 
         if created.record.requires_docker {
-            let docker_ok = match self.orchestrator.try_resolve("podman-compose") {
-                Ok(prov) => {
-                    let det = prov.detect(&ctx).await;
-                    det.available
+            let force_blocked =
+                wpmmcc_pm_engine::demo_run::demo_force_docker_blocked_for(&self.profile.data_dir);
+            let docker_ok = if force_blocked {
+                false
+            } else {
+                match self.orchestrator.try_resolve("podman-compose") {
+                    Ok(prov) => {
+                        let det = prov.detect(&ctx).await;
+                        det.available
+                    }
+                    Err(_) => false,
                 }
-                Err(_) => false,
             };
             if !docker_ok {
                 created.record.status = DEMO_STATUS_BLOCKED.to_string();
@@ -21461,6 +21467,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn t06_demo_wordpress_golden_fake_env_lifecycle() {
+        let home = temp_dir("t06-demo-wp");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t06-wp")));
+        fs::write(
+            bus.profile
+                .data_dir
+                .join(wpmmcc_pm_engine::demo_run::DEMO_FAKE_ENV_SENTINEL),
+            b"1",
+        )
+        .unwrap();
+
+        let run = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoRun {
+                    template_id: "official-web-wordpress-cms".into(),
+                },
+            )
+            .await;
+        assert!(run.ok, "{:?}", run.error);
+        let data = run.data.unwrap();
+        assert_eq!(data["status"].as_str().unwrap(), "ready");
+        assert_eq!(
+            data["template_id"].as_str().unwrap(),
+            "official-web-wordpress-cms"
+        );
+        let preview = data["preview_url"].as_str().expect("preview_url");
+        assert!(
+            preview.contains("127.0.0.1") || preview.contains("localhost"),
+            "preview must be loopback: {preview}"
+        );
+        let demo_run_id = data["demo_run_id"].as_str().unwrap().to_string();
+        let demo_root = PathBuf::from(data["demo_root"].as_str().unwrap());
+
+        let listed = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::ProjectList)
+            .await;
+        assert!(listed.ok);
+        let projects = listed.data.unwrap()["projects"].as_array().cloned().unwrap_or_default();
+        assert!(
+            projects.iter().all(|p| {
+                p.get("root_path")
+                    .and_then(|v| v.as_str())
+                    .map(|r| !r.contains("demos/"))
+                    .unwrap_or(true)
+            }),
+            "wordpress demo must not be indexed as a formal project"
+        );
+
+        let purge = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoStop {
+                    demo_run_id,
+                    purge: true,
+                },
+            )
+            .await;
+        assert!(purge.ok, "{:?}", purge.error);
+        assert!(!demo_root.exists());
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn t06_demo_blocked_emits_recovery_cta() {
+        let home = temp_dir("t06-demo-blocked");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t06-blocked")));
+        fs::write(
+            bus.profile
+                .data_dir
+                .join(wpmmcc_pm_engine::demo_run::DEMO_FORCE_DOCKER_BLOCKED_SENTINEL),
+            b"1",
+        )
+        .unwrap();
+
+        // wordpress golden path requires Docker; force-blocked sentinel must win.
+        let run = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoRun {
+                    template_id: "official-web-wordpress-cms".into(),
+                },
+            )
+            .await;
+        assert!(run.ok, "{:?}", run.error);
+        let data = run.data.unwrap();
+        assert_eq!(
+            data["status"].as_str().unwrap(),
+            "blocked",
+            "detail={:?} requires_docker={:?} force_sentinel={} fake={}",
+            data.get("status_detail"),
+            data.get("requires_docker"),
+            bus.profile
+                .data_dir
+                .join(wpmmcc_pm_engine::demo_run::DEMO_FORCE_DOCKER_BLOCKED_SENTINEL)
+                .is_file(),
+            wpmmcc_pm_engine::demo_run::demo_fake_env_enabled_for(&bus.profile.data_dir),
+        );
+        let detail = data["status_detail"].as_str().unwrap_or("");
+        assert!(detail.to_ascii_lowercase().contains("docker"), "{detail}");
+        assert_eq!(data["failure_stage"].as_str().unwrap(), "engine");
+        assert_eq!(data["recovery_action"].as_str().unwrap(), "open_docker");
+        assert!(
+            data["recovery_hint"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Docker"),
+            "recovery_hint={:?}",
+            data.get("recovery_hint")
+        );
+        let timeline = data["stage_timeline"].as_array().cloned().unwrap_or_default();
+        assert_eq!(timeline, vec![serde_json::json!("prepare")]);
+
+        let demo_run_id = data["demo_run_id"].as_str().unwrap().to_string();
+        let purge = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::TemplateDemoStop {
+                    demo_run_id,
+                    purge: true,
+                },
+            )
+            .await;
+        assert!(purge.ok, "{:?}", purge.error);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
     async fn t06_demo_live_or_blocked_without_fake_env() {
         let home = temp_dir("t06-demo-live");
         let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("t06-live")));
@@ -21500,6 +21638,16 @@ mod tests {
             assert!(
                 !detail.is_empty(),
                 "blocked/failed must carry status_detail"
+            );
+            assert!(
+                data.get("failure_stage").and_then(|v| v.as_str()).is_some(),
+                "blocked/failed must emit failure_stage"
+            );
+            assert!(
+                data.get("recovery_action")
+                    .and_then(|v| v.as_str())
+                    .is_some(),
+                "blocked/failed must emit recovery_action"
             );
         }
         let demo_run_id = data["demo_run_id"].as_str().unwrap().to_string();

@@ -105,8 +105,11 @@ jobs:
       - name: Build workspace binaries for fast containerless E2E gates
         run: cargo build --bins
 
-      - name: Run Web Portal API unit tests
-        run: node --test apps/web-portal/tests/api.test.mjs
+      - name: Run Web Portal API + download honesty unit tests
+        run: node --test apps/web-portal/tests/api.test.mjs apps/web-portal/tests/desktop-download.test.mjs
+
+      - name: Run desktop recovery CTA + SSH first-trust unit tests
+        run: node --test apps/desktop/tests/recoveryCta.test.mjs apps/desktop/tests/t11RemoteRegistration.test.mjs
 
       - name: Verify THIRD_PARTY_LICENSES.md parity & zero-OpenSSL/GPL compliance
         run: python3 scripts/generate-third-party-licenses.py --check
@@ -161,6 +164,12 @@ jobs:
 
       - name: Run Beginner Workflow & Hardening E2E suite (containerless)
         run: python3 scripts/verify-beginner-workflow-e2e.py --bin-dir target/debug --no-containers
+
+      - name: Official Skills quality gate
+        run: python3 scripts/verify-official-skills-quality.py
+
+      - name: Product QA flow ci-smoke (PGaps Fit/Skills/demo/recovery) with pipefail
+        run: bash scripts/run-product-qa-flow-ci.sh target/debug
 
       - name: Run Chrome Headless CDP Web Portal + Full-Stack Template & Project Lifecycle Browser E2E
         run: |

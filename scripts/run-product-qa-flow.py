@@ -360,6 +360,25 @@ def build_phases(
                     ),
                 ],
             ),
+            Phase(
+                id="PGaps",
+                title="核心产品缺口（Fit / Skills / 黄金 demo / recovery）",
+                lines=["L02", "L03", "L08"],
+                depends_on=[],
+                steps=[
+                    Step(
+                        "PGaps.core",
+                        "verify-core-product-gaps-e2e",
+                        ["L02", "L03", "L08"],
+                        [
+                            sys.executable,
+                            str(scripts / "verify-core-product-gaps-e2e.py"),
+                            "--bin-dir",
+                            str(bin_dir),
+                        ],
+                    ),
+                ],
+            ),
         ]
     )
     return phases
@@ -374,6 +393,8 @@ SUITES: dict[str, list[str]] = {
     "containers": ["P0", "P2", "P5"],
     # Frontend-first: shell UI + portal form CDP (skip heavy containers/CLI packs)
     "frontend-lines": ["P0", "P1", "P7", "P9"],
+    # CI Fast: orchestrator + Fit/Skills/demo/recovery gaps (no portal preflight / no desktop).
+    "ci-smoke": ["PGaps"],
 }
 
 
@@ -587,7 +608,11 @@ def main() -> int:
 
     bin_dir: Path = args.bin_dir
     if not args.dry_run and not args.list:
-        for name in ("wpmmcc-dev", "wpmmcc-desktop"):
+        required = ["wpmmcc-dev"]
+        # Shell/native + portal suites need the desktop binary; ci-smoke is CLI/MCP only.
+        if args.suite != "ci-smoke":
+            required.append("wpmmcc-desktop")
+        for name in required:
             if not (bin_dir / name).is_file():
                 print(f"missing binary: {bin_dir / name}", file=sys.stderr)
                 return 2

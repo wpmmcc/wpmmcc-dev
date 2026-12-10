@@ -1406,11 +1406,32 @@ class PortalBrowserE2E:
             """(() => {
                 const root = document.querySelector('[data-testid="desktop-download-panel"]');
                 if (!root) return { ok: false, reason: "missing panel" };
+                const triad = document.querySelector('[data-testid="portal-honesty-triad"]');
                 const t = root.innerText || "";
+                const triadText = triad ? (triad.innerText || "") : "";
                 const hasTplpkgWarning = t.includes(".tplpkg") || t.includes("项目模板");
                 const hasPending = t.includes("尚未提供") || t.includes("签名安装包尚未发布");
                 const hasSix = (t.match(/Windows|macOS|Linux/g) || []).length >= 3;
-                return { ok: hasTplpkgWarning && hasPending && hasSix, hasTplpkgWarning, hasPending, hasSix, snippet: t.slice(0, 240) };
+                const hasTriad =
+                  Boolean(triad) &&
+                  triadText.includes("本机免费可用") &&
+                  triadText.includes("会员权益") &&
+                  (triadText.includes("签名安装包未开放") || triadText.includes("available:false"));
+                const downloadBtns = root.querySelectorAll("a");
+                const unavailableLabels = Array.from(root.querySelectorAll("span")).filter(
+                  (el) => (el.innerText || "").includes("尚未提供")
+                );
+                const noActiveDownloads = downloadBtns.length === 0 && unavailableLabels.length >= 6;
+                return {
+                  ok: hasTplpkgWarning && hasPending && hasSix && hasTriad && noActiveDownloads,
+                  hasTplpkgWarning,
+                  hasPending,
+                  hasSix,
+                  hasTriad,
+                  noActiveDownloads,
+                  unavailableCount: unavailableLabels.length,
+                  snippet: t.slice(0, 240),
+                };
             })()"""
         )
         self.assert_true(
@@ -1418,6 +1439,7 @@ class PortalBrowserE2E:
             f"R03 desktop download panel contract failed: {r03!r}",
         )
         self.pass_check("R03 guest desktop download panel honest (no signed packs required)")
+        self.pass_check("R03b portal honesty triad + six available:false rows")
 
         # =====================================================================
         # Panel 1: LegalComplianceModal
@@ -1755,6 +1777,30 @@ class PortalBrowserE2E:
         cdp.click_selector(f'{receipt_dialog} button[aria-label="关闭收据抽屉"]')
         cdp.wait_for(f'!document.querySelector({json.dumps(receipt_dialog)})', desc="receipt drawer closed")
         self.pass_check(f"Settled Pro checkout ({order_id}), verified 1024.00 GB quota & receipt `{expected_rcpt}`")
+        # Explicit finance-surface evidence (Mock channels only; not production merchants).
+        finance_surface = cdp.eval_js(
+            """(() => {
+                const t = document.body.innerText || "";
+                return {
+                  ok:
+                    t.includes("Mock") || t.includes("沙箱") || t.includes("演示通道"),
+                  hasPro: t.includes("Pro 年费有效"),
+                  hasQuota: t.includes("1024.00 GB"),
+                  hasUsd: t.includes("$15") || t.includes("$15.00"),
+                };
+            })()"""
+        )
+        self.assert_true(
+            isinstance(finance_surface, dict)
+            and finance_surface.get("ok")
+            and finance_surface.get("hasPro")
+            and finance_surface.get("hasQuota")
+            and finance_surface.get("hasUsd"),
+            f"FIN finance surface evidence missing: {finance_surface!r}",
+        )
+        self.pass_check(
+            "FIN finance surface: Mock/sandbox channel + Pro + $15 + 1TB quota visible"
+        )
 
         # =====================================================================
         # Panel 4: TemplateMarketPanel (.tplpkg CDP file upload & INV- code)

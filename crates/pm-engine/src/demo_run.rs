@@ -49,6 +49,16 @@ pub fn demo_fake_env_enabled_for(data_dir: &Path) -> bool {
     demo_fake_env_enabled() || data_dir.join(DEMO_FAKE_ENV_SENTINEL).is_file()
 }
 
+/// Test/CI sentinel: force docker-required demos to `blocked` with a stable engine detail
+/// (exercises recovery CTA without depending on a live daemon).
+///
+/// Checked only when fake-env is **not** enabled. File: `data_dir/.wpmmcc-demo-force-docker-blocked`.
+pub const DEMO_FORCE_DOCKER_BLOCKED_SENTINEL: &str = ".wpmmcc-demo-force-docker-blocked";
+
+pub fn demo_force_docker_blocked_for(data_dir: &Path) -> bool {
+    data_dir.join(DEMO_FORCE_DOCKER_BLOCKED_SENTINEL).is_file()
+}
+
 /// Persisted demo-run metadata (fail-closed load; never treated as a project index row).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DemoRunRecord {

@@ -13,6 +13,11 @@
 >（同目录 [test-matrix-summary.json](./generated/test-matrix-summary.json)）。
 > 生成命令：`python3 scripts/generate-test-matrix-summary.py <cargo-or-ci-log…>`。
 > 若该文件尚不存在，下表手抄数字仅为 **2026-12-07 历史基线**，勿当作最新结果。
+>
+> **诚实声明：** 本章手抄行数 ≠ 当前 CI 绿灯证明。CI Fast 另含
+> `verify-core-product-gaps-e2e.py`、`verify-official-skills-quality.py`、
+> `run-product-qa-flow-ci.sh`（suite `ci-smoke`）、portal honesty triad 断言；
+> 生产签名/真实支付/公网 NAT 仍属门禁外项，不得用本矩阵冒充已放行。
 
 | 测试层级 | 执行命令 / 入口 | 实测通过结果（2026-12-07） |
 |---|---|---|

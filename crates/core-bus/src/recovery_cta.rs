@@ -156,4 +156,25 @@ mod tests {
         assert_eq!(c.stage, "port");
         assert_eq!(c.action, "free_port");
     }
+
+    #[test]
+    fn classifies_mirror_pull_timeout() {
+        let c = classify_failure_detail("registry mirror pull failed: timeout");
+        assert_eq!(c.stage, "mirror");
+        assert_eq!(c.action, "switch_mirror");
+    }
+
+    #[test]
+    fn classifies_fit_capacity_deny() {
+        let c = classify_failure_detail("Fit capacity deny: concurrent stacks exceeded");
+        assert_eq!(c.stage, "fit");
+        assert_eq!(c.action, "reduce_load");
+    }
+
+    #[test]
+    fn classifies_health_preview_timeout() {
+        let c = classify_failure_detail("preview health check timeout");
+        assert_eq!(c.stage, "health");
+        assert_eq!(c.action, "check_health");
+    }
 }

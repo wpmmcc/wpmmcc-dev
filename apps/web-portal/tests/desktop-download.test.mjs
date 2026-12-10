@@ -101,3 +101,15 @@ test("DesktopDownloadPanel wires manifest fetch and guest copy", () => {
     "DESKTOP_ARTIFACTS_FALLBACK must keep six available: false rows"
   );
 });
+
+test("Portal honesty triad stays present and distinguishes free vs membership vs unsigned packs", () => {
+  const src = readFileSync(
+    join(root, "src/components/DesktopDownloadPanel.tsx"),
+    "utf8"
+  );
+  assert.match(src, /data-testid="portal-honesty-triad"/);
+  assert.match(src, /本机免费可用/);
+  assert.match(src, /会员权益（Mock 可测）/);
+  assert.match(src, /签名安装包未开放/);
+  assert.match(src, /available:false/);
+});
