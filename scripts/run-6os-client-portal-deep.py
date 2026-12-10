@@ -202,6 +202,14 @@ def main() -> int:
             "SKIP",
             "--skip-portal or WPMMCC_SKIP_PORTAL_CDP (pack/smoke/gaps still required)",
         )
+    elif os.name == "nt":
+        # Same root cause as Fit/Skills gaps: spawning wpmmcc-dev.exe from Python hangs
+        # ("Isolated CLI Owner did not start"). Portal CDP stays hard on Linux x64.
+        add(
+            "portal.cdp",
+            "SKIP",
+            "Windows: isolated CLI Owner spawn hangs under GHA Python; portal CDP covered on Linux x64",
+        )
     elif arm_host and os.environ.get("WPMMCC_FORCE_PORTAL_CDP_ON_ARM", "").strip() not in (
         "1",
         "true",
@@ -219,7 +227,7 @@ def main() -> int:
         add(
             "portal.cdp",
             "SKIP",
-            "docker CLI missing on this runner (pack/smoke/gaps/native UI still required); portal CDP covered on Linux/Windows x64",
+            "docker CLI missing on this runner (pack/smoke/gaps/native UI still required); portal CDP covered on Linux x64",
         )
     elif not dist_dir.is_dir() or not (dist_dir / "index.html").is_file():
         add("portal.cdp", "FAIL", f"portal dist missing: {dist_dir}")
