@@ -62,25 +62,25 @@ class GapsHarness:
         if not ok:
             raise AssertionError(f"{check_id}: {detail}")
 
-    def run_cli(self, args: list[str], timeout: float = 120.0) -> tuple[int, dict[str, Any], str]:
+    def run_cli(self, args: list[str], timeout: float = 90.0) -> tuple[int, dict[str, Any], str]:
         cmd = [str(self.cli), "--json", "--profile", self.profile, *args]
         env = os.environ.copy()
-        # dirs::home_dir() on Windows reads USERPROFILE; set both for isolation.
-        env["HOME"] = str(self.home)
-        env["USERPROFILE"] = str(self.home)
-        if os.name == "nt":
-            drive, path = os.path.splitdrive(str(self.home.resolve()))
-            env["HOMEDRIVE"] = drive or "C:"
-            env["HOMEPATH"] = path or "\\"
+        # Isolation comes from --profile (paths under real home). Do NOT rewrite
+        # USERPROFILE/HOME on Windows — that hangs wpmmcc-dev.exe on GH runners.
+        if os.name != "nt":
+            env["HOME"] = str(self.home)
         env.setdefault("WPMMCC_SECRET_BACKEND", "file")
         log(f"  $ {' '.join(cmd)}")
+        # Avoid capture_output pipe deadlocks on Windows console subsystems.
         proc = subprocess.run(
             cmd,
             env=env,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             timeout=timeout,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
         )
         return proc.returncode, extract_json(proc.stdout), proc.stderr
 
@@ -322,9 +322,18 @@ def main() -> int:
         return 2
 
     home = Path(tempfile.mkdtemp(prefix="wpmmcc-gaps-"))
+    profile = "core-product-gaps"
+    # Best-effort cleanup of prior profile dirs under the real home (Windows-safe isolation).
+    real_home = Path.home()
+    profile_dirs = [
+        real_home / f".wpmmcc-dev-{profile}",
+        real_home / f"wpmmcc-projects-{profile}",
+    ]
+    for d in profile_dirs:
+        shutil.rmtree(d, ignore_errors=True)
     try:
-        h = GapsHarness(cli, home, profile="core-product-gaps")
-        log(f"verify-core-product-gaps-e2e home={home} cli={cli}")
+        h = GapsHarness(cli, home, profile=profile)
+        log(f"verify-core-product-gaps-e2e home={home} cli={cli} profile={profile}")
         h.check_fit_tri_state()
         h.check_skills()
         if not args.skip_cargo:
@@ -340,8 +349,13 @@ def main() -> int:
     except AssertionError as e:
         print(f"FAIL: {e}", file=sys.stderr)
         return 1
+    except subprocess.TimeoutExpired as e:
+        print(f"FAIL: CLI timed out: {e}", file=sys.stderr)
+        return 1
     finally:
         shutil.rmtree(home, ignore_errors=True)
+        for d in profile_dirs:
+            shutil.rmtree(d, ignore_errors=True)
 
 
 if __name__ == "__main__":

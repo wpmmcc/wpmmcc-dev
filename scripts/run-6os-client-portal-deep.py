@@ -165,12 +165,12 @@ def main() -> int:
             "--skip-cargo",
         ]
         log("RUN " + " ".join(gaps_cmd))
-        # Stream on Windows ARM (AV can make each CLI invoke slow; need live progress).
+        # Stream progress; 180s is enough when CLI is not hung on fake USERPROFILE.
         gaps = subprocess.run(
             gaps_cmd,
             cwd=str(ROOT),
             env=os.environ.copy(),
-            timeout=600,
+            timeout=180,
         )
         add(
             "client.gaps.fit_skills",
