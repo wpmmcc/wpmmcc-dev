@@ -4320,7 +4320,7 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     createTplBtn.click();
 
-    // Wait up to 5s for project creation to populate topbar projectDir & enter project mode
+    // Wait up to 15s — Intel macOS CI (4 cores) can be slow to instantiate the official template.
     const createdDir = await waitUntil(() => {
       const headerDirInput = document.querySelector('[data-testid="topbar-project-dir"]');
       const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
@@ -4331,9 +4331,15 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         return val;
       }
       return null;
-    }, 5000, 120);
+    }, 15000, 150);
     report.wizard_project_created = Boolean(createdDir);
     report.created_project_dir = createdDir || null;
+    if (!createdDir) {
+      const diag = document.querySelector('[data-testid="diag-message"]')?.innerText || "";
+      throw new Error(
+        `Wizard template create did not populate topbar projectDir within 15s (diag=${diag.slice(0, 180)})`
+      );
+    }
 
     // 6. Click through ALL 8 project views + global views in the real DOM
     const expectedTabs = [
@@ -4932,7 +4938,9 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     );
   } catch (err) {
     report.ok = false;
-    report.error = String(err && err.stack ? err.stack : err);
+    const msg = err && err.message ? String(err.message) : "";
+    const stack = err && err.stack ? String(err.stack) : "";
+    report.error = stack || msg || String(err);
   } finally {
     try {
       if (isTauriRuntime) {

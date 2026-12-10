@@ -206,6 +206,13 @@ def main() -> int:
         )
     elif not chrome:
         add("portal.cdp", "FAIL", "Chrome/Chromium/Edge not found on this runner")
+    elif shutil.which("docker") is None:
+        # Hosted macOS runners have Chrome but no Docker Engine; portal browser e2e shells out to docker.
+        add(
+            "portal.cdp",
+            "SKIP",
+            "docker CLI missing on this runner (pack/smoke/gaps/native UI still required); portal CDP covered on Linux/Windows x64",
+        )
     elif not dist_dir.is_dir() or not (dist_dir / "index.html").is_file():
         add("portal.cdp", "FAIL", f"portal dist missing: {dist_dir}")
     else:
