@@ -4652,14 +4652,15 @@ mod tests {
                     0
                 });
                 header.set_mode(0o644);
-                // Craft paths (incl. `\`) that `set_path` may reject; checksum after name write.
-                header.set_path(path).unwrap_or_else(|_| {
+                // Force raw name bytes when `\` is present: on Windows `set_path` succeeds but
+                // rewrites `\` → `/`, which would silently drop the backslash rejection case.
+                if path.as_bytes().contains(&b'\\') || header.set_path(path).is_err() {
                     let bytes = path.as_bytes();
                     let mut name_field = [0u8; 100];
                     let n = bytes.len().min(100);
                     name_field[..n].copy_from_slice(&bytes[..n]);
                     header.as_gnu_mut().unwrap().name = name_field;
-                });
+                }
                 header.set_cksum();
                 builder.append(&header, *data).unwrap();
             }

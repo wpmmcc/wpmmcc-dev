@@ -968,14 +968,17 @@ mod tests {
                 if let Some(target) = link_target {
                     builder.append_link(&mut header, path, target).unwrap();
                 } else {
-                    // Use low-level header name write so traversal paths can be constructed for tests.
-                    header.set_path(path).unwrap_or_else(|_| {
+                    // Force raw name bytes when `\` is present: on Windows `set_path` succeeds but
+                    // rewrites `\` → `/`, which would silently drop the backslash rejection case.
+                    if path.as_bytes().contains(&b'\\')
+                        || header.set_path(path).is_err()
+                    {
                         let bytes = path.as_bytes();
                         let mut name_field = [0u8; 100];
                         let n = bytes.len().min(100);
                         name_field[..n].copy_from_slice(&bytes[..n]);
                         header.as_gnu_mut().unwrap().name = name_field;
-                    });
+                    }
                     header.set_cksum();
                     builder.append(&header, data).unwrap();
                 }

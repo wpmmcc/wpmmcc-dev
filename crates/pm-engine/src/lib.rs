@@ -796,11 +796,23 @@ mod tests {
 
     #[test]
     fn archive_normalize_rejects_literal_backslash() {
-        assert!(normalize_safe_rel_path(Path::new("a\\b")).is_err());
+        // Archive member names are strings: literal `\` must be rejected (no silent rewrite).
+        assert!(matches!(
+            wpmmcc_protocol::archive_path::normalize("a\\b"),
+            Err(wpmmcc_protocol::archive_path::ArchivePathError::Backslash)
+        ));
         assert!(matches!(
             wpmmcc_protocol::archive_path::normalize("scaffold/a\\b"),
             Err(wpmmcc_protocol::archive_path::ArchivePathError::Backslash)
         ));
+        // On Windows `Path::new("a\\b")` is two components (`a`,`b`), not a literal `\`.
+        #[cfg(not(windows))]
+        assert!(normalize_safe_rel_path(Path::new("a\\b")).is_err());
+        #[cfg(windows)]
+        assert_eq!(
+            normalize_safe_rel_path(Path::new("a\\b")).unwrap(),
+            "a/b"
+        );
     }
 
     #[test]
@@ -809,6 +821,8 @@ mod tests {
             normalize_workspace_rel_path(Path::new("src/aux.rs")).unwrap(),
             "src/aux.rs"
         );
+        // On Windows `Path::new("a:b.txt")` is a drive Prefix (not a Normal segment).
+        #[cfg(not(windows))]
         assert_eq!(
             normalize_workspace_rel_path(Path::new("a:b.txt")).unwrap(),
             "a:b.txt"

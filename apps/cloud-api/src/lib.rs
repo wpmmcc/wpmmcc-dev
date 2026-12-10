@@ -3784,13 +3784,15 @@ mod tests {
                 header.set_entry_type(etype);
                 header.set_size(data.len() as u64);
                 header.set_mode(0o644);
-                header.set_path(path).unwrap_or_else(|_| {
+                // Force raw name bytes when `\` is present: on Windows `set_path` succeeds but
+                // rewrites `\` → `/`, which would silently drop the backslash rejection case.
+                if path.as_bytes().contains(&b'\\') || header.set_path(path).is_err() {
                     let bytes = path.as_bytes();
                     let mut name_field = [0u8; 100];
                     let n = bytes.len().min(100);
                     name_field[..n].copy_from_slice(&bytes[..n]);
                     header.as_gnu_mut().unwrap().name = name_field;
-                });
+                }
                 header.set_cksum();
                 builder.append(&header, data).unwrap();
             }
@@ -16744,8 +16746,13 @@ mod tests {
         fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
         fs::write(&orphan_path, b"orphan_bytes").unwrap();
         let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        let orphan_file = fs::File::open(&orphan_path).unwrap();
-        orphan_file.set_modified(aged).unwrap();
+        // Windows needs write access for FILE_WRITE_ATTRIBUTES (`set_modified`).
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&orphan_path)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
         assert!(storage_dir.join("cloud-relay-ed25519.pkcs8").is_file());
 
         // Reject prefix outside templates/
@@ -19709,8 +19716,11 @@ mod tests {
         assert!(orphan_path.exists());
 
         // Backdate orphan so STAB-05 min_age_secs=3600 can select it.
+        // Windows needs write access for FILE_WRITE_ATTRIBUTES (`set_modified`).
         let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        fs::File::open(&orphan_path)
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&orphan_path)
             .unwrap()
             .set_modified(aged)
             .unwrap();

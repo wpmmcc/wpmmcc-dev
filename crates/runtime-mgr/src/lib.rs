@@ -6867,24 +6867,16 @@ mod tests {
             _ => "linux",
         };
         let node_arch = if arch_tok == "arm64" { "arm64" } else { "x64" };
-        let filename = format!("node-v20.19.5-{node_os}-{node_arch}.tar.gz");
+        // Upstream Node ships `.zip` on Windows and `.tar.gz` elsewhere; SHASUMS must match.
+        let node_ext = if node_os == "win" { "zip" } else { "tar.gz" };
+        let filename = format!("node-v20.19.5-{node_os}-{node_arch}.{node_ext}");
         let wrapper = format!("node-v20.19.5-{node_os}-{node_arch}");
 
-        let tar_bytes = if cfg!(target_os = "windows") {
-            let mut raw = Vec::new();
-            {
-                let enc = flate2::write::GzEncoder::new(&mut raw, flate2::Compression::default());
-                let mut tb = tar::Builder::new(enc);
-                let exe_rel = format!("{wrapper}/node.exe");
-                let mut hdr = tar::Header::new_gnu();
-                let body = b"mock-node-exe";
-                hdr.set_size(body.len() as u64);
-                hdr.set_mode(0o755);
-                hdr.set_cksum();
-                tb.append_data(&mut hdr, &exe_rel, &body[..]).unwrap();
-                tb.into_inner().unwrap().finish().unwrap();
-            }
-            raw
+        let archive_bytes = if node_ext == "zip" {
+            let exe_rel = format!("{wrapper}/node.exe");
+            let tmp = dir.join("node-fixture.zip");
+            build_test_zip(&tmp, &[(exe_rel.as_str(), b"mock-node-exe")]);
+            fs::read(&tmp).unwrap()
         } else {
             let mut raw = Vec::new();
             {
@@ -6906,7 +6898,7 @@ mod tests {
         };
         let sha_hex = {
             let mut h = Sha256::new();
-            h.update(&tar_bytes);
+            h.update(&archive_bytes);
             h.finalize().iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join("")
         };
         let shasums_txt = format!("{sha_hex}  {filename}\n");
@@ -6924,7 +6916,7 @@ mod tests {
         ])
         .to_string();
 
-        let archive_payload = tar_bytes.clone();
+        let archive_payload = archive_bytes.clone();
         let file_route = format!("/mirrors/node/v20.19.5/{filename}");
         let idx_clone = index_json.clone();
         let sha_clone = shasums_txt.clone();
