@@ -2,7 +2,9 @@
 //! shadow checkpoints, OS Keyring secrets, `.tplpkg` templates, and EventBus.
 
 pub mod daemon;
+mod fit_engine;
 mod host_admission;
+mod official_skills;
 pub mod owner;
 pub mod profile;
 pub mod sandbox;
@@ -114,6 +116,7 @@ use wpmmcc_protocol::{
     SettingsProjectsDirState, SpecDocument, TemplateDemoPromoteReport, TemplateDemoRunReport,
     TemplateDemoStopReport, TemplateImportReport, TemplateMigrationManifest,
     TemplateTrustResetReport, ValidationBundle, WpmmccProject, normalize_template_category_pair,
+    FitIntent, FitRequirementDto, SkillImportReportDto,
 };
 
 pub use profile::{
@@ -460,6 +463,112 @@ impl CommandBus {
             return cached.clone();
         }
         self.collect_hardware_report_fresh()
+    }
+
+    async fn count_running_stacks(&self) -> u32 {
+        match self.collect_running_services().await {
+            Ok((services, _)) => {
+                let mut ids = BTreeSet::new();
+                for svc in services {
+                    ids.insert(svc.summary.project_id);
+                }
+                ids.len() as u32
+            }
+            Err(_) => 0,
+        }
+    }
+
+    async fn build_host_profile_report(
+        &self,
+    ) -> Result<wpmmcc_protocol::HostProfileReportDto, CommandError> {
+        let hw = self.collect_hardware_report_fresh();
+        let policy = fit_engine::load_effective(&self.profile.data_dir, &hw)?;
+        let running = self.count_running_stacks().await;
+        Ok(fit_engine::build_host_profile(hw, running, policy))
+    }
+
+    async fn evaluate_host_fit(
+        &self,
+        intent: FitIntent,
+        requirements: FitRequirementDto,
+        force: bool,
+    ) -> Result<wpmmcc_protocol::FitDecisionDto, CommandError> {
+        let hw = self.get_cached_hardware_report();
+        let policy = fit_engine::load_effective(&self.profile.data_dir, &hw)?;
+        let running = self.count_running_stacks().await;
+        Ok(fit_engine::evaluate(
+            &hw,
+            &policy,
+            running,
+            intent,
+            &requirements,
+            force,
+        ))
+    }
+
+    async fn handle_skill_import(
+        &self,
+        skill_id: &str,
+        scope: &str,
+        project_dir: Option<&str>,
+        force: bool,
+    ) -> Result<SkillImportReportDto, CommandError> {
+        let item = official_skills::find_skill(skill_id)?;
+        let hw = self.get_cached_hardware_report();
+        let os_aliases = |raw: &str| -> Vec<&'static str> {
+            match raw.to_ascii_lowercase().as_str() {
+                "macos" | "darwin" | "osx" => vec!["macos", "darwin", "osx"],
+                "windows" | "win32" | "win" => vec!["windows", "win32", "win"],
+                "linux" => vec!["linux"],
+                _ => vec![],
+            }
+        };
+        let host_aliases = os_aliases(&hw.os);
+        let os_ok = item.platforms.is_empty()
+            || item.platforms.iter().any(|p| {
+                p.eq_ignore_ascii_case(&hw.os)
+                    || host_aliases
+                        .iter()
+                        .any(|a| p.eq_ignore_ascii_case(a))
+                    || os_aliases(p)
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&hw.os))
+            });
+        let req = FitRequirementDto {
+            requires_docker: false,
+            min_ram_mb: (item.min_ram_mb > 0).then_some(item.min_ram_mb),
+            // Only set required OS when mismatched, so Fit deny shows a clear reason.
+            os: (!os_ok)
+                .then(|| item.platforms.first().cloned())
+                .flatten(),
+            arch: None,
+            requires_agents: item.requires_agents.clone(),
+        };
+        let decision = self
+            .evaluate_host_fit(FitIntent::SkillImport, req, force)
+            .await?;
+        if let Some(err) = fit_engine::decision_to_error(&decision) {
+            return Err(err);
+        }
+        let home = dirs::home_dir().ok_or_else(|| CommandError {
+            code: ErrorCode::InternalError,
+            message: "无法解析用户主目录".into(),
+            hint: "请检查 HOME 环境变量。".into(),
+            retryable: false,
+        })?;
+        let project_path = project_dir.map(PathBuf::from);
+        let target = official_skills::import_skill(
+            &item,
+            scope,
+            project_path.as_deref(),
+            &home,
+        )?;
+        Ok(SkillImportReportDto {
+            skill_id: item.id,
+            scope: scope.to_string(),
+            target_path: target.to_string_lossy().into_owned(),
+            fit: decision,
+        })
     }
 
     fn invalidate_hw_cache(&self) {
@@ -828,6 +937,12 @@ impl CommandBus {
                     | CommandRequest::HwWslAssist { .. }
                     | CommandRequest::HwDockerAssist { .. }
                     | CommandRequest::HwSetupCheck { .. }
+                    | CommandRequest::HostProfileGet
+                    | CommandRequest::HostFitPolicyGet
+                    | CommandRequest::HostFitPolicySet { .. }
+                    | CommandRequest::HostFitEvaluate { .. }
+                    | CommandRequest::SkillCatalog
+                    | CommandRequest::SkillImport { .. }
                     | CommandRequest::ContainerCapabilitiesList
                     | CommandRequest::ContainerImagesList
                     | CommandRequest::ContainerImagesPrune { .. }
@@ -2599,6 +2714,70 @@ impl CommandBus {
                     };
                 }
                 return ok_json(command_id, None, &report, vec![], started);
+            }
+            CommandRequest::HostProfileGet => {
+                return match self.build_host_profile_report().await {
+                    Ok(report) => ok_json(command_id, None, &report, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::HostFitPolicyGet => {
+                let hw = self.get_cached_hardware_report();
+                return match fit_engine::load_effective(&self.profile.data_dir, &hw) {
+                    Ok(policy) => ok_json(command_id, None, &policy, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::HostFitPolicySet {
+                overrides,
+                reset_to_recommended,
+            } => {
+                let hw = self.collect_hardware_report_fresh();
+                return match fit_engine::save_overrides(
+                    &self.profile.data_dir,
+                    &hw,
+                    overrides.clone(),
+                    *reset_to_recommended,
+                ) {
+                    Ok(policy) => {
+                        self.emit("host.fit.policy.set", None, &policy.schema_version);
+                        ok_json(command_id, None, &policy, vec![], started)
+                    }
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::HostFitEvaluate {
+                intent,
+                requirements,
+                force,
+            } => {
+                return match self
+                    .evaluate_host_fit(*intent, requirements.clone(), *force)
+                    .await
+                {
+                    Ok(decision) => ok_json(command_id, None, &decision, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::SkillCatalog => {
+                return match official_skills::load_catalog() {
+                    Ok(cat) => ok_json(command_id, None, &cat, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::SkillImport {
+                skill_id,
+                scope,
+                project_dir,
+                force,
+            } => {
+                return match self
+                    .handle_skill_import(skill_id, scope, project_dir.as_deref(), *force)
+                    .await
+                {
+                    Ok(rep) => ok_json(command_id, None, &rep, vec![], started),
+                    Err(err) => CommandEnvelope::failure(command_id, None, err, meta_elapsed(started)),
+                };
             }
             CommandRequest::ContainerImagesList => {
                 let extra_dirs = self.extra_bin_dirs();
@@ -4786,6 +4965,12 @@ impl CommandBus {
             | CommandRequest::HwWslAssist { .. }
             | CommandRequest::HwDockerAssist { .. }
             | CommandRequest::HwSetupCheck { .. }
+            | CommandRequest::HostProfileGet
+            | CommandRequest::HostFitPolicyGet
+            | CommandRequest::HostFitPolicySet { .. }
+            | CommandRequest::HostFitEvaluate { .. }
+            | CommandRequest::SkillCatalog
+            | CommandRequest::SkillImport { .. }
             | CommandRequest::ContainerCapabilitiesList
             | CommandRequest::ContainerImagesList
             | CommandRequest::ContainerImagesPrune { .. }
@@ -7754,6 +7939,28 @@ impl CommandBus {
         } else {
             (None, None, None)
         };
+
+        if heavy_start {
+            let fit = self
+                .evaluate_host_fit(
+                    FitIntent::EnvUp,
+                    FitRequirementDto {
+                        requires_docker: recipe
+                            .services
+                            .iter()
+                            .any(|svc| is_compose_provider(&svc.provider) && svc.compose_file.is_some()),
+                        min_ram_mb: None,
+                        os: None,
+                        arch: None,
+                        requires_agents: vec![],
+                    },
+                    false,
+                )
+                .await?;
+            if let Some(err) = fit_engine::decision_to_error(&fit) {
+                return Err(err);
+            }
+        }
 
         // The UI can have a status/Log request queued when unindex completes. It may
         // observe the retained directory, but cannot recreate its bindings or leases.

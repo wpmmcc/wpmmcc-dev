@@ -25,16 +25,18 @@ function renderWithLocale(locale, element) {
   );
 }
 
-test("GLOBAL_VIEWS has 8 items and PROJECT_VIEWS has 9 items in exact canonical order", () => {
+test("GLOBAL_VIEWS has 10 items and PROJECT_VIEWS has 9 items in exact canonical order", () => {
   assert.deepEqual(
     GLOBAL_VIEWS.map((v) => v.id),
     [
       "home",
       "templates",
+      "skills",
       "machine",
       "containers",
       "servers",
       "agents",
+      "cli",
       "account",
       "settings",
     ]

@@ -49,10 +49,12 @@ import TopBar from "./shell/TopBar";
 import CommandPalette from "./shell/CommandPalette";
 import HomeView from "./views/HomeView";
 import TemplatesView from "./views/TemplatesView";
+import SkillsView from "./views/SkillsView";
 import MachineView, { type MachineSubTab } from "./views/MachineView";
 import ContainersView from "./views/ContainersView";
 import ServersView from "./views/ServersView";
 import AgentsView from "./views/AgentsView";
+import CliView from "./views/CliView";
 import AccountView from "./views/AccountView";
 import SettingsView from "./views/SettingsView";
 import ProjectViews from "./views/ProjectViews";
@@ -61,6 +63,10 @@ import { joinOsPath } from "./utils/paths";
 const PURE_READ_COMMAND_IDS = new Set([
   "hw.doctor",
   "hw.setup_check",
+  "host.profile.get",
+  "host.fit.policy.get",
+  "host.fit.evaluate",
+  "skill.catalog",
   "runtime.mirror_race",
   "adapter.scan",
   "brief.get",
@@ -1153,6 +1159,10 @@ export default function App() {
               />
             )}
 
+            {location.view === "skills" && (
+              <SkillsView projectDir={projectDir} refreshToken={refreshToken} />
+            )}
+
             {location.view === "machine" && (
               <MachineView
                 refreshToken={refreshToken}
@@ -1195,6 +1205,8 @@ export default function App() {
             {location.view === "agents" && (
               <AgentsView projectDir={projectDir} refreshToken={refreshToken} />
             )}
+
+            {location.view === "cli" && <CliView />}
 
             {location.view === "account" && (
               <AccountView

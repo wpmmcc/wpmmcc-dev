@@ -12,6 +12,8 @@ import {
   Server,
   Settings,
   Shield,
+  Sparkles,
+  Terminal,
   TestTube2,
   TriangleAlert,
   UserRound,
@@ -21,16 +23,17 @@ import type { MessageKey, TranslateFn } from "../i18n";
 
 /**
  * Global workbench rails (T04).
- * First-class containers / servers / agents sit beside Machine; see
- * `WORKBENCH_ENTRIES` in associatedResources.ts for jump targets.
+ * Skills (official) + CLI directory sit with templates / machine / agents.
  */
 export type GlobalViewId =
   | "home"
   | "templates"
+  | "skills"
   | "machine"
   | "containers"
   | "servers"
   | "agents"
+  | "cli"
   | "account"
   | "settings";
 
@@ -65,10 +68,12 @@ export interface ProjectViewDef {
 export const GLOBAL_VIEWS: readonly GlobalViewDef[] = [
   { id: "home", labelKey: "shellGlobalHome", descKey: "shellGlobalHomeDesc", icon: Boxes },
   { id: "templates", labelKey: "shellGlobalTemplates", descKey: "shellGlobalTemplatesDesc", icon: LayoutTemplate },
+  { id: "skills", labelKey: "shellGlobalSkills", descKey: "shellGlobalSkillsDesc", icon: Sparkles },
   { id: "machine", labelKey: "shellGlobalMachine", descKey: "shellGlobalMachineDesc", icon: Cpu },
   { id: "containers", labelKey: "shellGlobalContainers", descKey: "shellGlobalContainersDesc", icon: Container },
   { id: "servers", labelKey: "shellGlobalServers", descKey: "shellGlobalServersDesc", icon: Server },
   { id: "agents", labelKey: "shellGlobalAgents", descKey: "shellGlobalAgentsDesc", icon: Bot },
+  { id: "cli", labelKey: "shellGlobalCli", descKey: "shellGlobalCliDesc", icon: Terminal },
   { id: "account", labelKey: "shellGlobalAccount", descKey: "shellGlobalAccountDesc", icon: UserRound },
   { id: "settings", labelKey: "shellGlobalSettings", descKey: "shellGlobalSettingsDesc", icon: Settings },
 ];

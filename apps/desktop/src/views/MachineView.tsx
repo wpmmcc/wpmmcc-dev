@@ -32,7 +32,7 @@ import TipBanner from "../shell/TipBanner";
 import { Badge, Button, EmptyHint, Panel, PanelHeader } from "../shell/primitives";
 import { ComposeAddresses, ComposeStatus } from "./ComposeRuntime";
 
-export type MachineSubTab = "hardware" | "docker" | "catalog" | "runtimes";
+export type MachineSubTab = "hardware" | "capacity" | "docker" | "catalog" | "runtimes";
 
 interface Props {
   refreshToken: number;
@@ -207,8 +207,93 @@ export default function MachineView({
     }
   };
 
+  const [capacitySummary, setCapacitySummary] = useState<string>("");
+  const [capStacks, setCapStacks] = useState<number>(2);
+  const [capReserve, setCapReserve] = useState<number>(2048);
+  const [capStrict, setCapStrict] = useState(true);
+  const [capRecommendedStacks, setCapRecommendedStacks] = useState<number | null>(null);
+  const [capBusy, setCapBusy] = useState(false);
+  const [capError, setCapError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (currentTab !== "capacity") return;
+    let cancelled = false;
+    void (async () => {
+      setCapError(null);
+      try {
+        const env = await dispatch(null, { command: "host_profile_get" }, null);
+        if (cancelled) return;
+        if (!env.ok) {
+          setCapError(env.error?.message ?? t("machineCapacityLoadFailed"));
+          return;
+        }
+        const data = env.data as {
+          capacity_summary?: string;
+          policy?: {
+            max_concurrent_stacks?: number;
+            memory_reserve_mib?: number;
+            strict_mode?: boolean;
+            recommended?: { max_concurrent_stacks?: number };
+          };
+        } | null;
+        setCapacitySummary(data?.capacity_summary ?? "");
+        setCapStacks(data?.policy?.max_concurrent_stacks ?? 2);
+        setCapReserve(data?.policy?.memory_reserve_mib ?? 2048);
+        setCapStrict(data?.policy?.strict_mode ?? true);
+        setCapRecommendedStacks(data?.policy?.recommended?.max_concurrent_stacks ?? null);
+      } catch (e) {
+        if (!cancelled) setCapError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentTab, refreshToken, t]);
+
+  const saveCapacity = async (reset = false) => {
+    setCapBusy(true);
+    setCapError(null);
+    try {
+      const env = await dispatch(
+        null,
+        {
+          command: "host_fit_policy_set",
+          params: {
+            overrides: reset
+              ? {}
+              : {
+                  max_concurrent_stacks: capStacks,
+                  memory_reserve_mib: capReserve,
+                  strict_mode: capStrict,
+                },
+            reset_to_recommended: reset,
+          },
+        },
+        null,
+      );
+      if (!env.ok) {
+        setCapError(env.error?.message ?? t("machineCapacitySaveFailed"));
+        return;
+      }
+      const policy = env.data as {
+        max_concurrent_stacks?: number;
+        memory_reserve_mib?: number;
+        strict_mode?: boolean;
+        recommended?: { max_concurrent_stacks?: number };
+      } | null;
+      setCapStacks(policy?.max_concurrent_stacks ?? capStacks);
+      setCapReserve(policy?.memory_reserve_mib ?? capReserve);
+      setCapStrict(policy?.strict_mode ?? capStrict);
+      setCapRecommendedStacks(policy?.recommended?.max_concurrent_stacks ?? null);
+      setCapacitySummary(t("machineCapacitySaved"));
+    } finally {
+      setCapBusy(false);
+    }
+  };
+
   const tabItems: Array<{ id: MachineSubTab; label: string; icon: typeof Cpu }> = [
     { id: "hardware", label: t("machineTabHardware"), icon: Cpu },
+    { id: "capacity", label: t("machineTabCapacity"), icon: HardDrive },
     { id: "docker", label: t("machineTabDocker"), icon: Container },
     { id: "catalog", label: t("machineTabCatalog"), icon: Boxes },
     { id: "runtimes", label: t("machineTabRuntimes"), icon: Wrench },
@@ -257,6 +342,78 @@ export default function MachineView({
           );
         })}
       </div>
+
+      {currentTab === "capacity" && (
+        <div data-testid="machine-panel-capacity" className="space-y-4">
+          <Panel>
+            <PanelHeader title={t("machineTabCapacity")} desc={t("machineCapacityDesc")} />
+            <div className="space-y-3 p-4 text-xs text-ink-700">
+              <p data-testid="machine-capacity-summary">{capacitySummary || t("machineCapacityHint")}</p>
+              {capRecommendedStacks != null && (
+                <p className="text-ink-500">
+                  {t("machineCapacityRecommended")}: {capRecommendedStacks}
+                </p>
+              )}
+              {capError && (
+                <p className="text-rose-700" role="alert">
+                  {capError}
+                </p>
+              )}
+              <label className="flex flex-col gap-1">
+                <span>{t("machineCapacityMaxStacks")}</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={64}
+                  className="rounded border border-ink-200 px-2 py-1"
+                  value={capStacks}
+                  onChange={(e) => setCapStacks(Number(e.target.value) || 1)}
+                  data-testid="machine-capacity-stacks"
+                />
+              </label>
+              <label className="flex flex-col gap-1">
+                <span>{t("machineCapacityReserve")}</span>
+                <input
+                  type="number"
+                  min={512}
+                  className="rounded border border-ink-200 px-2 py-1"
+                  value={capReserve}
+                  onChange={(e) => setCapReserve(Number(e.target.value) || 512)}
+                  data-testid="machine-capacity-reserve"
+                />
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={capStrict}
+                  onChange={(e) => setCapStrict(e.target.checked)}
+                  data-testid="machine-capacity-strict"
+                />
+                <span>{t("machineCapacityStrict")}</span>
+              </label>
+              <div className="flex flex-wrap gap-2 pt-1">
+                <Button
+                  size="sm"
+                  disabled={capBusy}
+                  data-testid="machine-capacity-save"
+                  onClick={() => void saveCapacity(false)}
+                >
+                  {t("machineCapacitySave")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={capBusy}
+                  data-testid="machine-capacity-reset"
+                  onClick={() => void saveCapacity(true)}
+                >
+                  {t("machineCapacityReset")}
+                </Button>
+              </div>
+            </div>
+          </Panel>
+        </div>
+      )}
 
       {/* Tab 1: Host Hardware, Storage & Running Services */}
       {currentTab === "hardware" && (

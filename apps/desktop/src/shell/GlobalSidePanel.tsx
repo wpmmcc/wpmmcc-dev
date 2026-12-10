@@ -22,10 +22,12 @@ const CONTEXT_GUIDE: Record<
   { titleKey: MessageKey; bodyKey: MessageKey }
 > = {
   templates: { titleKey: "shellCtxTemplatesTitle", bodyKey: "shellCtxTemplatesBody" },
+  skills: { titleKey: "shellCtxSkillsTitle", bodyKey: "shellCtxSkillsBody" },
   machine: { titleKey: "shellCtxMachineTitle", bodyKey: "shellCtxMachineBody" },
   containers: { titleKey: "shellCtxContainersTitle", bodyKey: "shellCtxContainersBody" },
   servers: { titleKey: "shellCtxServersTitle", bodyKey: "shellCtxServersBody" },
   agents: { titleKey: "shellCtxAgentsTitle", bodyKey: "shellCtxAgentsBody" },
+  cli: { titleKey: "shellCtxCliTitle", bodyKey: "shellCtxCliBody" },
   account: { titleKey: "shellCtxAccountTitle", bodyKey: "shellCtxAccountBody" },
   settings: { titleKey: "shellCtxSettingsTitle", bodyKey: "shellCtxSettingsBody" },
 };

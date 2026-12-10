@@ -203,6 +203,11 @@ enum Commands {
         #[command(subcommand)]
         action: HwSub,
     },
+    /// Official Skill catalog (vendor-only) and import into user/project scope.
+    Skill {
+        #[command(subcommand)]
+        action: SkillSub,
+    },
     /// Export redacted host & service diagnostic archives.
     Diagnostics {
         #[command(subcommand)]
@@ -1136,6 +1141,53 @@ enum HwSub {
         port: String,
         #[arg(long, default_value_t = 50)]
         max_lines: u32,
+    },
+    /// Host Profile SSOT (hardware + Fit policy + running stack budget).
+    Profile,
+    /// Show Recommended / Effective Fit capacity policy.
+    FitPolicyGet,
+    /// Patch Fit overrides (omit a flag to leave it unchanged).
+    FitPolicySet {
+        #[arg(long)]
+        max_concurrent_stacks: Option<u32>,
+        #[arg(long)]
+        heavy_start_parallel: Option<u32>,
+        #[arg(long)]
+        memory_reserve_mib: Option<u32>,
+        #[arg(long)]
+        strict_mode: Option<bool>,
+        #[arg(long)]
+        auto_hibernate_idle: Option<bool>,
+        #[arg(long, default_value_t = false)]
+        reset_to_recommended: bool,
+    },
+    /// Evaluate Fit for an intent (`env_up` / `skill_import` / …).
+    FitEvaluate {
+        #[arg(long, default_value = "env_up")]
+        intent: String,
+        #[arg(long, default_value_t = false)]
+        requires_docker: bool,
+        #[arg(long)]
+        min_ram_mb: Option<u32>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillSub {
+    /// List official skills (no user upload).
+    Catalog,
+    /// Import an official skill into `user` or `project` scope.
+    Import {
+        #[arg(long)]
+        skill_id: String,
+        #[arg(long, default_value = "user")]
+        scope: String,
+        #[arg(long)]
+        project_dir: Option<String>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 }
 
@@ -2730,10 +2782,69 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 memory_mb,
                 cpus,
             },
+            HwSub::Profile => CommandRequest::HostProfileGet,
+            HwSub::FitPolicyGet => CommandRequest::HostFitPolicyGet,
+            HwSub::FitPolicySet {
+                max_concurrent_stacks,
+                heavy_start_parallel,
+                memory_reserve_mib,
+                strict_mode,
+                auto_hibernate_idle,
+                reset_to_recommended,
+            } => CommandRequest::HostFitPolicySet {
+                overrides: wpmmcc_protocol::FitPolicyOverridesDto {
+                    max_concurrent_stacks,
+                    heavy_start_parallel,
+                    memory_reserve_mib,
+                    strict_mode,
+                    auto_hibernate_idle,
+                },
+                reset_to_recommended,
+            },
+            HwSub::FitEvaluate {
+                intent,
+                requires_docker,
+                min_ram_mb,
+                force,
+            } => {
+                let intent = match intent.as_str() {
+                    "demo_run" => wpmmcc_protocol::FitIntent::DemoRun,
+                    "template_instantiate" => wpmmcc_protocol::FitIntent::TemplateInstantiate,
+                    "skill_import" => wpmmcc_protocol::FitIntent::SkillImport,
+                    "agent_install" => wpmmcc_protocol::FitIntent::AgentInstall,
+                    "browse" => wpmmcc_protocol::FitIntent::Browse,
+                    _ => wpmmcc_protocol::FitIntent::EnvUp,
+                };
+                CommandRequest::HostFitEvaluate {
+                    intent,
+                    requirements: wpmmcc_protocol::FitRequirementDto {
+                        requires_docker,
+                        min_ram_mb,
+                        os: None,
+                        arch: None,
+                        requires_agents: vec![],
+                    },
+                    force,
+                }
+            }
             HwSub::SerialList => CommandRequest::HardwareSerialList,
             HwSub::SerialRead { port, max_lines } => CommandRequest::HardwareSerialRead {
                 port,
                 max_lines: Some(max_lines),
+            },
+        },
+        Commands::Skill { action } => match action {
+            SkillSub::Catalog => CommandRequest::SkillCatalog,
+            SkillSub::Import {
+                skill_id,
+                scope,
+                project_dir,
+                force,
+            } => CommandRequest::SkillImport {
+                skill_id,
+                scope,
+                project_dir,
+                force,
             },
         },
         Commands::Diagnostics { action } => match action {

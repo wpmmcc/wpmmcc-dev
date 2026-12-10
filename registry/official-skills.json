@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "skills": [
+    {
+      "id": "wpmmcc-workflow",
+      "name": "wpmmcc-workflow",
+      "version": "1.0.0",
+      "category": "ai-agents",
+      "description": "本应用标准工作流：先 get_project_brief，再看板/Issue/环境，禁止越权 L3。",
+      "compatibility": "Requires wpmmcc-dev MCP or CLI",
+      "platforms": ["darwin", "linux", "windows"],
+      "requires_agents": [],
+      "min_ram_mb": 0
+    },
+    {
+      "id": "wpmmcc-spec-elicit",
+      "name": "wpmmcc-spec-elicit",
+      "version": "1.0.0",
+      "category": "ai-agents",
+      "description": "立项白话澄清：用 request_user_decision 与 manage_spec 起草并收敛规格。",
+      "compatibility": "Requires wpmmcc-dev MCP",
+      "platforms": ["darwin", "linux", "windows"],
+      "requires_agents": [],
+      "min_ram_mb": 0
+    },
+    {
+      "id": "wpmmcc-release",
+      "name": "wpmmcc-release",
+      "version": "1.0.0",
+      "category": "automation-ops",
+      "description": "发版前检查：preflight、prepare_release_artifacts 与交付门禁清单。",
+      "compatibility": "Requires wpmmcc-dev MCP or CLI",
+      "platforms": ["darwin", "linux", "windows"],
+      "requires_agents": [],
+      "min_ram_mb": 0
+    }
+  ]
+}

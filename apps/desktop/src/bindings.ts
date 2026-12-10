@@ -797,6 +797,31 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	overwrite?: boolean,
 } } | { command: "hw_setup_check"; params: {
 	probe_mirrors?: boolean,
+} } | 
+/**  Host Profile SSOT (hardware + running stacks + effective Fit policy). */
+{ command: "host_profile_get" } | 
+/**  Read Fit Recommended / Overrides / Effective. */
+{ command: "host_fit_policy_get" } | 
+/**  Patch Fit overrides or reset to Recommended (`reset_to_recommended`). */
+{ command: "host_fit_policy_set"; params: {
+	overrides?: FitPolicyOverridesDto_Deserialize,
+	reset_to_recommended?: boolean,
+} } | 
+/**  Evaluate whether an intent may proceed on this host. */
+{ command: "host_fit_evaluate"; params: {
+	intent: FitIntent,
+	requirements?: FitRequirementDto_Deserialize,
+	force?: boolean,
+} } | 
+/**  Official Skill catalog (vendor-only; no user publish). */
+{ command: "skill_catalog" } | 
+/**  Import an official skill into `user` or `project` scope. */
+{ command: "skill_import"; params: {
+	skill_id: string,
+	/**  `user` (default when no project) or `project`. */
+	scope: string,
+	project_dir?: string | null,
+	force?: boolean,
 } } | { command: "container_images_list" } | { command: "container_images_prune"; params: {
 	execute?: boolean,
 } } | { command: "p2p_env_check" } | { command: "remote_target_list" } | { command: "remote_target_upsert"; params: {
@@ -1303,6 +1328,31 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	overwrite: boolean,
 } } | { command: "hw_setup_check"; params: {
 	probe_mirrors: boolean,
+} } | 
+/**  Host Profile SSOT (hardware + running stacks + effective Fit policy). */
+{ command: "host_profile_get" } | 
+/**  Read Fit Recommended / Overrides / Effective. */
+{ command: "host_fit_policy_get" } | 
+/**  Patch Fit overrides or reset to Recommended (`reset_to_recommended`). */
+{ command: "host_fit_policy_set"; params: {
+	overrides: FitPolicyOverridesDto_Serialize,
+	reset_to_recommended: boolean,
+} } | 
+/**  Evaluate whether an intent may proceed on this host. */
+{ command: "host_fit_evaluate"; params: {
+	intent: FitIntent,
+	requirements: FitRequirementDto_Serialize,
+	force: boolean,
+} } | 
+/**  Official Skill catalog (vendor-only; no user publish). */
+{ command: "skill_catalog" } | 
+/**  Import an official skill into `user` or `project` scope. */
+{ command: "skill_import"; params: {
+	skill_id: string,
+	/**  `user` (default when no project) or `project`. */
+	scope: string,
+	project_dir: string | null,
+	force: boolean,
 } } | { command: "container_images_list" } | { command: "container_images_prune"; params: {
 	execute: boolean,
 } } | { command: "p2p_env_check" } | { command: "remote_target_list" } | { command: "remote_target_upsert"; params: {
@@ -1720,6 +1770,51 @@ export type ExecutionRecord_Serialize = {
 	exit_code: number | null,
 	started_at_ms: number | null,
 	ended_at_ms: number | null,
+};
+
+/**  Fit / capacity action being gated (`host.fit.evaluate`). */
+export type FitIntent = "env_up" | "demo_run" | "template_instantiate" | "skill_import" | "agent_install" | "browse";
+
+/**  User overrides; `None` means “use Recommended”. */
+export type FitPolicyOverridesDto = FitPolicyOverridesDto_Serialize | FitPolicyOverridesDto_Deserialize;
+
+/**  User overrides; `None` means “use Recommended”. */
+export type FitPolicyOverridesDto_Deserialize = {
+	max_concurrent_stacks?: number | null,
+	heavy_start_parallel?: number | null,
+	memory_reserve_mib?: number | null,
+	strict_mode?: boolean | null,
+	auto_hibernate_idle?: boolean | null,
+};
+
+/**  User overrides; `None` means “use Recommended”. */
+export type FitPolicyOverridesDto_Serialize = {
+	max_concurrent_stacks: number | null,
+	heavy_start_parallel: number | null,
+	memory_reserve_mib: number | null,
+	strict_mode: boolean | null,
+	auto_hibernate_idle: boolean | null,
+};
+
+/**  Declared requirements for a Fit evaluation (template / skill / agent / stack). */
+export type FitRequirementDto = FitRequirementDto_Serialize | FitRequirementDto_Deserialize;
+
+/**  Declared requirements for a Fit evaluation (template / skill / agent / stack). */
+export type FitRequirementDto_Deserialize = {
+	requires_docker?: boolean,
+	min_ram_mb?: number | null,
+	os?: string | null,
+	arch?: string | null,
+	requires_agents?: string[],
+};
+
+/**  Declared requirements for a Fit evaluation (template / skill / agent / stack). */
+export type FitRequirementDto_Serialize = {
+	requires_docker: boolean,
+	min_ram_mb: number | null,
+	os: string | null,
+	arch: string | null,
+	requires_agents: string[],
 };
 
 /**  Detected local GPU or unified-memory compute accelerator (`hw-advisor`). */

@@ -401,6 +401,149 @@ pub struct HardwareReport {
     pub recommendations: Vec<String>,
 }
 
+/// Fit / capacity action being gated (`host.fit.evaluate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FitIntent {
+    EnvUp,
+    DemoRun,
+    TemplateInstantiate,
+    SkillImport,
+    AgentInstall,
+    Browse,
+}
+
+impl FitIntent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvUp => "env_up",
+            Self::DemoRun => "demo_run",
+            Self::TemplateInstantiate => "template_instantiate",
+            Self::SkillImport => "skill_import",
+            Self::AgentInstall => "agent_install",
+            Self::Browse => "browse",
+        }
+    }
+}
+
+/// Declared requirements for a Fit evaluation (template / skill / agent / stack).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema, Default)]
+pub struct FitRequirementDto {
+    #[serde(default)]
+    pub requires_docker: bool,
+    #[serde(default)]
+    pub min_ram_mb: Option<u32>,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub requires_agents: Vec<String>,
+}
+
+/// Probe-derived recommended capacity knobs (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct FitPolicyRecommendedDto {
+    pub max_concurrent_stacks: u32,
+    pub heavy_start_parallel: u32,
+    pub memory_reserve_mib: u32,
+    pub strict_mode: bool,
+    pub auto_hibernate_idle: bool,
+    pub workload_budget_mib: u32,
+    pub median_stack_mib: u32,
+}
+
+/// User overrides; `None` means “use Recommended”.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema, Default)]
+pub struct FitPolicyOverridesDto {
+    #[serde(default)]
+    pub max_concurrent_stacks: Option<u32>,
+    #[serde(default)]
+    pub heavy_start_parallel: Option<u32>,
+    #[serde(default)]
+    pub memory_reserve_mib: Option<u32>,
+    #[serde(default)]
+    pub strict_mode: Option<bool>,
+    #[serde(default)]
+    pub auto_hibernate_idle: Option<bool>,
+}
+
+/// Effective Fit policy = Override ?? Recommended (always editable via `host.fit.policy.set`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct FitPolicyEffectiveDto {
+    pub schema_version: String,
+    pub max_concurrent_stacks: u32,
+    pub heavy_start_parallel: u32,
+    pub memory_reserve_mib: u32,
+    pub strict_mode: bool,
+    pub auto_hibernate_idle: bool,
+    pub overrides: FitPolicyOverridesDto,
+    pub recommended: FitPolicyRecommendedDto,
+}
+
+/// Result of `host.fit.evaluate` (`allow` | `degrade` | `deny`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct FitDecisionDto {
+    pub outcome: String,
+    pub uncertain: bool,
+    pub reasons: Vec<String>,
+    pub suggested_actions: Vec<String>,
+    pub force_required: bool,
+    pub force_applied: bool,
+    pub intent: String,
+    pub strict_mode: bool,
+    pub running_stack_count: u32,
+    pub max_concurrent_stacks: u32,
+}
+
+/// Host Profile SSOT snapshot for Machine / Fit consumers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct HostProfileReportDto {
+    pub os: String,
+    pub arch: String,
+    pub ram_total_mb: u32,
+    pub ram_available_mb: u32,
+    pub docker_state: String,
+    pub running_stack_count: u32,
+    pub policy: FitPolicyEffectiveDto,
+    pub capacity_summary: String,
+    pub hardware: HardwareReport,
+}
+
+/// Official Skill catalog entry (vendor-curated; no user upload).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OfficialSkillItemDto {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub category: String,
+    pub description: String,
+    #[serde(default)]
+    pub compatibility: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub requires_agents: Vec<String>,
+    #[serde(default)]
+    pub min_ram_mb: u32,
+}
+
+/// Official Skill catalog listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OfficialSkillCatalogDto {
+    pub schema_version: String,
+    pub skills: Vec<OfficialSkillItemDto>,
+}
+
+/// Result of importing an official skill into user or project scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SkillImportReportDto {
+    pub skill_id: String,
+    pub scope: String,
+    pub target_path: String,
+    pub fit: FitDecisionDto,
+}
+
 /// Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct DockerEngineStatus {
@@ -3780,6 +3923,37 @@ pub enum CommandRequest {
         #[serde(default)]
         probe_mirrors: bool,
     },
+    /// Host Profile SSOT (hardware + running stacks + effective Fit policy).
+    HostProfileGet,
+    /// Read Fit Recommended / Overrides / Effective.
+    HostFitPolicyGet,
+    /// Patch Fit overrides or reset to Recommended (`reset_to_recommended`).
+    HostFitPolicySet {
+        #[serde(default)]
+        overrides: FitPolicyOverridesDto,
+        #[serde(default)]
+        reset_to_recommended: bool,
+    },
+    /// Evaluate whether an intent may proceed on this host.
+    HostFitEvaluate {
+        intent: FitIntent,
+        #[serde(default)]
+        requirements: FitRequirementDto,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Official Skill catalog (vendor-only; no user publish).
+    SkillCatalog,
+    /// Import an official skill into `user` or `project` scope.
+    SkillImport {
+        skill_id: String,
+        /// `user` (default when no project) or `project`.
+        scope: String,
+        #[serde(default)]
+        project_dir: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
     ContainerImagesList,
     ContainerImagesPrune {
         #[serde(default)]
@@ -4113,6 +4287,12 @@ const DESC_CONTAINER_RULES_SYNTHESIZE: CommandDescriptor = desc("container.rules
 const DESC_PROJECT_SMART_INIT: CommandDescriptor = desc("project.smart_init", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_smart_init.v2", "wpmmcc.res.project_init.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_SMART_CONFIGURE: CommandDescriptor = desc("template.smart_configure", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.template_smart_configure.v2", "wpmmcc.res.template_smart_configure.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_HW_SETUP_CHECK: CommandDescriptor = desc("hw.setup_check", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_setup_check.v2", "wpmmcc.res.setup_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HOST_PROFILE_GET: CommandDescriptor = desc("host.profile.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.host_profile_get.v2", "wpmmcc.res.host_profile.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HOST_FIT_POLICY_GET: CommandDescriptor = desc("host.fit.policy.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.host_fit_policy_get.v2", "wpmmcc.res.fit_policy.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HOST_FIT_POLICY_SET: CommandDescriptor = desc("host.fit.policy.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.host_fit_policy_set.v2", "wpmmcc.res.fit_policy.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_HOST_FIT_EVALUATE: CommandDescriptor = desc("host.fit.evaluate", PermissionLevel::L0Read, None, "wpmmcc.cmd.host_fit_evaluate.v2", "wpmmcc.res.fit_decision.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SKILL_CATALOG: CommandDescriptor = desc("skill.catalog", PermissionLevel::L0Read, None, "wpmmcc.cmd.skill_catalog.v2", "wpmmcc.res.skill_catalog.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SKILL_IMPORT: CommandDescriptor = desc("skill.import", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.skill_import.v2", "wpmmcc.res.skill_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_CONTAINER_IMAGES_LIST: CommandDescriptor = desc("container.images.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_images_list.v2", "wpmmcc.res.container_images_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CONTAINER_IMAGES_PRUNE: CommandDescriptor = desc("container.images.prune", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.container_images_prune.v2", "wpmmcc.res.container_images_prune.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_P2P_ENV_CHECK: CommandDescriptor = desc("p2p.env_check", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_env_check.v2", "wpmmcc.res.p2p_env_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
@@ -4255,6 +4435,12 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_PROJECT_SMART_INIT,
     DESC_TEMPLATE_SMART_CONFIGURE,
     DESC_HW_SETUP_CHECK,
+    DESC_HOST_PROFILE_GET,
+    DESC_HOST_FIT_POLICY_GET,
+    DESC_HOST_FIT_POLICY_SET,
+    DESC_HOST_FIT_EVALUATE,
+    DESC_SKILL_CATALOG,
+    DESC_SKILL_IMPORT,
     DESC_CONTAINER_IMAGES_LIST,
     DESC_CONTAINER_IMAGES_PRUNE,
     DESC_P2P_ENV_CHECK,
@@ -4400,6 +4586,12 @@ impl CommandRequest {
             Self::ProjectSmartInit { .. } => &DESC_PROJECT_SMART_INIT,
             Self::TemplateSmartConfigure { .. } => &DESC_TEMPLATE_SMART_CONFIGURE,
             Self::HwSetupCheck { .. } => &DESC_HW_SETUP_CHECK,
+            Self::HostProfileGet => &DESC_HOST_PROFILE_GET,
+            Self::HostFitPolicyGet => &DESC_HOST_FIT_POLICY_GET,
+            Self::HostFitPolicySet { .. } => &DESC_HOST_FIT_POLICY_SET,
+            Self::HostFitEvaluate { .. } => &DESC_HOST_FIT_EVALUATE,
+            Self::SkillCatalog => &DESC_SKILL_CATALOG,
+            Self::SkillImport { .. } => &DESC_SKILL_IMPORT,
             Self::ContainerImagesList => &DESC_CONTAINER_IMAGES_LIST,
             Self::ContainerImagesPrune { .. } => &DESC_CONTAINER_IMAGES_PRUNE,
             Self::P2pEnvCheck => &DESC_P2P_ENV_CHECK,
@@ -4469,6 +4661,10 @@ impl CommandRequest {
             | Self::ContainerCapabilitiesList
             | Self::ContainerRulesSynthesize { .. }
             | Self::HwSetupCheck { .. }
+            | Self::HostProfileGet
+            | Self::HostFitPolicyGet
+            | Self::HostFitEvaluate { .. }
+            | Self::SkillCatalog
             | Self::ContainerImagesList
             | Self::P2pEnvCheck
             | Self::MirrorPresetGet
@@ -4504,6 +4700,8 @@ impl CommandRequest {
             | Self::RegistrySyncOfficial { .. }
             | Self::MirrorPresetSet { .. }
             | Self::SettingsProjectsDirSet { .. }
+            | Self::HostFitPolicySet { .. }
+            | Self::SkillImport { .. }
             | Self::ProjectGitIdentitySet { .. }
             | Self::EnvManagedBind { .. }
             | Self::EnvManagedUnbind { .. }
@@ -4873,7 +5071,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 139);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 145);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -5370,6 +5568,24 @@ mod tests {
             },
             CommandRequest::HwSetupCheck {
                 probe_mirrors: false,
+            },
+            CommandRequest::HostProfileGet,
+            CommandRequest::HostFitPolicyGet,
+            CommandRequest::HostFitPolicySet {
+                overrides: FitPolicyOverridesDto::default(),
+                reset_to_recommended: false,
+            },
+            CommandRequest::HostFitEvaluate {
+                intent: FitIntent::Browse,
+                requirements: FitRequirementDto::default(),
+                force: false,
+            },
+            CommandRequest::SkillCatalog,
+            CommandRequest::SkillImport {
+                skill_id: "wpmmcc-workflow".into(),
+                scope: "user".into(),
+                project_dir: None,
+                force: false,
             },
             CommandRequest::ContainerImagesList,
             CommandRequest::ContainerImagesPrune { execute: false },

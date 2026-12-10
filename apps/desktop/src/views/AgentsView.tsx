@@ -27,8 +27,13 @@ export default function AgentsView({ projectDir, refreshToken }: Props) {
           }
           desc={t("shellGlobalAgentsDesc")}
         />
-        <div className="px-4 py-3 text-xs text-ink-600">
+        <div className="space-y-2 px-4 py-3 text-xs text-ink-600">
           <p>{t("agentsWorkbenchIntro")}</p>
+          <ol className="list-decimal space-y-1 pl-4">
+            <li>{t("agentsLayerDetect")}</li>
+            <li>{t("agentsLayerInstall")}</li>
+            <li>{t("agentsLayerMcp")}</li>
+          </ol>
         </div>
       </Panel>
 
