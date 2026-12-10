@@ -1,4 +1,7 @@
-/** Shared failure-stage + recovery CTA mapping (mirrors crates/core-bus/src/recovery_cta.rs). */
+/** Shared failure-stage + recovery CTA mapping (mirrors crates/core-bus/src/recovery_cta.rs).
+ * Desktop AST forbids hardcoded CJK literals — match ASCII keywords only; Rust side
+ * still classifies zh status_detail for protocol recovery_* fields.
+ */
 
 export type FailureStage =
   | "engine"
@@ -49,32 +52,25 @@ export function classifyFailureDetail(detail: string | null | undefined): Recove
   if (
     lower.includes("docker") ||
     lower.includes("engine") ||
-    lower.includes("不可用") ||
     lower.includes("unavailable") ||
-    lower.includes("daemon")
+    lower.includes("daemon") ||
+    lower.includes("blocked")
   ) {
     stage = "engine";
     action = "open_docker";
   } else if (
     lower.includes("mirror") ||
-    lower.includes("镜像源") ||
     lower.includes("registry") ||
     (lower.includes("pull") &&
       (lower.includes("fail") || lower.includes("timeout") || lower.includes("denied")))
   ) {
     stage = "mirror";
     action = "switch_mirror";
-  } else if (
-    lower.includes("image") ||
-    lower.includes("镜像") ||
-    lower.includes("manifest") ||
-    lower.includes("digest")
-  ) {
+  } else if (lower.includes("image") || lower.includes("manifest") || lower.includes("digest")) {
     stage = "image";
     action = "switch_mirror";
   } else if (
     lower.includes("port") ||
-    lower.includes("端口") ||
     lower.includes("address already in use") ||
     lower.includes("bind")
   ) {
@@ -83,18 +79,12 @@ export function classifyFailureDetail(detail: string | null | undefined): Recove
   } else if (
     lower.includes("fit") ||
     lower.includes("capacity") ||
-    lower.includes("容量") ||
     lower.includes("concurrent") ||
     (lower.includes("memory") && lower.includes("deny"))
   ) {
     stage = "fit";
     action = "reduce_load";
-  } else if (
-    lower.includes("health") ||
-    lower.includes("健康") ||
-    lower.includes("preview") ||
-    lower.includes("timeout")
-  ) {
+  } else if (lower.includes("health") || lower.includes("preview") || lower.includes("timeout")) {
     stage = "health";
     action = "check_health";
   }

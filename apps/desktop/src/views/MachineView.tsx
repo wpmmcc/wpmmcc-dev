@@ -431,9 +431,7 @@ export default function MachineView({
                 </p>
               )}
               <label className="flex flex-col gap-1">
-                <span>
-                  {t("machineCapacityMaxStacks")}（{t("machineCapacityEffectiveLabel")}）
-                </span>
+                <span>{t("machineCapacityMaxStacksEffective")}</span>
                 <input
                   type="number"
                   min={1}
@@ -445,9 +443,7 @@ export default function MachineView({
                 />
               </label>
               <label className="flex flex-col gap-1">
-                <span>
-                  {t("machineCapacityReserve")}（{t("machineCapacityEffectiveLabel")}）
-                </span>
+                <span>{t("machineCapacityReserveEffective")}</span>
                 <input
                   type="number"
                   min={512}
