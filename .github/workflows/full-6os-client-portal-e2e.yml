@@ -118,14 +118,15 @@ jobs:
           fi
           echo "WPMMCC_CHROME_BIN=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
 
-      - name: Install Chrome (Windows)
-        if: runner.os == 'Windows'
+      # browser-actions/setup-chrome does not support windows-arm64.
+      - name: Install Chrome (Windows x64)
+        if: matrix.platform == 'win-x64'
         uses: browser-actions/setup-chrome@v1
         id: setup-chrome
         with:
           chrome-version: stable
-      - name: Export Chrome path (Windows)
-        if: runner.os == 'Windows'
+      - name: Export Chrome path (Windows x64)
+        if: matrix.platform == 'win-x64'
         shell: pwsh
         run: |
           $bin = "${{ steps.setup-chrome.outputs.chrome-path }}"
@@ -133,6 +134,19 @@ jobs:
           if (-not $bin) { throw "Chrome binary not found after setup-chrome" }
           "WPMMCC_CHROME_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Chrome: $bin"
+      - name: Use Edge for portal CDP (Windows ARM64)
+        if: matrix.platform == 'win-arm64'
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+            "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+            "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+          )
+          $bin = $candidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $bin) { throw "msedge.exe not found on Windows ARM64 runner" }
+          "WPMMCC_CHROME_BIN=$bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Edge as Chromium CDP: $bin"
 
       - name: Install JS deps & build desktop + portal frontends
         run: |
