@@ -68,6 +68,7 @@ jobs:
       - name: 6-Platform Cross-OS Live Verification Runner (PLAT-01..PLAT-07)
         timeout-minutes: 35
         env:
+          PYTHONUNBUFFERED: "1"
           WPMMCC_PLAT_WALL_TIMEOUT_SECS: "1500"
         run: python scripts/verify-6platform-runner.py --bin-dir target/debug
 
@@ -101,6 +102,8 @@ jobs:
           PY
 
       - name: L5 — Cross-OS Protocol, Hardware, CoreBus, CLI/MCP, Providers, P2P, Relay & Cloud Suite
+        # macos-latest previously wedged here for ~2h; keep well under the 180m job budget.
+        timeout-minutes: 45
         run: |
           cargo test --no-fail-fast -p wpmmcc-protocol -p wpmmcc-runtime-mgr -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-core-bus -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
 

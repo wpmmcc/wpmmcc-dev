@@ -988,11 +988,23 @@ class SixPlatformRunner:
         setup_http_project(proj_a, "Plat05 A", "PLAT05_BODY_A")
         setup_http_project(proj_b, "Plat05 B", "PLAT05_BODY_B")
 
-        subprocess.run(["git", "init", "-b", "main"], cwd=proj_a, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "plat05@example.com"], cwd=proj_a, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Plat05"], cwd=proj_a, check=True, capture_output=True)
-        subprocess.run(["git", "add", "."], cwd=proj_a, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=proj_a, check=True, capture_output=True)
+        # Never allow git credential/GPG prompts to block Windows CI forever.
+        git_env = clean_env({"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"})
+        for git_cmd in (
+            ["git", "-c", "commit.gpgsign=false", "init", "-b", "main"],
+            ["git", "-c", "commit.gpgsign=false", "config", "user.email", "plat05@example.com"],
+            ["git", "-c", "commit.gpgsign=false", "config", "user.name", "Plat05"],
+            ["git", "-c", "commit.gpgsign=false", "add", "."],
+            ["git", "-c", "commit.gpgsign=false", "commit", "-m", "init"],
+        ):
+            subprocess.run(
+                git_cmd,
+                cwd=proj_a,
+                check=True,
+                capture_output=True,
+                timeout=60,
+                env=git_env,
+            )
 
         rc_wt, env_wt, _ = self.run_cli_l3(["worktree", "create", "--card-id", "TASK-PLAT5"], project_dir=proj_a)
         assert_true(rc_wt == 0 and env_wt.get("ok"), f"PLAT-05 worktree create failed: {env_wt}")
@@ -1382,12 +1394,20 @@ class SixPlatformRunner:
             f"[INFO] 6-Platform Runner starting on os={platform.system()} arch={platform.machine()} "
             f"bin_dir={self.bin_dir} profile={self.profile}"
         )
+        # Heartbeats so CI logs identify which PLAT step is wedged on Windows.
+        log("[INFO] starting PLAT-01")
         proj = self.test_plat01_l3_ui_bridge_ticket()
+        log("[INFO] starting PLAT-02")
         self.test_plat02_spaced_path_execution()
+        log("[INFO] starting PLAT-03")
         self.test_plat03_agent_mcp_and_stdio(proj)
+        log("[INFO] starting PLAT-04")
         self.test_plat04_runtime_drop_resume_and_receipt()
+        log("[INFO] starting PLAT-05")
         self.test_plat05_multiproject_and_worktree_ports()
+        log("[INFO] starting PLAT-06")
         self.test_plat06_p2p_baseline_and_direct_sync()
+        log("[INFO] starting PLAT-07")
         self.test_plat07_upgrade_preserve_and_smoke(proj)
 
         expected = [f"PLAT-0{i}" for i in range(1, 8)]
