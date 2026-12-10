@@ -2,12 +2,15 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Archive,
   Cloud,
+  ExternalLink,
   FolderGit2,
   FolderPlus,
   PackageCheck,
   Play,
   RefreshCw,
   Sparkles,
+  Square,
+  Trash2,
 } from "lucide-react";
 import WorkspaceSafetyTab from "../components/WorkspaceSafetyTab";
 import { useI18n } from "../i18n";
@@ -24,10 +27,26 @@ import {
 import TipBanner from "../shell/TipBanner";
 import { Button } from "../shell/primitives";
 import {
+  classifyFailureDetail,
+  isGoldenDemoTemplate,
+} from "../utils/recoveryCta";
+import {
   getPrimaryCategoryGroup,
   resolveCategoryLabelKeys,
   TEMPLATE_CATEGORY_TAXONOMY,
 } from "../utils/templateTaxonomy";
+
+interface ActiveDemoState {
+  templateId: string;
+  demoRunId: string;
+  status: string;
+  previewUrl: string | null;
+  stageTimeline: string[];
+  statusDetail: string | null;
+  failureStage: string | null;
+  recoveryAction: string | null;
+  recoveryHint: string | null;
+}
 
 interface Props {
   projectDir: string;
@@ -61,56 +80,175 @@ export default function TemplatesView({
   const [loadingCloud, setLoadingCloud] = useState(false);
   const [demoBusyId, setDemoBusyId] = useState<string | null>(null);
   const [demoNote, setDemoNote] = useState<string | null>(null);
+  const [activeDemo, setActiveDemo] = useState<ActiveDemoState | null>(null);
+  const [promoteDir, setPromoteDir] = useState("");
+  const [promoteName, setPromoteName] = useState("");
 
   const isDemoTagged = (tpl: OfficialTemplateSummaryDto) =>
     Array.isArray(tpl.tags) && tpl.tags.some((tag) => tag.toLowerCase() === "demo");
 
+  const applyDemoReport = (templateId: string, rec: Record<string, unknown>) => {
+    const id = String(rec.demo_run_id ?? templateId);
+    const status = String(rec.status ?? "");
+    const detail = (rec.status_detail as string | null | undefined) ?? null;
+    const previewUrl = (rec.preview_url as string | null | undefined) ?? null;
+    const timeline = Array.isArray(rec.stage_timeline)
+      ? (rec.stage_timeline as string[])
+      : [];
+    let failureStage = (rec.failure_stage as string | null | undefined) ?? null;
+    let recoveryAction = (rec.recovery_action as string | null | undefined) ?? null;
+    let recoveryHint = (rec.recovery_hint as string | null | undefined) ?? null;
+    if ((!failureStage || !recoveryAction) && detail) {
+      const cta = classifyFailureDetail(detail);
+      failureStage = failureStage ?? cta.stage;
+      recoveryAction = recoveryAction ?? cta.action;
+      recoveryHint = recoveryHint ?? t(cta.hintKey);
+    }
+    setActiveDemo({
+      templateId,
+      demoRunId: id,
+      status,
+      previewUrl,
+      stageTimeline: timeline,
+      statusDetail: detail,
+      failureStage,
+      recoveryAction,
+      recoveryHint,
+    });
+    if (status === "ready" && previewUrl) {
+      setDemoNote(t("templatesRunDemoReadyWithPreview", { id, url: previewUrl }));
+    } else if (status === "ready") {
+      setDemoNote(t("templatesRunDemoReady", { id }));
+    } else if (status === "blocked") {
+      setDemoNote(
+        t("templatesRunDemoBlocked", { id, detail: detail ?? "engine unavailable" }),
+      );
+    } else if (status === "failed") {
+      setDemoNote(t("templatesRunDemoEnvFailed", { id, detail: detail ?? "unknown" }));
+    } else {
+      setDemoNote(t("templatesRunDemoReady", { id }));
+    }
+  };
+
   const handleRunDemo = async (templateId: string) => {
     setDemoBusyId(templateId);
-    setDemoNote(t("templatesRunDemoRunning"));
+    setDemoNote(t("templatesRunDemoStagePrepare"));
+    setActiveDemo({
+      templateId,
+      demoRunId: "",
+      status: "starting",
+      previewUrl: null,
+      stageTimeline: ["prepare"],
+      statusDetail: null,
+      failureStage: null,
+      recoveryAction: null,
+      recoveryHint: null,
+    });
     try {
       const res = await dispatch(null, {
         command: "template_demo_run",
         params: { template_id: templateId },
       });
       if (res.ok && res.data && typeof res.data === "object") {
-        const rec = res.data as {
-          demo_run_id?: string;
-          status?: string;
-          status_detail?: string | null;
-          preview_url?: string | null;
-        };
-        const id = rec.demo_run_id ?? templateId;
-        if (rec.status === "ready" && rec.preview_url) {
-          setDemoNote(
-            t("templatesRunDemoReadyWithPreview", {
-              id,
-              url: rec.preview_url,
-            }),
-          );
-        } else if (rec.status === "ready") {
-          setDemoNote(t("templatesRunDemoReady", { id }));
-        } else if (rec.status === "blocked") {
-          setDemoNote(
-            t("templatesRunDemoBlocked", {
-              id,
-              detail: rec.status_detail ?? "engine unavailable",
-            }),
-          );
-        } else if (rec.status === "failed") {
-          setDemoNote(
-            t("templatesRunDemoEnvFailed", {
-              id,
-              detail: rec.status_detail ?? "unknown",
-            }),
-          );
-        } else {
-          setDemoNote(t("templatesRunDemoReady", { id }));
-        }
+        applyDemoReport(templateId, res.data as Record<string, unknown>);
+      } else {
+        const message = res.error?.message ?? "unknown";
+        const cta = classifyFailureDetail(message);
+        setDemoNote(t("templatesRunDemoFailed", { message }));
+        setActiveDemo({
+          templateId,
+          demoRunId: "",
+          status: "failed",
+          previewUrl: null,
+          stageTimeline: ["prepare"],
+          statusDetail: message,
+          failureStage: cta.stage,
+          recoveryAction: cta.action,
+          recoveryHint: t(cta.hintKey),
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const cta = classifyFailureDetail(message);
+      setDemoNote(t("templatesRunDemoFailed", { message }));
+      setActiveDemo({
+        templateId,
+        demoRunId: "",
+        status: "failed",
+        previewUrl: null,
+        stageTimeline: ["prepare"],
+        statusDetail: message,
+        failureStage: cta.stage,
+        recoveryAction: cta.action,
+        recoveryHint: t(cta.hintKey),
+      });
+    } finally {
+      setDemoBusyId(null);
+    }
+  };
+
+  const handleStopDemo = async (purge: boolean) => {
+    if (!activeDemo?.demoRunId) return;
+    setDemoBusyId(activeDemo.templateId);
+    try {
+      const res = await dispatch(null, {
+        command: "template_demo_stop",
+        params: { demo_run_id: activeDemo.demoRunId, purge },
+      });
+      if (res.ok) {
+        setDemoNote(
+          purge
+            ? t("templatesDemoPurged", { id: activeDemo.demoRunId })
+            : t("templatesDemoStopped", { id: activeDemo.demoRunId }),
+        );
+        setActiveDemo(null);
       } else {
         setDemoNote(
           t("templatesRunDemoFailed", {
-            message: res.error?.message ?? "unknown",
+            message: res.error?.message ?? "stop failed",
+          }),
+        );
+      }
+    } catch (err) {
+      setDemoNote(
+        t("templatesRunDemoFailed", {
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    } finally {
+      setDemoBusyId(null);
+    }
+  };
+
+  const handlePromoteDemo = async () => {
+    if (!activeDemo?.demoRunId || !promoteDir.trim() || !promoteName.trim()) {
+      setDemoNote(t("templatesDemoPromoteNeedFields"));
+      return;
+    }
+    setDemoBusyId(activeDemo.templateId);
+    try {
+      const res = await dispatch(null, {
+        command: "template_demo_promote",
+        params: {
+          demo_run_id: activeDemo.demoRunId,
+          dest_dir: promoteDir.trim(),
+          project_name: promoteName.trim(),
+          overwrite: false,
+        },
+      });
+      if (res.ok) {
+        setDemoNote(
+          t("templatesDemoPromoted", {
+            id: activeDemo.demoRunId,
+            name: promoteName.trim(),
+          }),
+        );
+        onProjectsChanged();
+        if (promoteDir.trim()) onSelectProjectDir(promoteDir.trim());
+      } else {
+        setDemoNote(
+          t("templatesRunDemoFailed", {
+            message: res.error?.message ?? "promote failed",
           }),
         );
       }
@@ -229,6 +367,12 @@ export default function TemplatesView({
 
   return (
     <div className="space-y-4">
+      <p
+        className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950"
+        data-testid="templates-author-mock-hint"
+      >
+        {t("templatesAuthorMockHint")}
+      </p>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 flex-1">
           <h2 className="text-base font-semibold text-ink-900">{t("templatesMarketHeading")}</h2>
@@ -369,6 +513,14 @@ export default function TemplatesView({
                     <span className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-slate-700">
                       {tpl.profile} · v{tpl.version}
                     </span>
+                    {isGoldenDemoTemplate(tpl.template_id) && (
+                      <span
+                        className="rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-900"
+                        data-testid={`golden-path-badge-${tpl.template_id}`}
+                      >
+                        {t("templatesGoldenPathBadge")}
+                      </span>
+                    )}
                     {cloudNewer && (
                       <span className="rounded bg-sky-100 px-1.5 py-0.5 font-medium text-sky-800">
                         {t("cloudOfficialNewerBadge", { version: cloudNewer.latest_version })}
@@ -376,6 +528,9 @@ export default function TemplatesView({
                     )}
                   </div>
                   <p className="line-clamp-2 text-[11px] text-slate-600">{tpl.description}</p>
+                  {isGoldenDemoTemplate(tpl.template_id) && (
+                    <p className="text-[10px] text-amber-800">{t("templatesGoldenPathHint")}</p>
+                  )}
                 </div>
                 <div className="flex flex-col gap-1.5">
                   {isDemoTagged(tpl) && (
@@ -438,10 +593,140 @@ export default function TemplatesView({
             );
           })}
         </div>
-        {demoNote && (
-          <p className="pt-2 text-[11px] text-slate-600" data-testid="templates-demo-note">
-            {demoNote}
-          </p>
+        {(demoNote || activeDemo) && (
+          <div
+            className="space-y-2 rounded-xl border border-slate-200 bg-white p-3 text-[11px] text-slate-700"
+            data-testid="templates-demo-panel"
+          >
+            {demoNote && (
+              <p data-testid="templates-demo-note">{demoNote}</p>
+            )}
+            {activeDemo && (
+              <>
+                <div
+                  className="flex flex-wrap gap-1.5"
+                  data-testid="templates-demo-stages"
+                >
+                  {["prepare", "up", "health", "preview"].map((stage) => {
+                    const done = activeDemo.stageTimeline.includes(stage);
+                    const current =
+                      !done &&
+                      activeDemo.status === "starting" &&
+                      stage === "up";
+                    return (
+                      <span
+                        key={stage}
+                        data-testid={`templates-demo-stage-${stage}`}
+                        className={`rounded-full px-2 py-0.5 font-medium ${
+                          done
+                            ? "bg-emerald-100 text-emerald-800"
+                            : current
+                              ? "bg-amber-100 text-amber-900"
+                              : "bg-slate-100 text-slate-500"
+                        }`}
+                      >
+                        {t(`templatesDemoStage_${stage}` as "templatesDemoStage_prepare")}
+                      </span>
+                    );
+                  })}
+                </div>
+                {activeDemo.failureStage && (
+                  <div
+                    className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-amber-950"
+                    data-testid="templates-demo-recovery"
+                  >
+                    <div className="font-semibold">
+                      {t("templatesDemoFailureStage")}: {activeDemo.failureStage}
+                      {activeDemo.recoveryAction
+                        ? ` · ${activeDemo.recoveryAction}`
+                        : ""}
+                    </div>
+                    {activeDemo.recoveryHint && <p className="mt-1">{activeDemo.recoveryHint}</p>}
+                    {activeDemo.statusDetail && (
+                      <p className="mt-1 text-amber-800/80">{activeDemo.statusDetail}</p>
+                    )}
+                  </div>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  {activeDemo.previewUrl && (
+                    <a
+                      href={activeDemo.previewUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      data-testid="templates-demo-open-preview"
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-2.5 py-1.5 font-medium text-white hover:bg-emerald-800"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      {t("templatesDemoOpenPreview")}
+                    </a>
+                  )}
+                  {activeDemo.demoRunId && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="templates-demo-stop"
+                        disabled={demoBusyId != null}
+                        onClick={() => void handleStopDemo(false)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-medium hover:bg-slate-50 disabled:opacity-50"
+                      >
+                        <Square className="h-3.5 w-3.5" />
+                        {t("templatesDemoStopBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="templates-demo-purge"
+                        disabled={demoBusyId != null}
+                        onClick={() => {
+                          if (window.confirm(t("templatesDemoPurgeConfirm"))) {
+                            void handleStopDemo(true);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-300 bg-rose-50 px-2.5 py-1.5 font-medium text-rose-900 hover:bg-rose-100 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        {t("templatesDemoPurgeBtn")}
+                      </button>
+                    </>
+                  )}
+                </div>
+                {activeDemo.status === "ready" && activeDemo.demoRunId && (
+                  <div
+                    className="space-y-1.5 border-t border-slate-100 pt-2"
+                    data-testid="templates-demo-promote"
+                  >
+                    <p className="font-medium text-slate-800">{t("templatesDemoPromoteTitle")}</p>
+                    <p className="text-slate-500">{t("templatesDemoPromoteHint")}</p>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        value={promoteDir}
+                        onChange={(e) => setPromoteDir(e.target.value)}
+                        placeholder={t("templatesDemoPromoteDirPh")}
+                        data-testid="templates-demo-promote-dir"
+                        className="min-w-[200px] flex-1 rounded-lg border border-slate-200 px-2 py-1.5 font-mono"
+                      />
+                      <input
+                        value={promoteName}
+                        onChange={(e) => setPromoteName(e.target.value)}
+                        placeholder={t("templatesDemoPromoteNamePh")}
+                        data-testid="templates-demo-promote-name"
+                        className="min-w-[140px] rounded-lg border border-slate-200 px-2 py-1.5"
+                      />
+                      <button
+                        type="button"
+                        data-testid="templates-demo-promote-btn"
+                        disabled={demoBusyId != null}
+                        onClick={() => void handlePromoteDemo()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        <FolderPlus className="h-3.5 w-3.5" />
+                        {t("templatesDemoPromoteBtn")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
         )}
 
         {/* Cloud Marketplace Section */}

@@ -103,6 +103,28 @@ pub fn demos_root(data_dir: &Path) -> PathBuf {
     data_dir.join("demos")
 }
 
+/// List demo-run records under `data_dir/demos/` (best-effort; skips corrupt entries).
+pub fn list_demo_runs(data_dir: &Path) -> Vec<DemoRunRecord> {
+    let root = demos_root(data_dir);
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Ok(rec) = load_demo_run(data_dir, &name) {
+            out.push(rec);
+        }
+    }
+    out.sort_by(|a, b| a.demo_run_id.cmp(&b.demo_run_id));
+    out
+}
+
 pub fn demo_run_dir(data_dir: &Path, demo_run_id: &str) -> Result<PathBuf, PmError> {
     let id = validate_demo_run_id(demo_run_id)?;
     Ok(demos_root(data_dir).join(id))

@@ -526,6 +526,15 @@ pub struct OfficialSkillItemDto {
     pub requires_agents: Vec<String>,
     #[serde(default)]
     pub min_ram_mb: u32,
+    /// When an Agent should load this skill.
+    #[serde(default)]
+    pub when_to_use: String,
+    /// MCP tool names this skill typically uses (subset of the 11 L0–L2 tools).
+    #[serde(default)]
+    pub mcp_tools: Vec<String>,
+    /// Mock-verifiable checklist after import (no real Agent session required).
+    #[serde(default)]
+    pub verify_checklist: Vec<String>,
 }
 
 /// Official Skill catalog listing.
@@ -2423,6 +2432,18 @@ pub struct TemplateDemoRunReport {
     /// Human-readable detail for blocked/failed (engine missing, probe timeout, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_detail: Option<String>,
+    /// Coarse failure stage: engine|image|port|health|fit|mirror|unknown (when blocked/failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    /// Stable recovery action id for UI/CLI CTA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<String>,
+    /// Localized (zh) recovery hint matching `recovery_action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_hint: Option<String>,
+    /// Lifecycle stage labels already completed (prepare|up|health|preview).
+    #[serde(default)]
+    pub stage_timeline: Vec<String>,
     pub interactive_ready_path: String,
     pub requires_docker: bool,
     /// Loopback preview URL derived from health_url/port after env up; null when not ready.
@@ -2851,6 +2872,10 @@ pub struct CloudInvitationItem {
     pub expires_at: Option<String>,
 }
 
+fn default_ownership_project() -> String {
+    "project".into()
+}
+
 /// Active managed local service summary surfaced in Desktop header (`B6`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct RunningServiceSummary {
@@ -2864,6 +2889,12 @@ pub struct RunningServiceSummary {
     pub preview_proxy_url: Option<String>,
     #[serde(default)]
     pub compose: Option<ComposeServiceObservation>,
+    /// `demo` | `project` — Containers rail ownership badge.
+    #[serde(default = "default_ownership_project")]
+    pub ownership_kind: String,
+    /// Environment label (e.g. worktree id, `default`, or demo template id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]

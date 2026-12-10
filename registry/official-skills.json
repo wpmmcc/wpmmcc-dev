@@ -4,35 +4,62 @@
     {
       "id": "wpmmcc-workflow",
       "name": "wpmmcc-workflow",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "category": "ai-agents",
       "description": "本应用标准工作流：先 get_project_brief，再看板/Issue/环境，禁止越权 L3。",
       "compatibility": "Requires wpmmcc-dev MCP or CLI",
       "platforms": ["darwin", "linux", "windows"],
       "requires_agents": [],
-      "min_ram_mb": 0
+      "min_ram_mb": 0,
+      "when_to_use": "每次打开项目或开始改代码前，先对齐 Brief/看板/环境现状。",
+      "mcp_tools": [
+        "get_project_brief",
+        "update_board_card",
+        "manage_issues",
+        "request_user_decision"
+      ],
+      "verify_checklist": [
+        "skill.catalog 能看到本 skill",
+        "skill.import --scope user 后存在 ~/.agents/skills/wpmmcc-workflow/SKILL.md",
+        "CLI: wpmmcc-dev brief --summary 输出一页纸",
+        "MCP self-check 仍为 11 L0–L2 / 0 L3"
+      ]
     },
     {
       "id": "wpmmcc-spec-elicit",
       "name": "wpmmcc-spec-elicit",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "category": "ai-agents",
       "description": "立项白话澄清：用 request_user_decision 与 manage_spec 起草并收敛规格。",
       "compatibility": "Requires wpmmcc-dev MCP",
       "platforms": ["darwin", "linux", "windows"],
       "requires_agents": [],
-      "min_ram_mb": 0
+      "min_ram_mb": 0,
+      "when_to_use": "需求仍是白话、验收标准未冻结时。",
+      "mcp_tools": ["request_user_decision", "manage_spec", "get_project_brief"],
+      "verify_checklist": [
+        "导入到 project 作用域后路径为 <project>/.agents/skills/wpmmcc-spec-elicit/SKILL.md",
+        "CLI/MCP 可读 spec.get；不出现 L3 工具",
+        "Mock 下 request_user_decision 仅产生待决卡片，不自动冻结"
+      ]
     },
     {
       "id": "wpmmcc-release",
       "name": "wpmmcc-release",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "category": "automation-ops",
       "description": "发版前检查：preflight、prepare_release_artifacts 与交付门禁清单。",
       "compatibility": "Requires wpmmcc-dev MCP or CLI",
       "platforms": ["darwin", "linux", "windows"],
       "requires_agents": [],
-      "min_ram_mb": 0
+      "min_ram_mb": 0,
+      "when_to_use": "准备离线交付或发布候选，需要门禁清单时。",
+      "mcp_tools": ["prepare_release_artifacts", "get_project_brief"],
+      "verify_checklist": [
+        "导入后 SKILL.md 含 when_to_use 与 MCP 对照",
+        "CLI release.preflight 在 Mock 下可跑",
+        "不把真实支付/签名密钥写入 skill 正文"
+      ]
     }
   ]
 }

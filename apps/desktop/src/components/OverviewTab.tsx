@@ -72,6 +72,7 @@ import {
   isUnsignedTemplateError,
   signatureTrustBadge,
 } from "../utils/templateHelpers";
+import { formatProjectOnePager } from "../utils/projectOnePager";
 import {
   getPrimaryCategoryGroup,
   resolveCategoryLabelKeys,
@@ -379,6 +380,7 @@ export default function OverviewTab({
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [briefSummary, setBriefSummary] = useState<string | null>(null);
+  const [briefRawJson, setBriefRawJson] = useState<string | null>(null);
   const [briefData, setBriefData] = useState<ProjectBriefDto | null>(null);
   const [showRawBrief, setShowRawBrief] = useState(false);
 
@@ -654,6 +656,7 @@ export default function OverviewTab({
       if (activeProjectRef.current !== targetDir) return;
       setBriefData(null);
       setBriefSummary(null);
+      setBriefRawJson(null);
       setSpecTitle("");
       setSpecSummary("");
       setSpecCriteria("");
@@ -680,7 +683,8 @@ export default function OverviewTab({
     if (briefRes.ok && briefRes.data && typeof briefRes.data === "object") {
       const dto = briefRes.data as ProjectBriefDto;
       setBriefData(dto);
-      setBriefSummary(JSON.stringify(briefRes.data, null, 2));
+      setBriefSummary(formatProjectOnePager(dto));
+      setBriefRawJson(JSON.stringify(briefRes.data, null, 2));
       if (forceSyncSpec || specSyncedProjectRef.current !== targetDir) {
         if (dto.spec) {
           setSpecTitle(dto.spec.title);
@@ -695,6 +699,7 @@ export default function OverviewTab({
       }
     } else {
       setBriefData(null);
+      setBriefRawJson(null);
       setBriefSummary(
         t("overviewBriefLoadFailed", {
           message: briefRes.error?.message ?? t("overviewBriefCheckPathHint"),
@@ -3682,16 +3687,37 @@ export default function OverviewTab({
                 </div>
               </div>
 
-              {showRawBrief && briefSummary && (
+              {briefSummary && (
+                <div
+                  className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3"
+                  data-testid="overview-one-pager"
+                >
+                  <div className="mb-1 text-[11px] font-semibold text-emerald-900">
+                    {t("overviewOnePagerTitle")}
+                  </div>
+                  <pre className="whitespace-pre-wrap font-mono text-[11px] text-emerald-950">
+                    {briefSummary}
+                  </pre>
+                </div>
+              )}
+              {showRawBrief && briefRawJson && (
                 <pre className="max-h-48 overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
-                  {briefSummary}
+                  {briefRawJson}
                 </pre>
               )}
             </div>
           ) : briefSummary ? (
-            <pre className="max-h-44 overflow-auto rounded-xl bg-slate-900 p-3 font-mono text-[11px] text-slate-100">
-              {briefSummary}
-            </pre>
+            <div
+              className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3"
+              data-testid="overview-one-pager"
+            >
+              <div className="mb-1 text-[11px] font-semibold text-emerald-900">
+                {t("overviewOnePagerTitle")}
+              </div>
+              <pre className="whitespace-pre-wrap font-mono text-[11px] text-emerald-950">
+                {briefSummary}
+              </pre>
+            </div>
           ) : (
             <p className="text-xs text-slate-500">
               {t("overviewBriefEmptyHint")}

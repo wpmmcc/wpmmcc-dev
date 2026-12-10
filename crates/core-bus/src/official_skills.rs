@@ -52,20 +52,46 @@ pub fn find_skill(skill_id: &str) -> Result<OfficialSkillItemDto, CommandError> 
 }
 
 fn skill_markdown(item: &OfficialSkillItemDto) -> String {
-    // Prefer living default for workflow; others get a concise official stub.
-    if item.id == "wpmmcc-workflow" {
-        return wpmmcc_pm_engine::render_default_skill_md().to_string();
-    }
+    let when = if item.when_to_use.trim().is_empty() {
+        format!("Use this skill when the task matches: {}", item.description)
+    } else {
+        item.when_to_use.clone()
+    };
+    let mcp = if item.mcp_tools.is_empty() {
+        "- (see wpmmcc-dev MCP contract v2.1 — 11 L0–L2 tools)".to_string()
+    } else {
+        item.mcp_tools
+            .iter()
+            .map(|t| format!("- `{t}`"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let checklist = if item.verify_checklist.is_empty() {
+        "- `skill.catalog` lists this id\n- `skill.import` writes SKILL.md under `.agents/skills/`\n- MCP self-check remains 11/0".to_string()
+    } else {
+        item.verify_checklist
+            .iter()
+            .map(|t| format!("- [ ] {t}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // Prefer living default body for workflow, then append official metadata sections.
+    let body = if item.id == "wpmmcc-workflow" {
+        wpmmcc_pm_engine::render_default_skill_md().to_string()
+    } else {
+        format!("# {}\n\n{}\n", item.name, item.description)
+    };
     format!(
-        "---\nname: {}\ndescription: {}\ncompatibility: {}\n---\n\n# {}\n\n{}\n\n> Official skill `{id}`@{ver} from wpmmcc-dev. Do not upload custom skills through this app.\n\n## When to use\n\nUse this skill when the task matches: {desc}\n\n## First steps\n\n1. Call `get_project_brief` if a project is in scope.\n2. Follow wpmmcc-dev MCP/CLI surfaces only (no invented L3).\n",
+        "---\nname: {}\ndescription: {}\ncompatibility: {}\n---\n\n{body}\n\n> Official skill `{id}`@{ver} from wpmmcc-dev. Do not upload custom skills through this app.\n\n## When to use\n\n{when}\n\n## MCP tools (contract v2.1)\n\n{mcp}\n\n## Verify after import (Mock)\n\n{checklist}\n\n## First steps\n\n1. Call `get_project_brief` / `wpmmcc-dev brief --summary` if a project is in scope.\n2. Follow wpmmcc-dev MCP/CLI surfaces only (no invented L3).\n",
         item.name,
         item.description,
         item.compatibility,
-        item.name,
-        item.description,
+        body = body,
         id = item.id,
         ver = item.version,
-        desc = item.description
+        when = when,
+        mcp = mcp,
+        checklist = checklist,
     )
 }
 

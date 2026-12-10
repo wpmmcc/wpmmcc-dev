@@ -911,6 +911,9 @@ export interface RunningServiceSummaryDto {
     state: "ready" | "running" | "starting" | "restarting" | "paused" | "unhealthy" | "degraded";
     published_ports: Array<{ host: string; host_port: number; container_port: number; protocol: string }>;
   } | null;
+  /** `demo` | `project` */
+  ownership_kind?: string;
+  environment_label?: string | null;
 }
 
 export interface ReleaseExportManifestDto {

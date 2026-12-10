@@ -177,7 +177,31 @@ export default function DesktopDownloadPanel() {
             <h2 className="text-base font-semibold text-slate-900">
               下载桌面客户端（免登录）
             </h2>
-            <p className="mt-1 text-xs text-slate-600">
+            <div
+              className="mt-2 grid gap-2 sm:grid-cols-3"
+              data-testid="portal-honesty-triad"
+            >
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-2.5 text-[11px] text-emerald-950">
+                <div className="font-semibold">本机免费可用</div>
+                <p className="mt-0.5 text-emerald-900/80">
+                  免登录：项目管理、容器环境、官方模板试用、CLI/MCP。不依赖本页下载包。
+                </p>
+              </div>
+              <div className="rounded-lg border border-sky-200 bg-sky-50/70 p-2.5 text-[11px] text-sky-950">
+                <div className="font-semibold">会员权益（Mock 可测）</div>
+                <p className="mt-0.5 text-sky-900/80">
+                  云模板 ACL、协作与流量包在账单区演练；第三方支付继续 Mock，不接真实商户。
+                </p>
+              </div>
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 text-[11px] text-amber-950">
+                <div className="font-semibold">签名安装包未开放</div>
+                <p className="mt-0.5 text-amber-900/80">
+                  六平台签名/公证属生产门禁；下方 <code>available:false</code>{" "}
+                  表示尚未提供，不是本机功能不可用。
+                </p>
+              </div>
+            </div>
+            <p className="mt-2 text-xs text-slate-600">
               选择系统与 CPU 架构获取签名安装包。模板市场里的「立即下载」是{" "}
               <strong>.tplpkg 项目模板</strong>，不是本软件安装包。Cloud API
               离线时本区仍可阅读说明；已发布平台显示下载，未发布明确标注。

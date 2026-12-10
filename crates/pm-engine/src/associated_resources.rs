@@ -501,6 +501,8 @@ mod tests {
                     state: ServiceRuntimeState::Ready,
                     published_ports: vec![],
                 }),
+                ownership_kind: "project".into(),
+                environment_label: Some("default".into()),
             },
             RunningServiceSummary {
                 project_id: "proj_other".into(),
@@ -511,6 +513,8 @@ mod tests {
                 port: Some(5432),
                 preview_proxy_url: None,
                 compose: None,
+                ownership_kind: "project".into(),
+                environment_label: Some("default".into()),
             },
         ];
         let plan = RemotePlanReportDto {

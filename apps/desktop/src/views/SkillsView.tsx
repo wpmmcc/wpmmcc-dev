@@ -14,6 +14,9 @@ interface SkillItem {
   compatibility?: string;
   platforms?: string[];
   min_ram_mb?: number;
+  when_to_use?: string;
+  mcp_tools?: string[];
+  verify_checklist?: string[];
 }
 
 interface Props {
@@ -95,6 +98,7 @@ export default function SkillsView({ projectDir, refreshToken }: Props) {
         />
         <div className="space-y-2 px-4 py-3 text-xs text-ink-600">
           <p>{t("skillsOfficialOnlyNote")}</p>
+          <p data-testid="skills-verify-note">{t("skillsVerifyNote")}</p>
           {lastPath && (
             <p className="text-emerald-700" data-testid="skills-import-path">
               {t("skillsImportedTo")}: {lastPath}
@@ -121,6 +125,31 @@ export default function SkillsView({ projectDir, refreshToken }: Props) {
                   <span className="text-[10px] text-ink-400">v{sk.version}</span>
                 </div>
                 <p className="text-xs text-ink-600">{sk.description}</p>
+                {sk.when_to_use && (
+                  <p className="text-[11px] text-ink-500" data-testid={`skill-when-${sk.id}`}>
+                    <span className="font-semibold text-ink-700">{t("skillsWhenToUse")}: </span>
+                    {sk.when_to_use}
+                  </p>
+                )}
+                {Array.isArray(sk.mcp_tools) && sk.mcp_tools.length > 0 && (
+                  <p className="text-[11px] text-ink-500" data-testid={`skill-mcp-${sk.id}`}>
+                    <span className="font-semibold text-ink-700">{t("skillsMcpTools")}: </span>
+                    {sk.mcp_tools.join(", ")}
+                  </p>
+                )}
+                {Array.isArray(sk.verify_checklist) && sk.verify_checklist.length > 0 && (
+                  <ul
+                    className="list-disc pl-4 text-[11px] text-ink-500"
+                    data-testid={`skill-checklist-${sk.id}`}
+                  >
+                    <li className="list-none font-semibold text-ink-700">
+                      {t("skillsVerifyChecklist")}
+                    </li>
+                    {sk.verify_checklist.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
               <div className="flex shrink-0 flex-wrap gap-2">
                 <button

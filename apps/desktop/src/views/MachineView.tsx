@@ -212,8 +212,48 @@ export default function MachineView({
   const [capReserve, setCapReserve] = useState<number>(2048);
   const [capStrict, setCapStrict] = useState(true);
   const [capRecommendedStacks, setCapRecommendedStacks] = useState<number | null>(null);
+  const [capRecommendedReserve, setCapRecommendedReserve] = useState<number | null>(null);
+  const [capSavedStacks, setCapSavedStacks] = useState<number | null>(null);
+  const [capSavedReserve, setCapSavedReserve] = useState<number | null>(null);
+  const [capRunningStacks, setCapRunningStacks] = useState<number>(0);
+  const [capDockerState, setCapDockerState] = useState<string>("");
+  const [capRamAvailable, setCapRamAvailable] = useState<number | null>(null);
   const [capBusy, setCapBusy] = useState(false);
   const [capError, setCapError] = useState<string | null>(null);
+
+  const applyHostProfile = (data: {
+    capacity_summary?: string;
+    running_stack_count?: number;
+    docker_state?: string;
+    ram_available_mb?: number;
+    policy?: {
+      max_concurrent_stacks?: number;
+      memory_reserve_mib?: number;
+      strict_mode?: boolean;
+      recommended?: {
+        max_concurrent_stacks?: number;
+        memory_reserve_mib?: number;
+      };
+      overrides?: {
+        max_concurrent_stacks?: number | null;
+        memory_reserve_mib?: number | null;
+      };
+    };
+  } | null) => {
+    setCapacitySummary(data?.capacity_summary ?? "");
+    setCapStacks(data?.policy?.max_concurrent_stacks ?? 2);
+    setCapReserve(data?.policy?.memory_reserve_mib ?? 2048);
+    setCapStrict(data?.policy?.strict_mode ?? true);
+    setCapRecommendedStacks(data?.policy?.recommended?.max_concurrent_stacks ?? null);
+    setCapRecommendedReserve(data?.policy?.recommended?.memory_reserve_mib ?? null);
+    setCapSavedStacks(data?.policy?.overrides?.max_concurrent_stacks ?? null);
+    setCapSavedReserve(data?.policy?.overrides?.memory_reserve_mib ?? null);
+    setCapRunningStacks(data?.running_stack_count ?? 0);
+    setCapDockerState(data?.docker_state ?? "");
+    setCapRamAvailable(
+      typeof data?.ram_available_mb === "number" ? data.ram_available_mb : null,
+    );
+  };
 
   useEffect(() => {
     if (currentTab !== "capacity") return;
@@ -227,20 +267,7 @@ export default function MachineView({
           setCapError(env.error?.message ?? t("machineCapacityLoadFailed"));
           return;
         }
-        const data = env.data as {
-          capacity_summary?: string;
-          policy?: {
-            max_concurrent_stacks?: number;
-            memory_reserve_mib?: number;
-            strict_mode?: boolean;
-            recommended?: { max_concurrent_stacks?: number };
-          };
-        } | null;
-        setCapacitySummary(data?.capacity_summary ?? "");
-        setCapStacks(data?.policy?.max_concurrent_stacks ?? 2);
-        setCapReserve(data?.policy?.memory_reserve_mib ?? 2048);
-        setCapStrict(data?.policy?.strict_mode ?? true);
-        setCapRecommendedStacks(data?.policy?.recommended?.max_concurrent_stacks ?? null);
+        applyHostProfile(env.data as Parameters<typeof applyHostProfile>[0]);
       } catch (e) {
         if (!cancelled) setCapError(e instanceof Error ? e.message : String(e));
       }
@@ -275,21 +302,25 @@ export default function MachineView({
         setCapError(env.error?.message ?? t("machineCapacitySaveFailed"));
         return;
       }
-      const policy = env.data as {
-        max_concurrent_stacks?: number;
-        memory_reserve_mib?: number;
-        strict_mode?: boolean;
-        recommended?: { max_concurrent_stacks?: number };
-      } | null;
-      setCapStacks(policy?.max_concurrent_stacks ?? capStacks);
-      setCapReserve(policy?.memory_reserve_mib ?? capReserve);
-      setCapStrict(policy?.strict_mode ?? capStrict);
-      setCapRecommendedStacks(policy?.recommended?.max_concurrent_stacks ?? null);
+      const profile = await dispatch(null, { command: "host_profile_get" }, null);
+      if (profile.ok) {
+        applyHostProfile(profile.data as Parameters<typeof applyHostProfile>[0]);
+      }
       setCapacitySummary(t("machineCapacitySaved"));
     } finally {
       setCapBusy(false);
     }
   };
+
+  const dockerProbeLabel = (() => {
+    const s = capDockerState.toLowerCase();
+    if (!s || s === "unknown") return t("machineCapacityNotDetected");
+    if (s.includes("ready") || s === "ok" || s === "available") return t("machineCapacityOk");
+    if (s.includes("missing") || s.includes("stopped") || s.includes("unavailable")) {
+      return t("machineCapacityNeedsAttention");
+    }
+    return t("machineCapacityNeedsAttention");
+  })();
 
   const tabItems: Array<{ id: MachineSubTab; label: string; icon: typeof Cpu }> = [
     { id: "hardware", label: t("machineTabHardware"), icon: Cpu },
@@ -349,18 +380,60 @@ export default function MachineView({
             <PanelHeader title={t("machineTabCapacity")} desc={t("machineCapacityDesc")} />
             <div className="space-y-3 p-4 text-xs text-ink-700">
               <p data-testid="machine-capacity-summary">{capacitySummary || t("machineCapacityHint")}</p>
-              {capRecommendedStacks != null && (
-                <p className="text-ink-500">
-                  {t("machineCapacityRecommended")}: {capRecommendedStacks}
-                </p>
-              )}
+              <div
+                className="grid gap-2 sm:grid-cols-3"
+                data-testid="machine-capacity-tri-state"
+              >
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                  <div className="font-semibold text-slate-800">{t("machineCapacityRecommended")}</div>
+                  <div className="mt-1 font-mono text-[11px]">
+                    stacks={capRecommendedStacks ?? "—"} · reserve=
+                    {capRecommendedReserve ?? "—"} MiB
+                  </div>
+                </div>
+                <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-2.5">
+                  <div className="font-semibold text-indigo-900">{t("machineCapacitySavedLabel")}</div>
+                  <div className="mt-1 font-mono text-[11px]">
+                    stacks={capSavedStacks ?? "—"} · reserve={capSavedReserve ?? "—"} MiB
+                  </div>
+                </div>
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-2.5">
+                  <div className="font-semibold text-emerald-900">
+                    {t("machineCapacityEffectiveLabel")}
+                  </div>
+                  <div className="mt-1 font-mono text-[11px]">
+                    stacks={capStacks} · reserve={capReserve} MiB
+                  </div>
+                </div>
+              </div>
+              <div
+                className="rounded-lg border border-slate-200 bg-white p-2.5"
+                data-testid="machine-capacity-ledger"
+              >
+                <div className="font-semibold text-slate-800">{t("machineCapacityBudgetTitle")}</div>
+                <div className="mt-1 flex flex-wrap gap-3 text-[11px] text-slate-600">
+                  <span>
+                    {t("machineCapacityRunningStacks")}: {capRunningStacks} / {capStacks}
+                  </span>
+                  <span>
+                    {t("machineCapacityDetectedTitle")}: Docker {dockerProbeLabel}
+                    {capDockerState ? ` (${capDockerState})` : ""}
+                  </span>
+                  <span>
+                    RAM {capRamAvailable != null ? `${capRamAvailable} MiB` : t("machineCapacityNotDetected")}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[11px] text-amber-800">{t("machineMirrorFailureHint")}</p>
+              </div>
               {capError && (
                 <p className="text-rose-700" role="alert">
                   {capError}
                 </p>
               )}
               <label className="flex flex-col gap-1">
-                <span>{t("machineCapacityMaxStacks")}</span>
+                <span>
+                  {t("machineCapacityMaxStacks")}（{t("machineCapacityEffectiveLabel")}）
+                </span>
                 <input
                   type="number"
                   min={1}
@@ -372,7 +445,9 @@ export default function MachineView({
                 />
               </label>
               <label className="flex flex-col gap-1">
-                <span>{t("machineCapacityReserve")}</span>
+                <span>
+                  {t("machineCapacityReserve")}（{t("machineCapacityEffectiveLabel")}）
+                </span>
                 <input
                   type="number"
                   min={512}

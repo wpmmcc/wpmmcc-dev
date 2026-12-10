@@ -112,6 +112,9 @@ enum Commands {
         /// Attach T10 associated-resources narrow projection (template/container/server).
         #[arg(long, default_value_t = true)]
         include_associated_resources: bool,
+        /// Print isomorphic one-pager (goal/env/pending/fit) instead of full JSON.
+        #[arg(long, default_value_t = false)]
+        summary: bool,
     },
     /// View, propose, or freeze project specifications.
     Spec {
@@ -1716,6 +1719,10 @@ async fn async_main() {
         } => bundle_out.clone(),
         _ => None,
     };
+    let brief_summary = matches!(
+        &cli.command,
+        Commands::Brief { summary: true, .. }
+    );
 
     let req = match build_command_request(cli.command) {
         Ok(req) => req,
@@ -1857,7 +1864,11 @@ async fn async_main() {
     let envelope = finalize_validate_bundle_out(envelope, validate_bundle_out.as_deref());
 
     let exit_code = i32::from(!envelope.ok);
-    print_envelope(&envelope, emit_json);
+    if brief_summary && envelope.ok && !emit_json {
+        print_brief_one_pager(&envelope);
+    } else {
+        print_envelope(&envelope, emit_json);
+    }
     process::exit(exit_code);
 }
 
@@ -2155,6 +2166,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             include_standards,
             include_open_issues,
             include_associated_resources,
+            summary: _,
         } => CommandRequest::BriefGet {
             include_standards,
             include_open_issues,
@@ -3325,7 +3337,97 @@ fn print_envelope(env: &CommandEnvelope<serde_json::Value>, emit_json: bool) {
     } else if let Some(err) = &env.error {
         eprintln!("[ERR {:?}] {}", err.code, err.message);
         eprintln!("  建议: {}", err.hint);
+        // Surface recovery CTA when hint/message classify cleanly (UI/CLI parity).
+        let detail = format!("{} {}", err.message, err.hint);
+        let cta = wpmmcc_core_bus::recovery_cta::classify_failure_detail(&detail);
+        if cta.action != "none" {
+            eprintln!("  阶段: {} · 下一步[{}]: {}", cta.stage, cta.action, cta.hint);
+        }
     }
+}
+
+/// Isomorphic with desktop Overview one-pager (`formatProjectOnePager`).
+fn print_brief_one_pager(env: &CommandEnvelope<serde_json::Value>) {
+    println!("[OK] {} ({} ms) · one-pager", env.command_id, env.meta.duration_ms);
+    let Some(data) = env.data.as_ref() else {
+        println!("(no data)");
+        return;
+    };
+    let project = data.get("project").unwrap_or(&serde_json::Value::Null);
+    let name = project
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(unnamed)");
+    let profile = project
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("—");
+    let mode = project.get("mode").and_then(|v| v.as_str()).unwrap_or("—");
+    let spec = data.get("spec").unwrap_or(&serde_json::Value::Null);
+    let spec_title = spec
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(no spec)");
+    let spec_status = spec
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("—");
+    let criteria = spec
+        .get("acceptance_criteria")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let open_issues = data
+        .get("open_issues_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let decisions = data
+        .get("pending_decisions_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let board = data
+        .get("board_cards_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let docker = data
+        .get("docker_readiness")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let rows = data
+        .pointer("/associated_resources/rows")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let resources = if rows.is_empty() {
+        "resources: (none)".to_string()
+    } else {
+        let preview: Vec<String> = rows
+            .iter()
+            .take(5)
+            .map(|r| {
+                format!(
+                    "{}[{}]",
+                    r.get("label")
+                        .or_else(|| r.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?"),
+                    r.get("presence")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                )
+            })
+            .collect();
+        format!("resources: {}", preview.join(", "))
+    };
+    println!("project: {name} · profile={profile} · mode={mode}");
+    println!("goal/spec: {spec_title} · status={spec_status} · criteria={criteria}");
+    if let Some(summary) = spec.get("summary_plain").and_then(|v| v.as_str()) {
+        let clipped: String = summary.chars().take(160).collect();
+        println!("summary: {clipped}");
+    }
+    println!("pending: open_issues={open_issues} · decisions={decisions} · board_cards={board}");
+    println!("{resources}");
+    println!("fit/alerts: docker={docker}");
 }
 
 #[cfg(test)]

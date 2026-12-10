@@ -5,6 +5,7 @@ pub mod daemon;
 mod fit_engine;
 mod host_admission;
 mod official_skills;
+pub mod recovery_cta;
 pub mod owner;
 pub mod profile;
 pub mod sandbox;
@@ -77,7 +78,7 @@ use wpmmcc_pm_engine::{
     },
     demo_run::{
         create_demo_run, demo_fake_env_enabled_for, env_project_id_for, lease_namespace_for,
-        load_demo_run, loopback_preview_url, promote_demo_run, stop_demo_run,
+        list_demo_runs, load_demo_run, loopback_preview_url, promote_demo_run, stop_demo_run,
         update_demo_run_record, DEMO_STATUS_BLOCKED, DEMO_STATUS_FAILED, DEMO_STATUS_READY,
         DEMO_STATUS_STARTING, DemoRunCreateResult, DemoRunRecord,
     },
@@ -159,6 +160,8 @@ struct RunningManagedService {
 enum RunningServiceRuntime {
     Native(PathBuf, wpmmcc_env_providers::ServicePidRecord),
     Compose(Arc<EnvContext>, Box<wpmmcc_env_providers::ServiceSpec>),
+    /// Template demo run (isolated under data_dir/demos); stop via tear_down + stop_demo_run.
+    Demo(String),
 }
 
 /// Caller identity passed to `CommandBus::dispatch`.
@@ -3001,6 +3004,32 @@ impl CommandBus {
                         // Live env via EnvOrchestrator + demo-scoped EnvContext (not EnvControl —
                         // that path would reindex / trust-grant the demo workspace).
                         self.bring_up_demo_env(&mut created).await;
+                        let recovery = created
+                            .record
+                            .status_detail
+                            .as_deref()
+                            .filter(|_| {
+                                created.record.status == DEMO_STATUS_BLOCKED
+                                    || created.record.status == DEMO_STATUS_FAILED
+                            })
+                            .map(recovery_cta::classify_failure_detail);
+                        let stage_timeline = match created.record.status.as_str() {
+                            s if s == DEMO_STATUS_READY => {
+                                vec![
+                                    "prepare".into(),
+                                    "up".into(),
+                                    "health".into(),
+                                    "preview".into(),
+                                ]
+                            }
+                            s if s == DEMO_STATUS_STARTING => {
+                                vec!["prepare".into(), "up".into()]
+                            }
+                            s if s == DEMO_STATUS_BLOCKED || s == DEMO_STATUS_FAILED => {
+                                vec!["prepare".into()]
+                            }
+                            _ => vec!["prepare".into()],
+                        };
                         let report = TemplateDemoRunReport {
                             demo_run_id: created.record.demo_run_id.clone(),
                             template_id: created.record.template_id.clone(),
@@ -3010,6 +3039,10 @@ impl CommandBus {
                             compose_project_name: created.record.compose_project_name.clone(),
                             status: created.record.status.clone(),
                             status_detail: created.record.status_detail.clone(),
+                            failure_stage: recovery.as_ref().map(|r| r.stage.clone()),
+                            recovery_action: recovery.as_ref().map(|r| r.action.clone()),
+                            recovery_hint: recovery.as_ref().map(|r| r.hint.clone()),
+                            stage_timeline,
                             interactive_ready_path: created.record.interactive_ready_path.clone(),
                             requires_docker: created.record.requires_docker,
                             preview_url: created.record.preview_url.clone(),
@@ -10235,6 +10268,8 @@ impl CommandBus {
                 fs::canonicalize(native_root).unwrap_or_else(|_| native_root.clone())
                     == canonical_root
             }
+            // Demos are never formal environment instances.
+            RunningServiceRuntime::Demo(_) => false,
         }))
     }
 
@@ -10294,6 +10329,12 @@ impl CommandBus {
                             .cloned()
                             .flatten(),
                         compose: None,
+                        ownership_kind: "project".into(),
+                        environment_label: Some(
+                            worktree_id
+                                .clone()
+                                .unwrap_or_else(|| "default".into()),
+                        ),
                 };
                 if let Ok(entries) = fs::read_dir(root.join(".wpmmcc-dev/pids")) {
                     for entry in entries.flatten() {
@@ -10377,6 +10418,29 @@ impl CommandBus {
                 }
             }
         }
+
+        // Surface active template demos with ownership_kind=demo (never formal projects).
+        for rec in list_demo_runs(&self.profile.data_dir) {
+            if rec.status != DEMO_STATUS_READY && rec.status != DEMO_STATUS_STARTING {
+                continue;
+            }
+            running.push(RunningManagedService {
+                summary: RunningServiceSummary {
+                    project_id: format!("demo:{}", rec.demo_run_id),
+                    project_name: format!("演示 · {}", rec.template_id),
+                    worktree_id: None,
+                    service_id: "demo".into(),
+                    pid: None,
+                    port: None,
+                    preview_proxy_url: rec.preview_url.clone(),
+                    compose: None,
+                    ownership_kind: "demo".into(),
+                    environment_label: Some(rec.template_id.clone()),
+                },
+                runtime: RunningServiceRuntime::Demo(rec.demo_run_id.clone()),
+            });
+        }
+
         Ok((running, warnings))
     }
 
@@ -10410,6 +10474,17 @@ impl CommandBus {
                         failures.push(format!("{} / {}: {e}", ctx.project_id, svc.id));
                     }
                 }
+                RunningServiceRuntime::Demo(demo_run_id) => {
+                    if let Err(e) = self.tear_down_demo_env(demo_run_id).await {
+                        failures.push(format!(
+                            "demo {demo_run_id}: {}",
+                            e.message
+                        ));
+                    }
+                    if let Err(e) = stop_demo_run(&self.profile.data_dir, demo_run_id, false) {
+                        failures.push(format!("demo {demo_run_id} stop: {e}"));
+                    }
+                }
             }
         }
         self.orchestrator.stop_all().await;
@@ -10417,9 +10492,20 @@ impl CommandBus {
         for service in before {
             let sid = &service.summary.service_id;
             let running = match &service.runtime {
-                RunningServiceRuntime::Native(_, rec) =>
-                    Ok(wpmmcc_env_providers::verify_pid_matches_record(rec)),
-                RunningServiceRuntime::Compose(ctx, svc) => wpmmcc_env_providers::compose_service_is_running(ctx, svc).await,
+                RunningServiceRuntime::Native(_, rec) => {
+                    Ok(wpmmcc_env_providers::verify_pid_matches_record(rec))
+                }
+                RunningServiceRuntime::Compose(ctx, svc) => {
+                    wpmmcc_env_providers::compose_service_is_running(ctx, svc).await
+                }
+                RunningServiceRuntime::Demo(demo_run_id) => match load_demo_run(
+                    &self.profile.data_dir,
+                    demo_run_id,
+                ) {
+                    Ok(rec) => Ok(rec.status == DEMO_STATUS_READY
+                        || rec.status == DEMO_STATUS_STARTING),
+                    Err(_) => Ok(false),
+                },
             };
             match running {
                 Ok(false) => stopped.push(service.summary),

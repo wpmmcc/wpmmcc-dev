@@ -765,8 +765,43 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                         : t("remoteTargetHostKeyRequired")}
                     </span>
                   ) : (
-                    <span className="block text-[10px] text-slate-500">{t("remoteTargetHostKeyHint")}</span>
+                    <span className="block text-[10px] text-slate-500">{t("remoteHostKeyTrustHint")}</span>
                   )}
+                  {(() => {
+                    const observed = probeReport?.nodes?.find(
+                      (n) =>
+                        n.target_id === targetForm.target_id.trim() &&
+                        !n.host_key_trusted &&
+                        Boolean(n.host_key_sha256),
+                    );
+                    if (!observed?.host_key_sha256) return null;
+                    return (
+                      <div
+                        className="mt-2 space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-2"
+                        data-testid="remote-host-key-first-trust"
+                      >
+                        <div className="text-[10px] font-semibold text-amber-950">
+                          {t("remoteHostKeyObserved")}
+                        </div>
+                        <code className="block break-all text-[10px] text-amber-900">
+                          {observed.host_key_sha256}
+                        </code>
+                        <button
+                          type="button"
+                          data-testid="remote-host-key-trust-btn"
+                          className="rounded-lg bg-amber-800 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-900"
+                          onClick={() =>
+                            setTargetForm((p) => ({
+                              ...p,
+                              host_key_sha256: observed.host_key_sha256 ?? "",
+                            }))
+                          }
+                        >
+                          {t("remoteHostKeyTrustConfirm")}
+                        </button>
+                      </div>
+                    );
+                  })()}
                 </label>
                 <label className="space-y-1">
                   <span className="text-[11px] text-slate-600">{t("remoteTargetPasswordLabel")}</span>
