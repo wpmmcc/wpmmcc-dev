@@ -175,34 +175,61 @@ def main() -> int:
 
     # 3) In-runner portal stack + Chrome CDP (when browser present)
     chrome = which_chrome()
-    if args.skip_portal:
-        add("portal.cdp", "SKIP", " --skip-portal")
+    # GitHub-hosted Linux/Windows ARM often lack a stable Chrome build for CDP.
+    arm_host = platform.machine().lower() in ("aarch64", "arm64")
+    skip_portal_env = os.environ.get("WPMMCC_SKIP_PORTAL_CDP", "").strip() in (
+        "1",
+        "true",
+        "TRUE",
+        "yes",
+    )
+    if args.skip_portal or skip_portal_env:
+        add(
+            "portal.cdp",
+            "SKIP",
+            "--skip-portal or WPMMCC_SKIP_PORTAL_CDP (pack/smoke/gaps still required)",
+        )
+    elif arm_host and os.environ.get("WPMMCC_FORCE_PORTAL_CDP_ON_ARM", "").strip() not in (
+        "1",
+        "true",
+        "TRUE",
+    ):
+        add(
+            "portal.cdp",
+            "SKIP",
+            f"ARM host {platform.machine()}: portal CDP covered on x64 runners; set WPMMCC_FORCE_PORTAL_CDP_ON_ARM=1 to force",
+        )
     elif not chrome:
-        add("portal.cdp", "FAIL", "Chrome/Chromium not found on this runner")
+        add("portal.cdp", "FAIL", "Chrome/Chromium/Edge not found on this runner")
     elif not dist_dir.is_dir() or not (dist_dir / "index.html").is_file():
         add("portal.cdp", "FAIL", f"portal dist missing: {dist_dir}")
     else:
         env = os.environ.copy()
         env["WPMMCC_CHROME_BIN"] = chrome
         env["WPMMCC_SECRET_BACKEND"] = env.get("WPMMCC_SECRET_BACKEND", "file")
-        portal = run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "run-web-portal-browser-e2e.py"),
-                "--target-dir",
-                str(bin_dir),
-                "--dist-dir",
-                str(dist_dir),
-                "--chrome-bin",
-                chrome,
-            ],
+        env["PYTHONUNBUFFERED"] = "1"
+        cmd = [
+            sys.executable,
+            str(ROOT / "scripts" / "run-web-portal-browser-e2e.py"),
+            "--target-dir",
+            str(bin_dir),
+            "--dist-dir",
+            str(dist_dir),
+            "--chrome-bin",
+            chrome,
+        ]
+        log("RUN " + " ".join(cmd))
+        # Stream to CI logs (do not swallow stdout into a tiny FAIL snippet).
+        portal = subprocess.run(
+            cmd,
+            cwd=str(ROOT),
             env=env,
             timeout=2400,
         )
         add(
             "portal.cdp",
             "PASS" if portal.returncode == 0 else "FAIL",
-            (portal.stdout or portal.stderr or "")[-600:],
+            f"rc={portal.returncode} chrome={chrome}",
         )
 
     # 4) Deep native UI (macOS primary; ui-e2e binary required)

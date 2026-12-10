@@ -217,6 +217,11 @@ jobs:
               sleep 1
             fi
           fi
+          # Portal CDP is hard-required on x64; ARM runners keep pack/smoke/gaps
+          # (GH-hosted Chromium/Edge CDP on ARM is unstable — see orchestrator SKIP).
+          case "${{ matrix.platform }}" in
+            *-arm64) export WPMMCC_SKIP_PORTAL_CDP=1 ;;
+          esac
           python scripts/run-6os-client-portal-deep.py \
             --bin-dir "$BIN_DIR" \
             --dist-dir apps/web-portal/dist \
