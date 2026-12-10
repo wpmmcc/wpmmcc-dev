@@ -62,7 +62,7 @@ class GapsHarness:
         if not ok:
             raise AssertionError(f"{check_id}: {detail}")
 
-    def run_cli(self, args: list[str], timeout: float = 90.0) -> tuple[int, dict[str, Any], str]:
+    def run_cli(self, args: list[str], timeout: float = 60.0) -> tuple[int, dict[str, Any], str]:
         cmd = [str(self.cli), "--json", "--profile", self.profile, *args]
         env = os.environ.copy()
         # Isolation comes from --profile (paths under real home). Do NOT rewrite
@@ -71,18 +71,37 @@ class GapsHarness:
             env["HOME"] = str(self.home)
         env.setdefault("WPMMCC_SECRET_BACKEND", "file")
         log(f"  $ {' '.join(cmd)}")
-        # Avoid capture_output pipe deadlocks on Windows console subsystems.
-        proc = subprocess.run(
-            cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=timeout,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
-        )
-        return proc.returncode, extract_json(proc.stdout), proc.stderr
+        # Windows: never use PIPE (deadlocks when the CLI hangs); write to temp files
+        # and hard-kill the process group on timeout.
+        with tempfile.TemporaryDirectory(prefix="wpmmcc-gaps-cli-") as td:
+            out_path = Path(td) / "stdout.txt"
+            err_path = Path(td) / "stderr.txt"
+            popen_kwargs: dict[str, Any] = {
+                "args": cmd,
+                "env": env,
+                "stdin": subprocess.DEVNULL,
+            }
+            if os.name == "nt":
+                # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+                popen_kwargs["creationflags"] = 0x08000000 | subprocess.CREATE_NEW_PROCESS_GROUP
+            with out_path.open("w", encoding="utf-8", errors="replace") as out_f, err_path.open(
+                "w", encoding="utf-8", errors="replace"
+            ) as err_f:
+                popen_kwargs["stdout"] = out_f
+                popen_kwargs["stderr"] = err_f
+                proc = subprocess.Popen(**popen_kwargs)
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+                    raise
+            stdout = out_path.read_text(encoding="utf-8", errors="replace")
+            stderr = err_path.read_text(encoding="utf-8", errors="replace")
+        return int(proc.returncode or 0), extract_json(stdout), stderr
 
     def check_fit_tri_state(self) -> None:
         log("\n[P0-FIT] Host Fit Recommended / Saved / Effective")
