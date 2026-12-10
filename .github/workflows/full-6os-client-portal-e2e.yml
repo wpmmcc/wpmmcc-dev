@@ -58,6 +58,10 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
+    # Force bash on all 6 runners so `\` continuations / arrays work on Windows too.
+    defaults:
+      run:
+        shell: bash
     env:
       PYTHONUTF8: "1"
       CARGO_TERM_COLOR: always
@@ -139,9 +143,9 @@ jobs:
           pnpm --filter wpmmcc-web-portal build
 
       - name: Build CLI / MCP / Cloud API / Desktop (release target)
-        run: |
-          cargo build --release --target ${{ matrix.target }} \
-            -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-cloud-api -p wpmmcc-desktop
+        run: >
+          cargo build --release --target ${{ matrix.target }}
+          -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-cloud-api -p wpmmcc-desktop
 
       - name: Build Desktop ui-e2e binary (deep UI harness)
         # Debug+ui-e2e stays on host triple for native-window; packaging uses release strip.
