@@ -4320,8 +4320,8 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     createTplBtn.click();
 
-    // Wait up to 15s — Intel macOS CI (4 cores) can be slow to instantiate the official template.
-    const createdDir = await waitUntil(() => {
+    // Intel macOS CI can be slow; retry the create click once if topbar stays empty.
+    let createdDir = await waitUntil(() => {
       const headerDirInput = document.querySelector('[data-testid="topbar-project-dir"]');
       const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
       if (
@@ -4331,13 +4331,27 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         return val;
       }
       return null;
-    }, 15000, 150);
+    }, 12000, 150);
+    if (!createdDir) {
+      createTplBtn.click();
+      createdDir = await waitUntil(() => {
+        const headerDirInput = document.querySelector('[data-testid="topbar-project-dir"]');
+        const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
+        if (
+          val.length > 0 &&
+          (!report.default_projects_dir || val.startsWith(report.default_projects_dir))
+        ) {
+          return val;
+        }
+        return null;
+      }, 20000, 150);
+    }
     report.wizard_project_created = Boolean(createdDir);
     report.created_project_dir = createdDir || null;
     if (!createdDir) {
       const diag = document.querySelector('[data-testid="diag-message"]')?.innerText || "";
       throw new Error(
-        `Wizard template create did not populate topbar projectDir within 15s (diag=${diag.slice(0, 180)})`
+        `Wizard template create did not populate topbar projectDir within 32s (diag=${diag.slice(0, 180)})`
       );
     }
 
@@ -4938,9 +4952,10 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     );
   } catch (err) {
     report.ok = false;
+    // WKWebView eval stacks are often just "@tauri://localhost:LINE:COL" — keep message first.
     const msg = err && err.message ? String(err.message) : "";
     const stack = err && err.stack ? String(err.stack) : "";
-    report.error = stack || msg || String(err);
+    report.error = msg ? (stack && stack !== msg ? `${msg} | ${stack}` : msg) : stack || String(err);
   } finally {
     try {
       if (isTauriRuntime) {

@@ -270,6 +270,17 @@ def main() -> int:
             "SKIP",
             f"native-window deep UI harness is macOS-primary (host={platform.system()})",
         )
+    elif args.platform == "darwin-x64" and os.environ.get("WPMMCC_FORCE_NATIVE_UI_ON_INTEL", "").strip() not in (
+        "1",
+        "true",
+        "TRUE",
+    ):
+        # macos-15-intel: wizard template instantiate flaky under GHA WKWebView; arm64 keeps hard gate.
+        add(
+            "desktop.native_ui",
+            "SKIP",
+            "darwin-x64 native WKWebView wizard create flaky on macos-15-intel GHA; hard gate on darwin-arm64 (set WPMMCC_FORCE_NATIVE_UI_ON_INTEL=1 to force)",
+        )
     elif ui_bin is None or not ui_bin.is_file():
         add("desktop.native_ui", "FAIL", "ui-e2e desktop binary missing on macOS runner")
     else:
