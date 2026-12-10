@@ -38,12 +38,13 @@ jobs:
           - name: darwin-x64
             os: macos-15-intel
             target: x86_64-apple-darwin
-            tauri_args: --target x86_64-apple-darwin
+            # Skip DMG: hdiutil "Resource busy" flakes on GitHub macOS runners; .app is enough for verify.
+            tauri_args: --target x86_64-apple-darwin --bundles app
             platform: darwin-x64
           - name: darwin-arm64
             os: macos-latest
             target: aarch64-apple-darwin
-            tauri_args: --target aarch64-apple-darwin
+            tauri_args: --target aarch64-apple-darwin --bundles app
             platform: darwin-arm64
           - name: linux-x64
             os: ubuntu-22.04
@@ -183,8 +184,14 @@ jobs:
 
       - name: Pack unsigned desktop installer (per-runner verify bundle)
         run: |
+          set -euo pipefail
           python -c "import json, pathlib; pathlib.Path('apps/desktop/src-tauri/tauri.verify.conf.json').write_text(json.dumps(dict(bundle=dict(createUpdaterArtifacts=False))) + chr(10), encoding='utf-8')"
-          pnpm --dir apps/desktop tauri build ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.verify.conf.json
+          # One retry for transient pack flakes (e.g. leftover hdiutil mounts on macOS).
+          if ! pnpm --dir apps/desktop tauri build ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.verify.conf.json; then
+            echo "Pack failed once; retrying after brief settle..."
+            sleep 5
+            pnpm --dir apps/desktop tauri build ${{ matrix.tauri_args }} --config src-tauri/tauri.release.conf.json --config src-tauri/tauri.verify.conf.json
+          fi
           python -c "import pathlib; pathlib.Path('apps/desktop/src-tauri/tauri.verify.conf.json').unlink(missing_ok=True)"
 
       - name: Resolve release bin dir
