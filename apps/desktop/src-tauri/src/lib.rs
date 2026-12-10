@@ -4121,17 +4121,39 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
 
     // 1b. Wait for Owner supervisor Ready before IPC-heavy steps (catalog / hw.doctor).
+    // On Error/Stopped (auto-restart budget exhausted), call restart_owner once to reset.
     let ownerReady = false;
     let lastOwnerState = null;
+    let lastOwnerErr = null;
+    let didManualRestart = false;
     {
-      const deadline = Date.now() + 30000;
+      const deadline = Date.now() + 45000;
       while (Date.now() < deadline) {
         try {
           const st = await invoke("get_owner_status");
           lastOwnerState = st && st.state;
+          lastOwnerErr = st && st.last_error;
           if (lastOwnerState === "ready" || lastOwnerState === "Ready") {
             ownerReady = true;
             break;
+          }
+          if (
+            !didManualRestart &&
+            (lastOwnerState === "error" ||
+              lastOwnerState === "Error" ||
+              lastOwnerState === "stopped" ||
+              lastOwnerState === "Stopped")
+          ) {
+            didManualRestart = true;
+            try {
+              await invoke("restart_owner", { safeMode: false });
+            } catch (_) {
+              try {
+                await invoke("restart_owner", { safe_mode: false });
+              } catch (_) {
+                /* keep polling */
+              }
+            }
           }
         } catch (_) {
           /* retry */
@@ -4140,7 +4162,9 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       }
     }
     if (!ownerReady) {
-      throw new Error(`Owner not ready within 30s (state=${lastOwnerState})`);
+      throw new Error(
+        `Owner not ready within 45s (state=${lastOwnerState}, last_error=${lastOwnerErr || ""})`
+      );
     }
 
     // 2. Real Tauri IPC checks

@@ -428,6 +428,16 @@ def main() -> int:
         default=None,
         help="Optional durable path to copy native-window-e2e-report.json for CI artifacts",
     )
+    parser.add_argument(
+        "--cli-bin",
+        type=pathlib.Path,
+        default=None,
+        help=(
+            "Path to wpmmcc-dev CLI used to spawn Owner. When the ui-e2e desktop binary lives in "
+            "target/debug but CLI was only built under target/<triple>/release, stage a sibling "
+            "copy next to the desktop binary so Owner can start."
+        ),
+    )
     args = parser.parse_args()
 
     binary_path: pathlib.Path = args.binary.expanduser().resolve()
@@ -439,6 +449,33 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+
+    # Desktop Owner resolves CLI as a sibling of current_exe (or staged profile bin_dir).
+    # CI builds release CLI for the matrix target while ui-e2e desktop is host target/debug.
+    cli_name = "wpmmcc-dev" + (".exe" if os.name == "nt" else "")
+    sibling_cli = binary_path.parent / cli_name
+    cli_src: pathlib.Path | None = None
+    if args.cli_bin is not None:
+        cli_src = args.cli_bin.expanduser().resolve()
+    elif os.environ.get("WPMMCC_CLI_BIN"):
+        cli_src = pathlib.Path(os.environ["WPMMCC_CLI_BIN"]).expanduser().resolve()
+    if cli_src is not None:
+        if not cli_src.is_file():
+            print(f"[FAIL] CLI binary not found: {cli_src}", file=sys.stderr)
+            return 2
+        if sibling_cli.resolve() != cli_src.resolve():
+            shutil.copy2(cli_src, sibling_cli)
+            try:
+                sibling_cli.chmod(sibling_cli.stat().st_mode | 0o111)
+            except OSError:
+                pass
+            print(f"[INFO] Staged Owner CLI sibling: {cli_src} -> {sibling_cli}")
+    elif not sibling_cli.is_file():
+        print(
+            f"[WARN] No sibling CLI at {sibling_cli}; Owner spawn may fail "
+            "(pass --cli-bin / WPMMCC_CLI_BIN)",
+            file=sys.stderr,
+        )
 
     # Fail fast when release binary was built without `--features ui-e2e`
     # (otherwise `--ui-e2e` was historically ignored and the GUI hung forever).

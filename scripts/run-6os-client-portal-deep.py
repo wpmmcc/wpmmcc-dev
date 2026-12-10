@@ -297,6 +297,10 @@ def main() -> int:
             "--report-copy",
             str(ROOT / "docs" / f"local-native-window-e2e-{args.platform}.json"),
         ]
+        # Release-target CLI (matrix) must be visible as a sibling of host-debug ui-e2e desktop.
+        cli_cand = args.bin_dir / ("wpmmcc-dev.exe" if platform.system() == "Windows" else "wpmmcc-dev")
+        if cli_cand.is_file():
+            native_cmd.extend(["--cli-bin", str(cli_cand)])
         log("RUN " + " ".join(native_cmd))
         native = subprocess.run(
             native_cmd,
