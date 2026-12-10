@@ -1370,6 +1370,10 @@ export async function runHardwareDoctor(): Promise<HardwareReport_Serialize | nu
 const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "hw_doctor",
   "hw_setup_check",
+  "host_profile_get",
+  "host_fit_policy_get",
+  "host_fit_evaluate",
+  "skill_catalog",
   "mirror_race",
   "agent_scan",
   "brief_get",
