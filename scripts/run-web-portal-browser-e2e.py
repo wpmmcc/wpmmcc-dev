@@ -1348,7 +1348,7 @@ class PortalBrowserE2E:
         """Drive BillingPanel sandbox checkout in the UI; settle webhook; refresh modal. Returns order_id."""
         assert self.cdp is not None
         cdp = self.cdp
-        self._ui_click_portal_tab("会员订阅与电子收据")
+        self._ui_click_portal_tab("席位订阅与电子收据")
         cdp.click_button_text("本地沙箱 / 演示通道", exact=False)
         cdp.click_button_text("订阅 $15", exact=False)
         checkout_dialog = '[role="dialog"][aria-label="收银台支付确认"]'
@@ -2019,7 +2019,7 @@ class PortalBrowserE2E:
         # Panel 5: SharedProjectsPanel — full frontend path (no API invite accept)
         # =====================================================================
         log("\n[Panel 5/6] SharedProjectsPanel (frontend-only invite/accept)")
-        self._ui_click_portal_tab("共享项目 100×5")
+        self._ui_click_portal_tab("组织共享项目")
         shared_name = "Portal E2E Shared Team"
         cdp.set_input_value('input[placeholder="新建共享项目名称"]', shared_name)
         cdp.click_button_text("创建共享项目", exact=True)
@@ -2070,7 +2070,7 @@ class PortalBrowserE2E:
         # Back to creator → send invite via UI (re-fill shr_ id after re-login)
         self._ui_logout_if_needed()
         self._ui_login(CREATOR_EMAIL, CREATOR_PASS, CREATOR_DEVICE_B)
-        self._ui_click_portal_tab("共享项目 100×5")
+        self._ui_click_portal_tab("组织共享项目")
         cdp.set_input_value('input[placeholder="共享项目 ID (shr_...)"]', shared_id)
         cdp.set_input_value('input[placeholder="受邀付费成员邮箱或 usr_ ID"]', COLLAB_EMAIL)
         cdp.click_button_text("发送协作邀请", exact=True)
@@ -2082,7 +2082,7 @@ class PortalBrowserE2E:
         # Collaborator accepts invite in SharedProjectsPanel inbox (frontend)
         self._ui_logout_if_needed()
         self._ui_login(COLLAB_EMAIL, COLLAB_PASS, "collab-ui-dev")
-        self._ui_click_portal_tab("共享项目 100×5")
+        self._ui_click_portal_tab("组织共享项目")
         # 刷新邀请 may be disabled while a fetch is in-flight — wait until enabled or skip.
         cdp.eval_js(
             """(() => {
@@ -2139,7 +2139,7 @@ class PortalBrowserE2E:
         # Creator verifies member list & removes collaborator in UI
         self._ui_logout_if_needed()
         self._ui_login(CREATOR_EMAIL, CREATOR_PASS, CREATOR_DEVICE_B)
-        self._ui_click_portal_tab("共享项目 100×5")
+        self._ui_click_portal_tab("组织共享项目")
         cdp.wait_for(
             f"""(() => {{
                 const cards = Array.from(document.querySelectorAll("div")).filter(
@@ -2911,7 +2911,7 @@ class PortalBrowserE2E:
             })()"""
         )
         cdp.wait_for(
-            'document.body.innerText.includes("账号与设备会话") || document.body.innerText.includes("会员订阅")',
+            'document.body.innerText.includes("账号与设备会话") || document.body.innerText.includes("席位订阅") || document.body.innerText.includes("会员订阅")',
             desc="user portal visible after leaving admin",
             timeout=15,
         )
@@ -2974,7 +2974,7 @@ class PortalBrowserE2E:
           };
           gate.restore = () => { window.fetch = original; delete window.portalRefreshGate; };
         })()""")
-        self._ui_click_portal_tab("共享项目 100×5")
+        self._ui_click_portal_tab("组织共享项目")
         cdp.wait_for("window.portalRefreshGate.inboxWaiting", desc="authenticated inbox request held")
         cdp.click_button_text("刷新状态", exact=False, container_selector="header")
         cdp.wait_for("window.portalRefreshGate.waiting", desc="authenticated refresh response held")
