@@ -12525,7 +12525,7 @@ impl CommandBus {
         org_id: &str,
         shared_project_id: &str,
         service_name: &str,
-        expires_in_hours: Option<i64>,
+        expires_in_hours: Option<u32>,
     ) -> Result<serde_json::Value, CommandError> {
         let (base, token) = self.require_cloud_session()?;
         let clean_org = validate_safe_remote_id(org_id.trim(), "org_id")?;

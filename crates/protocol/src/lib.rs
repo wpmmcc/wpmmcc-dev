@@ -3848,7 +3848,7 @@ pub enum CommandRequest {
         shared_project_id: String,
         service_name: String,
         #[serde(default)]
-        expires_in_hours: Option<i64>,
+        expires_in_hours: Option<u32>,
     },
     P2pNetPush {
         shared_project_id: String,

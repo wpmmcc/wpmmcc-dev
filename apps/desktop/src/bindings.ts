@@ -716,6 +716,7 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	tags?: string[],
 	license?: string | null,
 	upstream_url?: string | null,
+	/**  Required when visibility=`org`. */
 	org_id?: string | null,
 } } | { command: "cloud_shared_projects_list" } | { command: "cloud_org_list" } | { command: "cloud_org_create"; params: {
 	name: string,
@@ -1263,6 +1264,7 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	tags: string[],
 	license: string | null,
 	upstream_url: string | null,
+	/**  Required when visibility=`org`. */
 	org_id: string | null,
 } } | { command: "cloud_shared_projects_list" } | { command: "cloud_org_list" } | { command: "cloud_org_create"; params: {
 	name: string,
