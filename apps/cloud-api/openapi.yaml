@@ -28,6 +28,8 @@ tags:
     description: Admin RBAC/TOTP console, template review, user management, refunds, and audit logs
   - name: Collaboration
     description: Shared projects, membership, P2P rendezvous, and RelayTicket v2 issuance
+  - name: Organizations
+    description: Org containers ($0), seat-gated invites, skill catalog, env bindings, remote targets, and P2P expose
 
 paths:
   /health:
@@ -3044,6 +3046,524 @@ paths:
         "500":
           $ref: "#/components/responses/ErrorInternal"
 
+  /v1/organizations:
+    get:
+      tags: [Organizations]
+      summary: List organizations where the authenticated user is a member
+      operationId: listOrganizations
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Organizations list
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrganizationsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Organizations]
+      summary: Create an organization (requires active paid seat; org itself is $0)
+      operationId: createOrganization
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrganizationReq"
+      responses:
+        "200":
+          description: Organization created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateOrganizationResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/invitations:
+    get:
+      tags: [Organizations]
+      summary: List pending organization invitations for the authenticated user
+      operationId: listMyOrgInvitations
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Pending organization invitations
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MyOrgInvitationsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/invitations/accept:
+    post:
+      tags: [Organizations]
+      summary: Accept an organization invitation by invitation_id or invite_token
+      operationId: acceptOrgInvitation
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AcceptOrgInvitationReq"
+      responses:
+        "200":
+          description: Invitation accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AcceptOrgInvitationResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/invitations/{invitation_id}/decline:
+    post:
+      tags: [Organizations]
+      summary: Decline a pending organization invitation
+      operationId: declineOrgInvitation
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: invitation_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Invitation declined
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeclineOrgInvitationResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/members:
+    get:
+      tags: [Organizations]
+      summary: List members of an organization
+      operationId: listOrgMembers
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Organization members
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgMembersListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/invitations:
+    post:
+      tags: [Organizations]
+      summary: Create an organization invitation (owner/admin; invitee needs paid seat)
+      operationId: createOrgInvitation
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrgInvitationReq"
+      responses:
+        "200":
+          description: Invitation created or soft-acked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateOrgInvitationResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/leave:
+    post:
+      tags: [Organizations]
+      summary: Leave an organization as a non-owner member
+      operationId: leaveOrganization
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Left organization
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LeaveOrganizationResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/skills:
+    get:
+      tags: [Organizations]
+      summary: List skills published to the organization catalog
+      operationId: listOrgSkills
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Organization skill catalog
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgSkillsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Organizations]
+      summary: Publish a signed skill package into the organization catalog
+      operationId: publishOrgSkill
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PublishOrgSkillReq"
+      responses:
+        "200":
+          description: Skill published
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublishOrgSkillResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/skills/{skill_id}/download:
+    get:
+      tags: [Organizations]
+      summary: Download an organization skill package
+      operationId: downloadOrgSkill
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: skill_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Skill package bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/env-bindings:
+    get:
+      tags: [Organizations]
+      summary: List organization environment bindings
+      operationId: listOrgEnvBindings
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Environment bindings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgEnvBindingsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Organizations]
+      summary: Create an organization environment binding
+      operationId: createOrgEnvBinding
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrgEnvBindingReq"
+      responses:
+        "200":
+          description: Environment binding created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateOrgEnvBindingResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/remote-targets:
+    get:
+      tags: [Organizations]
+      summary: List organization remote staging targets
+      operationId: listOrgRemoteTargets
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Remote targets
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrgRemoteTargetsListResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+    post:
+      tags: [Organizations]
+      summary: Create an organization remote staging target
+      operationId: createOrgRemoteTarget
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrgRemoteTargetReq"
+      responses:
+        "200":
+          description: Remote target created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateOrgRemoteTargetResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/p2p-expose:
+    post:
+      tags: [Organizations]
+      summary: Create a time-limited P2P expose ticket for an org shared project service
+      operationId: createOrgP2pExpose
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrgP2pExposeReq"
+      responses:
+        "200":
+          description: P2P expose ticket created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateOrgP2pExposeResp"
+        "400":
+          $ref: "#/components/responses/ErrorBadRequest"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
+  /v1/organizations/{id}/p2p-expose/{ticket_id}:
+    delete:
+      tags: [Organizations]
+      summary: Revoke an organization P2P expose ticket
+      operationId: revokeOrgP2pExpose
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: ticket_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Ticket revoked
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RevokeOrgP2pExposeResp"
+        "401":
+          $ref: "#/components/responses/ErrorUnauthorized"
+        "403":
+          $ref: "#/components/responses/ErrorQuotaExceeded"
+        "404":
+          $ref: "#/components/responses/ErrorNotFound"
+        "500":
+          $ref: "#/components/responses/ErrorInternal"
+
 components:
   securitySchemes:
     BearerAuth:
@@ -5987,3 +6507,418 @@ components:
         key_epoch:
           type: integer
           format: int64
+
+    OrganizationItem:
+      type: object
+      required: [org_id, slug, name, owner_user_id, my_role, created_at, member_count]
+      properties:
+        org_id:
+          type: string
+        slug:
+          type: string
+        name:
+          type: string
+        owner_user_id:
+          type: string
+        my_role:
+          type: string
+        created_at:
+          type: string
+        member_count:
+          type: integer
+          format: int64
+
+    OrganizationsListResp:
+      type: object
+      required: [ok, organizations]
+      properties:
+        ok:
+          type: boolean
+        organizations:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrganizationItem"
+
+    CreateOrganizationReq:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        slug:
+          type: string
+          nullable: true
+
+    CreateOrganizationResp:
+      type: object
+      required: [ok, org_id, slug, name, my_role]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        slug:
+          type: string
+        name:
+          type: string
+        my_role:
+          type: string
+
+    CreateOrgInvitationReq:
+      type: object
+      required: [email_or_id]
+      properties:
+        email_or_id:
+          type: string
+        role:
+          type: string
+          nullable: true
+        expires_in_hours:
+          type: integer
+          format: int64
+          nullable: true
+
+    CreateOrgInvitationResp:
+      type: object
+      required: [ok, status, message]
+      properties:
+        ok:
+          type: boolean
+        status:
+          type: string
+        invitation_id:
+          type: string
+        invite_token:
+          type: string
+        expires_at:
+          type: string
+        message:
+          type: string
+
+    MyOrgInvitationItem:
+      type: object
+      required: [invitation_id, org_id, org_name, role, status, expires_at, created_at]
+      properties:
+        invitation_id:
+          type: string
+        org_id:
+          type: string
+        org_name:
+          type: string
+        role:
+          type: string
+        status:
+          type: string
+        expires_at:
+          type: string
+        created_at:
+          type: string
+
+    MyOrgInvitationsListResp:
+      type: object
+      required: [ok, invitations]
+      properties:
+        ok:
+          type: boolean
+        invitations:
+          type: array
+          items:
+            $ref: "#/components/schemas/MyOrgInvitationItem"
+
+    AcceptOrgInvitationReq:
+      type: object
+      properties:
+        invitation_id:
+          type: string
+          nullable: true
+        invite_token:
+          type: string
+          nullable: true
+
+    AcceptOrgInvitationResp:
+      type: object
+      required: [ok, org_id, role]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        role:
+          type: string
+        status:
+          type: string
+
+    DeclineOrgInvitationResp:
+      type: object
+      required: [ok, invitation_id, declined]
+      properties:
+        ok:
+          type: boolean
+        invitation_id:
+          type: string
+        declined:
+          type: boolean
+
+    OrgMemberItem:
+      type: object
+      required: [user_id, role, joined_at]
+      properties:
+        user_id:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+        joined_at:
+          type: string
+
+    OrgMembersListResp:
+      type: object
+      required: [ok, org_id, members]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        members:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrgMemberItem"
+
+    LeaveOrganizationResp:
+      type: object
+      required: [ok, org_id, left]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        left:
+          type: boolean
+
+    OrgSkillItem:
+      type: object
+      required: [skill_id, slug, name, version, package_sha256, created_at]
+      properties:
+        skill_id:
+          type: string
+        slug:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        version:
+          type: string
+        package_sha256:
+          type: string
+        signature_b64:
+          type: string
+        publisher_user_id:
+          type: string
+        created_at:
+          type: string
+
+    OrgSkillsListResp:
+      type: object
+      required: [ok, org_id, skills]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        skills:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrgSkillItem"
+
+    PublishOrgSkillReq:
+      type: object
+      required: [slug, name, version, package_b64]
+      properties:
+        slug:
+          type: string
+        name:
+          type: string
+        description:
+          type: string
+        version:
+          type: string
+        package_b64:
+          type: string
+        signature_b64:
+          type: string
+
+    PublishOrgSkillResp:
+      type: object
+      required: [ok, org_id, skill_id]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        skill_id:
+          type: string
+        slug:
+          type: string
+        version:
+          type: string
+
+    OrgEnvBindingItem:
+      type: object
+      required: [binding_id, name, env_type, created_at]
+      properties:
+        binding_id:
+          type: string
+        name:
+          type: string
+        env_type:
+          type: string
+        connection_hint:
+          type: string
+        keyring_key_names:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+
+    OrgEnvBindingsListResp:
+      type: object
+      required: [ok, org_id, env_bindings]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        env_bindings:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrgEnvBindingItem"
+
+    CreateOrgEnvBindingReq:
+      type: object
+      required: [name, env_type]
+      properties:
+        name:
+          type: string
+        env_type:
+          type: string
+        connection_hint:
+          type: string
+        keyring_key_names:
+          type: array
+          items:
+            type: string
+
+    CreateOrgEnvBindingResp:
+      type: object
+      required: [ok, org_id, binding_id]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        binding_id:
+          type: string
+        name:
+          type: string
+
+    OrgRemoteTargetItem:
+      type: object
+      required: [target_id, name, created_at]
+      properties:
+        target_id:
+          type: string
+        name:
+          type: string
+        host_hint:
+          type: string
+        broker_endpoint:
+          type: string
+        notes:
+          type: string
+        created_at:
+          type: string
+
+    OrgRemoteTargetsListResp:
+      type: object
+      required: [ok, org_id, remote_targets]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        remote_targets:
+          type: array
+          items:
+            $ref: "#/components/schemas/OrgRemoteTargetItem"
+
+    CreateOrgRemoteTargetReq:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        host_hint:
+          type: string
+        broker_endpoint:
+          type: string
+        notes:
+          type: string
+
+    CreateOrgRemoteTargetResp:
+      type: object
+      required: [ok, org_id, target_id]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        target_id:
+          type: string
+        name:
+          type: string
+
+    CreateOrgP2pExposeReq:
+      type: object
+      required: [shared_project_id, service_name]
+      properties:
+        shared_project_id:
+          type: string
+        service_name:
+          type: string
+        expires_in_hours:
+          type: integer
+          format: int64
+          nullable: true
+
+    CreateOrgP2pExposeResp:
+      type: object
+      required: [ok, org_id, ticket_id]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        ticket_id:
+          type: string
+        shared_project_id:
+          type: string
+        service_name:
+          type: string
+        expires_at:
+          type: string
+
+    RevokeOrgP2pExposeResp:
+      type: object
+      required: [ok, org_id, ticket_id, revoked]
+      properties:
+        ok:
+          type: boolean
+        org_id:
+          type: string
+        ticket_id:
+          type: string
+        revoked:
+          type: boolean

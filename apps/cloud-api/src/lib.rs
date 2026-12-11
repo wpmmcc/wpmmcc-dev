@@ -17721,8 +17721,8 @@ mod tests {
         let router_ops = extract_axum_router_operations(lib_src);
         let router_paths: std::collections::BTreeSet<String> =
             router_ops.iter().map(|(_, p)| p.clone()).collect();
-        assert_eq!(router_paths.len(), 81, "expected 81 Axum route paths");
-        assert_eq!(router_ops.len(), 87, "expected 87 Axum HTTP operations");
+        assert_eq!(router_paths.len(), 94, "expected 94 Axum route paths");
+        assert_eq!(router_ops.len(), 104, "expected 104 Axum HTTP operations");
 
         let paths_map = doc
             .get("paths")
