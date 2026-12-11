@@ -7162,6 +7162,7 @@ impl PgMirrorStore {
         Ok(role)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_org_invitation(
         &self,
         inviter_user_id: &str,
@@ -7431,6 +7432,7 @@ impl PgMirrorStore {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn publish_org_skill(
         &self,
         user_id: &str,
@@ -7539,6 +7541,7 @@ impl PgMirrorStore {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_org_env_binding(
         &self,
         user_id: &str,
@@ -7600,6 +7603,7 @@ impl PgMirrorStore {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_org_remote_target(
         &self,
         user_id: &str,
@@ -7631,6 +7635,7 @@ impl PgMirrorStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_org_p2p_expose(
         &self,
         user_id: &str,

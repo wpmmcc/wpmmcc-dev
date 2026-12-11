@@ -2506,13 +2506,13 @@ impl CommandBus {
                 };
             }
             CommandRequest::CloudOrgCreate { name, slug } => {
-                return match self.handle_cloud_org_create(&name, slug.as_deref()).await {
+                return match self.handle_cloud_org_create(name, slug.as_deref()).await {
                     Ok(data) => ok_json(command_id, None, &data, vec![], started),
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
             }
             CommandRequest::CloudOrgSkillCatalog { org_id } => {
-                return match self.handle_cloud_org_skill_catalog(&org_id).await {
+                return match self.handle_cloud_org_skill_catalog(org_id).await {
                     Ok(data) => ok_json(command_id, None, &data, vec![], started),
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
@@ -2525,9 +2525,9 @@ impl CommandBus {
             } => {
                 return match self
                     .handle_cloud_org_skill_import(
-                        &org_id,
-                        &skill_id,
-                        &scope,
+                        org_id,
+                        skill_id,
+                        scope,
                         project_dir.as_deref(),
                     )
                     .await
@@ -2544,10 +2544,10 @@ impl CommandBus {
             } => {
                 return match self
                     .handle_cloud_org_p2p_expose(
-                        &org_id,
-                        &shared_project_id,
-                        &service_name,
-                        expires_in_hours.as_ref().copied(),
+                        org_id,
+                        shared_project_id,
+                        service_name,
+                        *expires_in_hours,
                     )
                     .await
                 {
