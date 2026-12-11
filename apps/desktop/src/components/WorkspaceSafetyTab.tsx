@@ -1980,13 +1980,14 @@ export default function WorkspaceSafetyTab({
               value={state.publishVisibility}
               onChange={(e) =>
                 controller.setPublishVisibility(
-                  e.target.value as "free_public" | "designated_paid"
+                  e.target.value as "free_public" | "designated_paid" | "org"
                 )
               }
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
             >
               <option value="free_public">{t("safetyTplPublishVisibilityFree")}</option>
               <option value="designated_paid">{t("safetyTplPublishVisibilityPaid")}</option>
+              <option value="org">{t("safetyTplPublishVisibilityOrg")}</option>
             </select>
             <input
               value={state.publishTags}
@@ -1995,6 +1996,15 @@ export default function WorkspaceSafetyTab({
               className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
             />
           </div>
+          {state.publishVisibility === "org" && (
+            <input
+              value={state.publishOrgId}
+              onChange={(e) => controller.setPublishOrgId(e.target.value)}
+              placeholder={t("safetyTplPublishOrgIdPlaceholder")}
+              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
+              data-testid="publish-org-id"
+            />
+          )}
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <input
               value={state.publishTargetId}

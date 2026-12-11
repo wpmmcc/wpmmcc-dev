@@ -51,7 +51,7 @@ function allowSandboxProvider(apiBase: string): boolean {
 }
 
 function skuTitle(sku: string): string {
-  if (sku === "membership_annual_15usd") return "专业会员 Pro（年费）";
+  if (sku === "membership_annual_15usd") return "付费席位（年费 · 约 $15/人）";
   if (sku === "relay_topup_1tb_3usd") return "官方中转流量包（1 TB）";
   return sku;
 }
@@ -182,7 +182,7 @@ export default function BillingPanel({
 
   const handleCheckout = async (sku: BillingSku) => {
     if (!token) {
-      onNotify("请先登录账号再下单购买会员或中转流量包。", "error");
+      onNotify("请先登录账号再下单购买席位或中转流量包。", "error");
       return;
     }
     setBusySku(sku);
@@ -361,23 +361,23 @@ export default function BillingPanel({
 
           <div className="flex flex-col rounded-2xl border-2 border-slate-900 bg-white p-5 shadow-sm">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-900">专业会员（Pro）</span>
+              <span className="text-xs font-semibold text-slate-900">付费席位</span>
               <span className="rounded-full bg-slate-900 px-2.5 py-0.5 text-[10px] font-semibold text-white">
                 {activeCurrency} 计价
               </span>
             </div>
             <div className="mt-1 text-2xl font-bold text-slate-900">
-              {membershipPriceLabel} / 年
+              {membershipPriceLabel} / 年 / 人
             </div>
             <ul className="mt-3 flex-1 space-y-2 text-xs text-slate-600">
               <li className="flex items-center gap-1.5">
-                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 发布 100 模板 · 单模板万级+ 指定付费 ACL
+                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 可创建/加入组织（组织本身 $0）
               </li>
               <li className="flex items-center gap-1.5">
-                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 100 共享项目 × 5 成员（P2P 直连不限速）
+                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 组织共享项目 / 模板 / Skill 库
               </li>
               <li className="flex items-center gap-1.5">
-                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 官方中转默认赠送 1 TB（10 Mbps 限速保护）
+                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 每席默认 1 TB 中转（10 Mbps；可配组织池）
               </li>
             </ul>
             <button

@@ -643,6 +643,11 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
         </div>
       )}
 
+      <OrgStagingP2pBlock
+        onNote={(msg) => setStatusNote(msg)}
+        onError={(msg) => setStatusError(msg)}
+      />
+
       {/* Row 1: Remote Targets Inventory & Keyring Vault */}
       <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -652,6 +657,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
           </div>
           <button
             type="button"
+            data-testid="remote-target-add-btn"
             onClick={() => setTargetFormOpen((v) => !v)}
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
           >
@@ -668,6 +674,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                 value={targetForm.target_id}
                 onChange={(e) => setTargetForm((p) => ({ ...p, target_id: e.target.value }))}
                 placeholder="stg-node-1"
+                data-testid="remote-target-id-input"
                 className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
               />
             </label>
@@ -677,6 +684,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                 value={targetForm.display_name}
                 onChange={(e) => setTargetForm((p) => ({ ...p, display_name: e.target.value }))}
                 placeholder="Tokyo 1Panel Node"
+                data-testid="remote-target-name-input"
                 className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
               />
             </label>
@@ -717,6 +725,7 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
                 value={targetForm.host}
                 onChange={(e) => setTargetForm((p) => ({ ...p, host: e.target.value }))}
                 placeholder="198.51.100.10"
+                data-testid="remote-target-host-input"
                 className="w-full rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
               />
             </label>
@@ -1547,5 +1556,94 @@ export default function RemoteDeployPanel({ projectDir, refreshToken = 0 }: Prop
         ) : null}
       </ConfirmL3Modal>
     </section>
+  );
+}
+
+/** Phase 3 MVP: org Staging targets catalog + temporary P2P service expose ticket helper. */
+function OrgStagingP2pBlock({
+  onNote,
+  onError,
+}: {
+  onNote: (msg: string) => void;
+  onError: (msg: string) => void;
+}) {
+  const [orgId, setOrgId] = useState(() => {
+    try {
+      return window.localStorage.getItem("wpmmcc.current_org_id")?.trim() ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const [sharedProjectId, setSharedProjectId] = useState("");
+  const [serviceName, setServiceName] = useState("web");
+
+  const { t } = useI18n();
+
+  const mintExpose = async () => {
+    if (!orgId.trim() || !sharedProjectId.trim() || !serviceName.trim()) {
+      onError(t("orgP2pNeedFields"));
+      return;
+    }
+    try {
+      const res = await dispatch(null, {
+        command: "cloud_org_p2p_expose",
+        params: {
+          org_id: orgId.trim(),
+          shared_project_id: sharedProjectId.trim(),
+          service_name: serviceName.trim(),
+          expires_in_hours: 2,
+        },
+      } as never);
+      if (!res.ok) {
+        onError(res.error?.message ?? t("orgP2pExposeFailed"));
+        return;
+      }
+      const data = res.data as { expose_ticket_id?: string; expires_at?: string } | null;
+      onNote(
+        t("orgP2pTicketMinted", {
+          id: data?.expose_ticket_id ?? "",
+          expires: data?.expires_at ?? t("orgP2pAbout2h"),
+        }),
+      );
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  return (
+    <div
+      className="space-y-2 rounded-xl border border-dashed border-slate-200 bg-slate-50/80 p-3 text-xs"
+      data-testid="org-staging-p2p-block"
+    >
+      <p className="font-semibold text-slate-800">{t("orgP2pTitle")}</p>
+      <p className="text-[11px] text-slate-500">{t("orgP2pDesc")}</p>
+      <div className="flex flex-wrap gap-2">
+        <input
+          value={orgId}
+          onChange={(e) => setOrgId(e.target.value)}
+          placeholder="org_id"
+          className="w-36 rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono"
+        />
+        <input
+          value={sharedProjectId}
+          onChange={(e) => setSharedProjectId(e.target.value)}
+          placeholder="shared_project_id"
+          className="min-w-[10rem] flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono"
+        />
+        <input
+          value={serviceName}
+          onChange={(e) => setServiceName(e.target.value)}
+          placeholder="service"
+          className="w-24 rounded-lg border border-slate-200 bg-white px-2 py-1.5"
+        />
+        <button
+          type="button"
+          onClick={() => void mintExpose()}
+          className="rounded-lg border border-slate-900 px-3 py-1.5 font-semibold text-slate-900 hover:bg-white"
+        >
+          {t("orgP2pMintBtn")}
+        </button>
+      </div>
+    </div>
   );
 }

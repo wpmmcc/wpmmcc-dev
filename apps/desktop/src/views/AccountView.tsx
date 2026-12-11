@@ -1,4 +1,5 @@
 import CloudCollabTab from "../components/CloudCollabTab";
+import OrgSeatPanel from "../components/OrgSeatPanel";
 import { useI18n } from "../i18n";
 import type { ProfileRuntimeInfo } from "../services/bridge";
 import TipBanner from "../shell/TipBanner";
@@ -48,6 +49,8 @@ export default function AccountView({
   return (
     <div className="mx-auto max-w-6xl space-y-4">
       <TipBanner id="account">{t("tipAccount")}</TipBanner>
+
+      <OrgSeatPanel refreshToken={refreshToken} />
 
       <CloudCollabTab
         sections={["account"]}

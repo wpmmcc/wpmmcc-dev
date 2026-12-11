@@ -131,6 +131,7 @@ export default function TemplateMarketPanel({
   const [tplPrimaryCategory, setTplPrimaryCategory] = useState<string>("ai-agents");
   const [tplCategory, setTplCategory] = useState<string>("rag");
   const [tplVisibility, setTplVisibility] = useState("free_public");
+  const [tplOrgId, setTplOrgId] = useState("");
   const [tplVersion, setTplVersion] = useState("1.0.0");
   const [tplTags, setTplTags] = useState("");
   const [tplLicense, setTplLicense] = useState("Apache-2.0");
@@ -285,7 +286,7 @@ export default function TemplateMarketPanel({
 
   const handlePublishTemplate = async () => {
     if (!token) {
-      onNotify("请先登录 $15/年 Pro 付费会员账号后再发布云端模板。", "error");
+      onNotify("请先登录有效付费席位后再发布云端模板。", "error");
       return;
     }
     if (!tplSlug.trim() || !tplName.trim() || !tplVersion.trim()) {
@@ -319,6 +320,7 @@ export default function TemplateMarketPanel({
           tags: parsedTags,
           license: tplLicense.trim() || undefined,
           upstream_url: tplUpstreamUrl.trim() || undefined,
+          org_id: tplVisibility === "org" ? tplOrgId.trim() || undefined : undefined,
           validationBundle,
           data: selectedFile,
         });
@@ -346,6 +348,7 @@ export default function TemplateMarketPanel({
               tags: parsedTags,
               license: tplLicense.trim() || undefined,
               upstream_url: tplUpstreamUrl.trim() || undefined,
+              org_id: tplVisibility === "org" ? tplOrgId.trim() || undefined : undefined,
               tplpkg_b64: b64Payload,
               validation_bundle: validationBundle,
             }),
@@ -657,6 +660,7 @@ export default function TemplateMarketPanel({
               <option value="all">全部可见性</option>
               <option value="free_public">公开免费 (free_public)</option>
               <option value="designated_paid">指定付费 (designated_paid)</option>
+              <option value="org">组织私有 (org)</option>
             </select>
             <select
               value={profileFilter}
@@ -920,8 +924,17 @@ export default function TemplateMarketPanel({
           >
             <option value="free_public">公开免费 (free_public)</option>
             <option value="designated_paid">指定付费 (designated_paid)</option>
+            <option value="org">组织私有 (org)</option>
           </select>
         </div>
+        {tplVisibility === "org" && (
+          <input
+            value={tplOrgId}
+            onChange={(e) => setTplOrgId(e.target.value)}
+            placeholder="org_id（发布到组织私有库，必填）"
+            className="mt-2 w-full rounded-lg border border-slate-200 px-2.5 py-1.5"
+          />
+        )}
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <input

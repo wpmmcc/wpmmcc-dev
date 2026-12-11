@@ -1402,6 +1402,8 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "cloud_templates_list",
   "cloud_template_preview",
   "cloud_shared_projects_list",
+  "cloud_org_list",
+  "cloud_org_skill_catalog",
   "cloud_invitation_list",
   "p2p_identity",
   "p2p_env_check",

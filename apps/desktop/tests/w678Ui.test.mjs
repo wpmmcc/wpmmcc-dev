@@ -57,7 +57,7 @@ test("W6 SetupHealthBanner renders 5 lights cleanly and surfaces <20 GiB low-dis
   assert.equal(/[\u4E00-\u9FFF]/.test(enHtml), false, `EN SetupHealthBanner leaked CJK: ${enHtml}`);
 });
 
-test("W7 MachineView isolates 4 mutually-exclusive SubTabs cleanly", () => {
+test("W7 MachineView isolates 5 mutually-exclusive SubTabs cleanly", () => {
   const baseProps = {
     refreshToken: 0,
     profileInfo: null,
@@ -80,6 +80,18 @@ test("W7 MachineView isolates 4 mutually-exclusive SubTabs cleanly", () => {
   assert.ok(tabHardware.includes('data-testid="running-services-panel"'));
   assert.equal(tabHardware.includes('data-testid="machine-panel-docker"'), false);
   assert.equal(tabHardware.includes('data-testid="registry-refresh-btn"'), false);
+  assert.equal(tabHardware.includes('data-testid="machine-panel-capacity"'), false);
+
+  const tabCapacity = renderWithLocale(
+    "zh",
+    createElement(MachineView, { ...baseProps, activeTab: "capacity" })
+  );
+  assert.ok(tabCapacity.includes('data-testid="machine-panel-capacity"'));
+  assert.ok(tabCapacity.includes('data-testid="machine-capacity-summary"'));
+  assert.ok(tabCapacity.includes('data-testid="machine-capacity-tri-state"'));
+  assert.equal(tabCapacity.includes('data-testid="machine-panel-hardware"'), false);
+  assert.equal(tabCapacity.includes('data-testid="machine-panel-docker"'), false);
+  assert.equal(tabCapacity.includes('data-testid="machine-panel-catalog"'), false);
 
   const tabDocker = renderWithLocale(
     "zh",
@@ -89,6 +101,7 @@ test("W7 MachineView isolates 4 mutually-exclusive SubTabs cleanly", () => {
   assert.ok(tabDocker.includes('data-testid="registry-refresh-btn"'));
   assert.equal(tabDocker.includes('data-testid="running-services-panel"'), false);
   assert.equal(tabDocker.includes('data-testid="machine-panel-catalog"'), false);
+  assert.equal(tabDocker.includes('data-testid="machine-panel-capacity"'), false);
 
   const tabCatalog = renderWithLocale(
     "zh",
@@ -99,6 +112,7 @@ test("W7 MachineView isolates 4 mutually-exclusive SubTabs cleanly", () => {
   assert.ok(tabCatalog.includes('data-testid="machine-orphan-volumes-panel"'));
   assert.ok(tabCatalog.includes('data-testid="machine-catalog-search"'));
   assert.equal(tabCatalog.includes('data-testid="machine-panel-runtimes"'), false);
+  assert.equal(tabCatalog.includes('data-testid="machine-panel-capacity"'), false);
 
   const tabRuntimes = renderWithLocale(
     "zh",
@@ -108,6 +122,7 @@ test("W7 MachineView isolates 4 mutually-exclusive SubTabs cleanly", () => {
   assert.ok(tabRuntimes.includes('data-testid="runtime-offline-toggle-btn"'));
   assert.ok(tabRuntimes.includes('data-testid="agent-adapters-section"'));
   assert.equal(tabRuntimes.includes('data-testid="machine-panel-catalog"'), false);
+  assert.equal(tabRuntimes.includes('data-testid="machine-panel-capacity"'), false);
 
   const enRuntimes = renderWithLocale(
     "en",

@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useState } from "react";
-import { Sparkles } from "lucide-react";
+import { Building2, Sparkles } from "lucide-react";
+import type { CommandRequest_Deserialize } from "../bindings";
+import { readCurrentOrgId } from "../components/OrgSeatPanel";
 import { useI18n } from "../i18n";
 import TipBanner from "../shell/TipBanner";
 import { Panel, PanelHeader } from "../shell/primitives";
 import { dispatch } from "../services/bridge";
+
+interface OrgSkillItem {
+  skill_id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  version: string;
+  package_sha256: string;
+}
 
 interface SkillItem {
   id: string;
@@ -28,6 +39,8 @@ interface Props {
 export default function SkillsView({ projectDir, refreshToken }: Props) {
   const { t } = useI18n();
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [orgSkills, setOrgSkills] = useState<OrgSkillItem[]>([]);
+  const [orgId, setOrgId] = useState(readCurrentOrgId);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [lastPath, setLastPath] = useState<string | null>(null);
@@ -48,9 +61,72 @@ export default function SkillsView({ projectDir, refreshToken }: Props) {
     }
   }, [t]);
 
+  const loadOrgSkills = useCallback(async () => {
+    const oid = orgId.trim() || readCurrentOrgId();
+    setOrgId(oid);
+    if (!oid) {
+      setOrgSkills([]);
+      return;
+    }
+    try {
+      const env = await dispatch(
+        null,
+        {
+          command: "cloud_org_skill_catalog",
+          params: { org_id: oid },
+        } as CommandRequest_Deserialize,
+        null,
+      );
+      if (!env.ok) {
+        setOrgSkills([]);
+        return;
+      }
+      const data = env.data as { skills?: OrgSkillItem[] } | null;
+      setOrgSkills(data?.skills ?? []);
+    } catch {
+      setOrgSkills([]);
+    }
+  }, [orgId]);
+
   useEffect(() => {
     void load();
-  }, [load, refreshToken]);
+    void loadOrgSkills();
+  }, [load, loadOrgSkills, refreshToken]);
+
+  const importOrgSkill = async (skillId: string, scope: "user" | "project") => {
+    const oid = orgId.trim() || readCurrentOrgId();
+    if (!oid) {
+      setError(t("orgSkillsSelectOrgFirst"));
+      return;
+    }
+    setBusyId(skillId);
+    setError(null);
+    try {
+      const env = await dispatch(
+        scope === "project" ? projectDir : null,
+        {
+          command: "cloud_org_skill_import",
+          params: {
+            org_id: oid,
+            skill_id: skillId,
+            scope,
+            project_dir: scope === "project" ? projectDir : null,
+          },
+        } as CommandRequest_Deserialize,
+        null,
+      );
+      if (!env.ok) {
+        setError(env.error?.message ?? t("orgSkillsImportFailed"));
+        return;
+      }
+      const data = env.data as { target_path?: string } | null;
+      setLastPath(data?.target_path ?? null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const importSkill = async (skillId: string, scope: "user" | "project") => {
     setBusyId(skillId);
@@ -179,6 +255,76 @@ export default function SkillsView({ projectDir, refreshToken }: Props) {
           <p className="px-1 text-xs text-ink-500">{t("skillsEmpty")}</p>
         )}
       </div>
+
+      <Panel data-testid="org-skills-panel">
+        <PanelHeader
+          title={
+            <span className="inline-flex items-center gap-1.5">
+              <Building2 className="h-3.5 w-3.5" />
+              {t("orgSkillsTitle")}
+            </span>
+          }
+          desc={t("orgSkillsDesc")}
+        />
+        <div className="space-y-2 px-4 py-3 text-xs">
+          <div className="flex flex-wrap gap-2">
+            <input
+              value={orgId}
+              onChange={(e) => setOrgId(e.target.value)}
+              placeholder="org_id"
+              className="min-w-[12rem] flex-1 rounded border border-ink-200 px-2 py-1.5 font-mono"
+              data-testid="org-skills-org-id"
+            />
+            <button
+              type="button"
+              className="rounded border border-ink-200 px-2.5 py-1 hover:bg-ink-50"
+              onClick={() => void loadOrgSkills()}
+            >
+              {t("orgSkillsLoad")}
+            </button>
+          </div>
+          {orgSkills.length === 0 ? (
+            <p className="text-ink-500">{t("orgSkillsEmpty")}</p>
+          ) : (
+            orgSkills.map((sk) => (
+              <div
+                key={sk.skill_id}
+                className="flex flex-wrap items-start justify-between gap-2 border-t border-ink-100 py-2"
+              >
+                <div>
+                  <div className="font-medium text-ink-900">
+                    {sk.name}{" "}
+                    <span className="text-[10px] text-ink-400">
+                      {sk.slug}@{sk.version}
+                    </span>
+                  </div>
+                  {sk.description ? (
+                    <p className="text-ink-600">{sk.description}</p>
+                  ) : null}
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    className="rounded border border-ink-200 px-2 py-1 disabled:opacity-50"
+                    disabled={busyId === sk.skill_id}
+                    onClick={() => void importOrgSkill(sk.skill_id, "user")}
+                  >
+                    {t("orgSkillsImportUser")}
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded border border-ink-200 px-2 py-1 disabled:opacity-50"
+                    disabled={!hasProject || busyId === sk.skill_id}
+                    onClick={() => void importOrgSkill(sk.skill_id, "project")}
+                  >
+                    {t("orgSkillsImportProject")}
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </Panel>
     </div>
   );
 }

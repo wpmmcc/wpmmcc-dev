@@ -312,6 +312,9 @@ pub struct PublishTemplateReq {
     pub license: Option<String>,
     #[serde(default)]
     pub upstream_url: Option<String>,
+    /// Required when visibility=`org`; template is scoped to this organization.
+    #[serde(default)]
+    pub org_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -511,6 +514,7 @@ pub struct NewTemplateRecord<'a> {
     pub upstream_url: &'a str,
     pub created_at: &'a str,
     pub admin_actor: Option<&'a str>,
+    pub org_id: Option<&'a str>,
 }
 
 pub struct NewTemplateVersionRecord<'a> {
@@ -727,6 +731,12 @@ fn list_templates_sqlite(
                       SELECT 1 FROM template_grants g
                       WHERE g.template_id = t.id AND g.grantee_user_id = ?1 AND g.revoked_at IS NULL
                   )
+                  OR (
+                      t.visibility = 'org' AND t.org_id IS NOT NULL AND EXISTS (
+                          SELECT 1 FROM org_members om
+                          WHERE om.org_id = t.org_id AND om.user_id = ?1
+                      )
+                  )
              ))
            )
            AND (?2 IS NULL OR t.profile = ?2)
@@ -801,6 +811,7 @@ pub async fn publish_template(
         license,
         upstream_url,
         validation_bundle,
+        org_id,
     } = req;
     let meta = normalize_template_meta(
         primary_category.as_deref(),
@@ -831,6 +842,7 @@ pub async fn publish_template(
         meta,
         &pkg_bytes,
         parsed_bundle.as_ref(),
+        org_id.as_deref(),
     )
     .await
 }
@@ -850,6 +862,7 @@ pub async fn upload_template(
         .unwrap_or_else(|| "free_public".to_string());
     let version = header_decoded(&headers, "X-Template-Version").unwrap_or_else(|| "1.0.0".to_string());
     let description = header_decoded(&headers, "X-Template-Description").unwrap_or_default();
+    let org_id = header_decoded(&headers, "X-Template-Org-Id");
     let meta = extract_meta_from_headers(&headers)?;
     let validation_bundle = parse_validation_bundle_header(&headers)?;
 
@@ -865,6 +878,7 @@ pub async fn upload_template(
         meta,
         &body,
         validation_bundle.as_ref(),
+        org_id.as_deref(),
     )
     .await
 }
@@ -1245,17 +1259,47 @@ async fn publish_template_bytes(
     meta: NormalizedTemplateMeta,
     pkg_bytes: &[u8],
     validation_bundle: Option<&ParsedValidationBundle>,
+    org_id: Option<&str>,
 ) -> Result<Json<serde_json::Value>, CloudError> {
     let slug = slug.trim();
     let name = name.trim();
     let profile = profile.trim();
     let version = version.trim();
     let description = description.trim();
+    let org_id = org_id.map(str::trim).filter(|s| !s.is_empty());
 
-    if !matches!(visibility, "free_public" | "designated_paid") {
+    if !matches!(visibility, "free_public" | "designated_paid" | "org") {
         return Err(CloudError::BadRequest(
-            "visibility 仅支持 free_public 或 designated_paid".to_string(),
+            "visibility 仅支持 free_public、designated_paid 或 org".to_string(),
         ));
+    }
+    if visibility == "org" {
+        let Some(oid) = org_id else {
+            return Err(CloudError::BadRequest(
+                "visibility=org 时必须提供 org_id".to_string(),
+            ));
+        };
+        if let Some(pg) = &state.pg_store {
+            let role = pg.ensure_org_member(&authed.user_id, oid).await?;
+            if !matches!(role.as_str(), "owner" | "admin" | "member") {
+                return Err(CloudError::ForbiddenQuota(
+                    "guest 不能发布组织模板".to_string(),
+                ));
+            }
+        } else {
+            let conn = state.db.conn.lock().expect("db lock");
+            crate::orgs::assert_org_member_sqlite(&conn, oid, &authed.user_id)?;
+            let role: String = conn.query_row(
+                "SELECT role FROM org_members WHERE org_id = ?1 AND user_id = ?2",
+                params![oid, authed.user_id],
+                |r| r.get(0),
+            )?;
+            if role == "guest" {
+                return Err(CloudError::ForbiddenQuota(
+                    "guest 不能发布组织模板".to_string(),
+                ));
+            }
+        }
     }
     if slug.is_empty() || name.is_empty() || version.is_empty() || profile.is_empty() {
         return Err(CloudError::BadRequest(
@@ -1329,6 +1373,7 @@ async fn publish_template_bytes(
         upstream_url: &meta.upstream_url,
         created_at: &now,
         admin_actor: None,
+        org_id: if visibility == "org" { org_id } else { None },
     };
 
     if let Err(err) = insert_template_and_version(state, &rec).await {
@@ -1461,6 +1506,7 @@ async fn publish_official_template_bytes(
         upstream_url: &meta.upstream_url,
         created_at: &now,
         admin_actor: Some(actor),
+        org_id: None,
     };
 
     if let Err(err) = insert_template_and_version(state, &rec).await {
@@ -1526,8 +1572,8 @@ async fn insert_template_and_version(
     }
     let is_official_int: i64 = if rec.is_official { 1 } else { 0 };
     tx.execute(
-        "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+        "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, org_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, '', ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
         params![
             rec.tpl_id,
             rec.owner_user_id,
@@ -1548,6 +1594,7 @@ async fn insert_template_and_version(
             rec.tags_json,
             rec.license,
             rec.upstream_url,
+            rec.org_id,
             rec.created_at,
         ],
     )
@@ -2349,15 +2396,30 @@ pub async fn acquire_template(
             if visibility != "free_public" {
                 let user = authed.ok_or_else(|| {
                     CloudError::Unauthorized(
-                        "付费/指定用户模板需登录后验证会员及授权资格".to_string(),
+                        "付费/指定/组织模板需登录后验证席位及授权资格".to_string(),
                     )
                 })?;
                 if !is_user_active_paid_member(&conn, &user.user_id)? {
                     return Err(CloudError::ForbiddenQuota(
-                        "仅限有效付费会员获取该指定模板".to_string(),
+                        "仅限有效付费席位获取该模板".to_string(),
                     ));
                 }
-                if owner_id != user.user_id {
+                if visibility == "org" {
+                    let org_id: Option<String> = conn
+                        .query_row(
+                            "SELECT org_id FROM templates WHERE id = ?1",
+                            params![tpl_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    let Some(oid) = org_id else {
+                        return Err(CloudError::ForbiddenQuota(
+                            "组织模板缺少 org_id".to_string(),
+                        ));
+                    };
+                    crate::orgs::assert_org_member_sqlite(&conn, &oid, &user.user_id)?;
+                } else if owner_id != user.user_id {
                     let granted: Option<i64> = conn
                         .query_row(
                             "SELECT 1 FROM template_grants WHERE template_id = ?1 AND grantee_user_id = ?2 AND revoked_at IS NULL",

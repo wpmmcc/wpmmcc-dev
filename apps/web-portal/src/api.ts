@@ -19,7 +19,7 @@ export type RefundChannelStatus =
   | "sandbox_ledger_only"
   | "partially_refunded"
   | (string & {});
-export type TemplateVisibility = "free_public" | "designated_paid";
+export type TemplateVisibility = "free_public" | "designated_paid" | "org";
 export type TemplateReviewAction = "approve" | "reject" | "suspend";
 
 export const TEMPLATE_PACKAGE_MAX_MIB = 64;
@@ -319,6 +319,68 @@ export interface PortalSharedProject {
   created_at: string;
   my_role: string;
   member_count?: number;
+  org_id?: string | null;
+}
+
+export interface PortalOrgItem {
+  org_id: string;
+  slug: string;
+  name: string;
+  owner_user_id: string;
+  my_role: string;
+  created_at: string;
+  member_count: number;
+}
+
+export interface PortalOrgMember {
+  user_id: string;
+  email?: string;
+  role: string;
+  joined_at?: string;
+}
+
+export interface PortalOrgInvitation {
+  invitation_id: string;
+  org_id: string;
+  org_name: string;
+  inviter_user_id: string;
+  inviter_email?: string;
+  role: string;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface PortalOrgSkill {
+  skill_id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  version: string;
+  package_sha256: string;
+  signature_b64?: string;
+  publisher_user_id?: string;
+  created_at?: string;
+}
+
+export interface PortalOrgEnvBinding {
+  binding_id: string;
+  name: string;
+  env_type: string;
+  connection_hint?: string;
+  keyring_key_names?: string[];
+  created_by?: string;
+  created_at?: string;
+}
+
+export interface PortalOrgRemoteTarget {
+  target_id: string;
+  name: string;
+  host_hint?: string;
+  broker_endpoint?: string;
+  notes?: string;
+  created_by?: string;
+  created_at?: string;
 }
 
 export interface SharedProjectMemberItem {
@@ -438,6 +500,7 @@ export interface UploadBinaryTemplateParams {
   tags?: string[] | string;
   license?: string;
   upstream_url?: string;
+  org_id?: string;
   validationBundle?: Record<string, unknown>;
   data: File | ArrayBuffer | Uint8Array;
 }
@@ -899,6 +962,9 @@ function buildTemplateMetadataHeaders(
   };
   if (params.visibility?.trim()) {
     headers["X-Template-Visibility"] = encodeHeaderValue(params.visibility);
+  }
+  if (params.org_id?.trim()) {
+    headers["X-Template-Org-Id"] = encodeHeaderValue(params.org_id);
   }
   if (params.primary_category?.trim()) {
     headers["X-Template-Primary-Category"] = encodeHeaderValue(params.primary_category);

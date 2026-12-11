@@ -4,6 +4,7 @@ pub mod admin;
 pub mod auth;
 pub mod billing;
 pub mod collab;
+pub mod orgs;
 pub mod db;
 pub mod payment_providers;
 pub mod pg_store;
@@ -1167,7 +1168,60 @@ pub fn build_router(state: CloudState) -> Router {
             "/v1/admin/registry/reload",
             post(registry_dist::admin_reload_registry),
         )
-        // Shared Projects (100 x 5), Invitations, Leave, Transfer, Rendezvous & Relay Tickets
+        // Organizations ($0 container; seat-gated), invites, skills, env, staging, p2p expose
+        .route(
+            "/v1/organizations",
+            get(orgs::list_organizations).post(orgs::create_organization),
+        )
+        .route(
+            "/v1/organizations/invitations",
+            get(orgs::list_my_org_invitations),
+        )
+        .route(
+            "/v1/organizations/invitations/accept",
+            post(orgs::accept_org_invitation),
+        )
+        .route(
+            "/v1/organizations/invitations/{invitation_id}/decline",
+            post(orgs::decline_org_invitation),
+        )
+        .route(
+            "/v1/organizations/{id}/members",
+            get(orgs::list_org_members),
+        )
+        .route(
+            "/v1/organizations/{id}/invitations",
+            post(orgs::create_org_invitation),
+        )
+        .route(
+            "/v1/organizations/{id}/leave",
+            post(orgs::leave_organization),
+        )
+        .route(
+            "/v1/organizations/{id}/skills",
+            get(orgs::list_org_skills).post(orgs::publish_org_skill),
+        )
+        .route(
+            "/v1/organizations/{id}/skills/{skill_id}/download",
+            get(orgs::download_org_skill),
+        )
+        .route(
+            "/v1/organizations/{id}/env-bindings",
+            get(orgs::list_env_bindings).post(orgs::create_env_binding),
+        )
+        .route(
+            "/v1/organizations/{id}/remote-targets",
+            get(orgs::list_remote_targets).post(orgs::create_remote_target),
+        )
+        .route(
+            "/v1/organizations/{id}/p2p-expose",
+            post(orgs::create_p2p_expose_ticket),
+        )
+        .route(
+            "/v1/organizations/{id}/p2p-expose/{ticket_id}",
+            delete(orgs::revoke_p2p_expose_ticket),
+        )
+        // Shared Projects (org-scoped preferred), Invitations, Leave, Transfer, Rendezvous & Relay Tickets
         .route(
             "/v1/shared-projects",
             get(collab::list_shared_projects).post(collab::create_shared_project),
@@ -19998,6 +20052,414 @@ mod tests {
         assert_eq!(
             reloaded_snap.summaries["mirrors.json"].source,
             "bundle_dir"
+        );
+
+        handle.abort();
+    }
+
+    /// Org seat commercial path: create org → invite seat holder → shared project /
+    /// skill / env / staging / p2p expose; unpaid users cannot create orgs.
+    #[tokio::test]
+    async fn org_seat_container_shared_skill_env_staging_and_p2p_expose() {
+        let (_dir, _state, base, handle) = spawn_cloud("org-seat").await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let (_owner_uid, owner_tok) =
+            register_and_pay(&client, &base, "org-owner@example.com", true).await;
+        let (_member_uid, member_tok) =
+            register_and_pay(&client, &base, "org-member@example.com", true).await;
+        let (_outsider_uid, outsider_tok) =
+            register_and_pay(&client, &base, "org-outsider@example.com", true).await;
+        let (_free_uid, free_tok) =
+            register_and_pay(&client, &base, "org-free@example.com", false).await;
+
+        // Unpaid account cannot create an organization.
+        let unpaid = client
+            .post(format!("{base}/v1/organizations"))
+            .bearer_auth(&free_tok)
+            .json(&serde_json::json!({ "name": "Free Corp" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unpaid.status(), StatusCode::FORBIDDEN);
+
+        // Owner creates org ($0 container).
+        let created: serde_json::Value = client
+            .post(format!("{base}/v1/organizations"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "name": "Acme Studio", "slug": "acme-studio" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["my_role"], "owner");
+        let org_id = created["org_id"].as_str().unwrap().to_string();
+        assert!(org_id.starts_with("org_"));
+
+        let listed: serde_json::Value = client
+            .get(format!("{base}/v1/organizations"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(listed["organizations"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["organizations"][0]["org_id"], org_id);
+        assert_eq!(listed["organizations"][0]["member_count"], 1);
+
+        // Invite paid seat holder; unpaid invite soft-acks without leaking status.
+        let soft: serde_json::Value = client
+            .post(format!("{base}/v1/organizations/{org_id}/invitations"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "email_or_id": "org-free@example.com", "role": "member" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(soft["ok"], true);
+        assert_eq!(soft["created"], false);
+
+        let inv: serde_json::Value = client
+            .post(format!("{base}/v1/organizations/{org_id}/invitations"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "email_or_id": "org-member@example.com",
+                "role": "member"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inv["ok"], true);
+        assert_eq!(inv["created"], true);
+        let invitation_id = inv["invitation_id"].as_str().unwrap().to_string();
+
+        let inbox: serde_json::Value = client
+            .get(format!("{base}/v1/organizations/invitations"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(inbox["invitations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["invitation_id"] == invitation_id));
+
+        let accepted: serde_json::Value = client
+            .post(format!("{base}/v1/organizations/invitations/accept"))
+            .bearer_auth(&member_tok)
+            .json(&serde_json::json!({ "invitation_id": invitation_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(accepted["org_id"], org_id);
+        assert_eq!(accepted["role"], "member");
+
+        let members: serde_json::Value = client
+            .get(format!("{base}/v1/organizations/{org_id}/members"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(members["members"].as_array().unwrap().len(), 2);
+
+        // Shared project belongs to org.
+        let sp: serde_json::Value = client
+            .post(format!("{base}/v1/shared-projects"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({ "name": "Acme Collab", "org_id": org_id }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sp["ok"], true);
+        assert_eq!(sp["org_id"], org_id);
+        let sp_id = sp["shared_project_id"].as_str().unwrap().to_string();
+
+        let projects: serde_json::Value = client
+            .get(format!("{base}/v1/shared-projects"))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let found = projects["shared_projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["shared_project_id"] == sp_id)
+            .expect("org shared project listed");
+        assert_eq!(found["org_id"], org_id);
+
+        // Org skill distribute-only: publish + catalog + download.
+        let skill_body = b"# SKILL.md\n\norg helper\n";
+        let skill_b64 = B64.encode(skill_body);
+        let skill_pub: serde_json::Value = client
+            .post(format!("{base}/v1/organizations/{org_id}/skills"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "team-helper",
+                "name": "Team Helper",
+                "version": "1.0.0",
+                "package_b64": skill_b64,
+                "description": "distribute only"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(skill_pub["ok"], true);
+        let skill_id = skill_pub["skill_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            skill_pub["package_sha256"].as_str().unwrap().len(),
+            64
+        );
+
+        let catalog: serde_json::Value = client
+            .get(format!("{base}/v1/organizations/{org_id}/skills"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(catalog["skills"].as_array().unwrap().len(), 1);
+        assert_eq!(catalog["skills"][0]["skill_id"], skill_id);
+
+        let dl = client
+            .get(format!(
+                "{base}/v1/organizations/{org_id}/skills/{skill_id}/download"
+            ))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), StatusCode::OK);
+        let dl_bytes = dl.bytes().await.unwrap();
+        assert_eq!(dl_bytes.as_ref(), skill_body.as_slice());
+
+        // Phase 2 env binding.
+        let env_binding: serde_json::Value = client
+            .post(format!("{base}/v1/organizations/{org_id}/env-bindings"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "name": "shared-postgres",
+                "env_type": "postgres",
+                "connection_hint": "members fill Keyring locally",
+                "keyring_key_names": ["DATABASE_URL", "PGPASSWORD"]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(env_binding["ok"], true);
+
+        let env_list: serde_json::Value = client
+            .get(format!("{base}/v1/organizations/{org_id}/env-bindings"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(env_list["env_bindings"].as_array().unwrap().len(), 1);
+        assert_eq!(env_list["env_bindings"][0]["name"], "shared-postgres");
+        assert_eq!(
+            env_list["env_bindings"][0]["keyring_key_names"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Phase 3 staging target + p2p expose ticket.
+        let target: serde_json::Value = client
+            .post(format!("{base}/v1/organizations/{org_id}/remote-targets"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "name": "staging-lab",
+                "broker_endpoint": "https://broker.example.test",
+                "notes": "Secret-Broker staging"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(target["ok"], true);
+
+        let targets: serde_json::Value = client
+            .get(format!("{base}/v1/organizations/{org_id}/remote-targets"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(targets["remote_targets"].as_array().unwrap().len(), 1);
+
+        // Member is not yet on the shared project → expose should fail.
+        let expose_forbidden = client
+            .post(format!("{base}/v1/organizations/{org_id}/p2p-expose"))
+            .bearer_auth(&member_tok)
+            .json(&serde_json::json!({
+                "shared_project_id": sp_id,
+                "service_name": "web",
+                "expires_in_hours": 2
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expose_forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Owner (project member) can mint a temporary expose ticket.
+        let expose_resp = client
+            .post(format!("{base}/v1/organizations/{org_id}/p2p-expose"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "shared_project_id": sp_id,
+                "service_name": "web",
+                "expires_in_hours": 2
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(expose_resp.status(), StatusCode::CREATED);
+        let expose: serde_json::Value = expose_resp.json().await.unwrap();
+        assert_eq!(expose["ok"], true);
+        assert_eq!(expose["shared_project_id"], sp_id);
+        assert_eq!(expose["service_name"], "web");
+        let ticket_id = expose["expose_ticket_id"].as_str().unwrap().to_string();
+        assert!(ticket_id.starts_with("opex_"));
+
+        let revoke: serde_json::Value = client
+            .delete(format!(
+                "{base}/v1/organizations/{org_id}/p2p-expose/{ticket_id}"
+            ))
+            .bearer_auth(&owner_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(revoke["revoked"], true);
+
+        // visibility=org template: member can see/acquire; paid non-member cannot.
+        let pkg_bytes = make_spec_tplpkg("web", vec![]);
+        let tpl_pub: serde_json::Value = client
+            .post(format!("{base}/v1/templates"))
+            .bearer_auth(&owner_tok)
+            .json(&serde_json::json!({
+                "slug": "org-web-starter",
+                "name": "Org Web Starter",
+                "profile": "web",
+                "visibility": "org",
+                "org_id": org_id,
+                "version": "1.0.0",
+                "tplpkg_b64": B64.encode(&pkg_bytes)
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            tpl_pub["template_id"].as_str().is_some(),
+            "org template publish failed: {tpl_pub}"
+        );
+        let tpl_id = tpl_pub["template_id"].as_str().unwrap().to_string();
+
+        let member_list: serde_json::Value = client
+            .get(format!("{base}/v1/templates?visibility=org"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            member_list["templates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["id"] == tpl_id),
+            "org member should see visibility=org template"
+        );
+
+        let outsider_list: serde_json::Value = client
+            .get(format!("{base}/v1/templates?visibility=org"))
+            .bearer_auth(&outsider_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            outsider_list["templates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["id"] != tpl_id),
+            "paid non-member must not list org template"
+        );
+
+        let outsider_acq = client
+            .post(format!("{base}/v1/templates/{tpl_id}/acquire"))
+            .bearer_auth(&outsider_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            outsider_acq.status(),
+            StatusCode::FORBIDDEN,
+            "paid non-member must not acquire org template"
+        );
+
+        let member_acq = client
+            .post(format!("{base}/v1/templates/{tpl_id}/acquire"))
+            .bearer_auth(&member_tok)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            member_acq.status().is_success(),
+            "org member acquire failed: {}",
+            member_acq.status()
         );
 
         handle.abort();

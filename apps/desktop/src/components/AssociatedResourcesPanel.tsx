@@ -274,8 +274,94 @@ export default function AssociatedResourcesPanel({
           <p className="pt-1 text-[11px] leading-relaxed text-ink-400">
             {t("assocResWorkbenchNote")}
           </p>
+
+          <OrgEnvAttachBlock projectDir={projectDir} />
         </div>
       </Panel>
+    </div>
+  );
+}
+
+/** Phase 2: attach org env key names → remind Keyring + run p2p.env_check. */
+function OrgEnvAttachBlock({ projectDir }: { projectDir: string }) {
+  const { t } = useI18n();
+  const [orgId, setOrgId] = useState("");
+  const [keyNames, setKeyNames] = useState("DATABASE_URL,PGPASSWORD");
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      setOrgId(window.localStorage.getItem("wpmmcc.current_org_id")?.trim() ?? "");
+    } catch {
+      setOrgId("");
+    }
+  }, []);
+
+  const attachAndCheck = async () => {
+    const dir = projectDir.trim();
+    const keys = keyNames
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!dir) {
+      setNotice(t("orgEnvNeedProject"));
+      return;
+    }
+    if (!orgId.trim()) {
+      setNotice(t("orgEnvSuggestOrgId"));
+    }
+    setNotice(
+      t("orgEnvRecorded", {
+        org: orgId || "n/a",
+        keys: keys.join(", ") || "—",
+      }),
+    );
+    try {
+      const env = await dispatch(dir, { command: "p2p_env_check" });
+      if (!env.ok) {
+        setNotice((prev) => `${prev ?? ""} env_check: ${env.error?.message ?? "failed"}`);
+        return;
+      }
+      const data = env.data as { missing_keys?: string[]; ok?: boolean } | null;
+      const missing = data?.missing_keys ?? [];
+      setNotice(
+        (prev) =>
+          `${prev ?? ""} | p2p.env_check: ${
+            missing.length
+              ? t("orgEnvMissing", { keys: missing.join(", ") })
+              : t("orgEnvKeysOk")
+          }`,
+      );
+    } catch (e) {
+      setNotice((prev) => `${prev ?? ""} | ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  return (
+    <div
+      className="mt-3 space-y-2 rounded-lg border border-dashed border-ink-200 p-2.5"
+      data-testid="org-env-attach"
+    >
+      <p className="text-[11px] font-semibold text-ink-700">{t("orgEnvTitle")}</p>
+      <p className="text-[11px] text-ink-500">{t("orgEnvDesc")}</p>
+      <div className="flex flex-wrap gap-2">
+        <input
+          value={orgId}
+          onChange={(e) => setOrgId(e.target.value)}
+          placeholder="org_id"
+          className="w-36 rounded border border-ink-200 px-2 py-1 font-mono text-[11px]"
+        />
+        <input
+          value={keyNames}
+          onChange={(e) => setKeyNames(e.target.value)}
+          placeholder={t("orgEnvKeysPlaceholder")}
+          className="min-w-[12rem] flex-1 rounded border border-ink-200 px-2 py-1 text-[11px]"
+        />
+        <Button size="sm" variant="ghost" onClick={() => void attachAndCheck()}>
+          {t("orgEnvAttachBtn")}
+        </Button>
+      </div>
+      {notice && <p className="text-[11px] text-ink-600">{notice}</p>}
     </div>
   );
 }

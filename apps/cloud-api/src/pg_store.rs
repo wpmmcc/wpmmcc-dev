@@ -78,6 +78,7 @@ pub const PG_MIGRATION_0018: &str =
     include_str!("../migrations/0018_pub09_cdn_download_nonces.sql");
 pub const PG_MIGRATION_0019: &str =
     include_str!("../migrations/0019_disable_template_invite_code.sql");
+pub const PG_MIGRATION_0020: &str = include_str!("../migrations/0020_organizations.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -99,6 +100,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0017", PG_MIGRATION_0017),
     ("0018", PG_MIGRATION_0018),
     ("0019", PG_MIGRATION_0019),
+    ("0020", PG_MIGRATION_0020),
 ];
 
 const TEMPLATE_VERSION_EXISTS_SQL: &str =
@@ -2908,8 +2910,8 @@ impl PgMirrorStore {
             }
         }
         sqlx::query(
-            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19, $20::timestamptz)",
+            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, org_id, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19, $20, $21::timestamptz)",
         )
         .bind(rec.tpl_id)
         .bind(rec.owner_user_id)
@@ -2930,6 +2932,7 @@ impl PgMirrorStore {
         .bind(rec.tags_json)
         .bind(rec.license)
         .bind(rec.upstream_url)
+        .bind(rec.org_id)
         .bind(rec.created_at)
         .execute(&mut *tx)
         .await
@@ -4103,7 +4106,7 @@ impl PgMirrorStore {
         let rows = sqlx::query(
             "SELECT sp.id, sp.owner_user_id, sp.name,
                     to_char(sp.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    spm.role, sp.key_epoch::BIGINT
+                    spm.role, sp.key_epoch::BIGINT, sp.org_id
              FROM shared_projects sp
              JOIN shared_project_members spm ON spm.shared_project_id = sp.id
              WHERE spm.user_id = $1
@@ -4122,7 +4125,8 @@ impl PgMirrorStore {
                 "name": r.try_get::<String, _>(2).map_err(map_row_err)?,
                 "created_at": r.try_get::<String, _>(3).map_err(map_row_err)?,
                 "my_role": r.try_get::<String, _>(4).map_err(map_row_err)?,
-                "key_epoch": r.try_get::<i64, _>(5).map_err(map_row_err)?
+                "key_epoch": r.try_get::<i64, _>(5).map_err(map_row_err)?,
+                "org_id": r.try_get::<Option<String>, _>(6).map_err(map_row_err)?
             }));
         }
         Ok(projects)
@@ -7025,6 +7029,764 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("开启 PostgreSQL 事务失败", e))
     }
+
+    // =========================================================================
+    // Organizations (seat-gated; $0 org container)
+    // =========================================================================
+
+    pub async fn create_organization(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        slug: &str,
+        name: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "创建或加入组织需要有效付费席位（$15/年/人）".to_string(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO organizations (id, slug, name, owner_user_id, created_at)
+             VALUES ($1, $2, $3, $4, $5::timestamptz)",
+        )
+        .bind(org_id)
+        .bind(slug)
+        .bind(name)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_unique_or_internal("创建组织失败", "组织 slug 已存在", e))?;
+        sqlx::query(
+            "INSERT INTO org_members (org_id, user_id, role, joined_at)
+             VALUES ($1, $2, 'owner', $3::timestamptz)",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入组织所有者失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交创建组织事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_organizations(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::orgs::OrgItem>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT o.id, o.slug, o.name, o.owner_user_id, om.role,
+                    to_char(o.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    (SELECT COUNT(*)::BIGINT FROM org_members m WHERE m.org_id = o.id)
+             FROM organizations o
+             JOIN org_members om ON om.org_id = o.id
+             WHERE om.user_id = $1
+             ORDER BY o.created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织列表失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(crate::orgs::OrgItem {
+                org_id: r.try_get(0).map_err(map_row_err)?,
+                slug: r.try_get(1).map_err(map_row_err)?,
+                name: r.try_get(2).map_err(map_row_err)?,
+                owner_user_id: r.try_get(3).map_err(map_row_err)?,
+                my_role: r.try_get(4).map_err(map_row_err)?,
+                created_at: r.try_get(5).map_err(map_row_err)?,
+                member_count: r.try_get(6).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_org_members(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let rows = sqlx::query(
+            "SELECT om.user_id, u.email, om.role,
+                    to_char(om.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_members om
+             JOIN users u ON u.id = om.user_id
+             WHERE om.org_id = $1 AND u.status = 'active'
+             ORDER BY CASE om.role
+               WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
+               u.email ASC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织成员失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "user_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "email": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "role": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "joined_at": r.try_get::<String, _>(3).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn ensure_org_member(&self, user_id: &str, org_id: &str) -> Result<String, CloudError> {
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验组织成员失败", e))?;
+        role.ok_or_else(|| CloudError::ForbiddenQuota("您不是该组织成员".to_string()))
+    }
+
+    async fn ensure_org_admin(&self, user_id: &str, org_id: &str) -> Result<String, CloudError> {
+        let role = self.ensure_org_member(user_id, org_id).await?;
+        if !matches!(role.as_str(), "owner" | "admin") {
+            return Err(CloudError::ForbiddenQuota(
+                "需要组织 owner 或 admin 权限".to_string(),
+            ));
+        }
+        Ok(role)
+    }
+
+    pub async fn create_org_invitation(
+        &self,
+        inviter_user_id: &str,
+        org_id: &str,
+        target: &str,
+        role: &str,
+        inv_id: &str,
+        token_hash: &str,
+        expires_at: &str,
+        created_at: &str,
+    ) -> Result<OrgInviteCreateResult, CloudError> {
+        if !self.is_active_paid_member(inviter_user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "创建或加入组织需要有效付费席位（$15/年/人）".to_string(),
+            ));
+        }
+        self.ensure_org_admin(inviter_user_id, org_id).await?;
+        let soft = "若该邮箱已注册并持有有效席位，将收到组织邀请".to_string();
+        let row = sqlx::query(
+            "SELECT id, email, status FROM users WHERE id = $1 OR lower(email) = lower($1)",
+        )
+        .bind(target)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查找邀请对象失败", e))?;
+        let Some(r) = row else {
+            return Ok(OrgInviteCreateResult {
+                created: false,
+                message: soft,
+            });
+        };
+        let invitee_id: String = r.try_get(0).map_err(map_row_err)?;
+        let invitee_email: String = r.try_get(1).map_err(map_row_err)?;
+        let status: String = r.try_get(2).map_err(map_row_err)?;
+        if status != "active" || !self.is_active_paid_member(&invitee_id).await? {
+            return Ok(OrgInviteCreateResult {
+                created: false,
+                message: soft,
+            });
+        }
+        let already: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(&invitee_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("检查组织成员失败", e))?;
+        if already.is_some() {
+            return Err(CloudError::BadRequest("对方已是组织成员".to_string()));
+        }
+        sqlx::query(
+            "INSERT INTO org_invitations
+             (id, org_id, inviter_user_id, invitee_user_id, invitee_email, role, token_hash, status, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8::timestamptz, $9::timestamptz)",
+        )
+        .bind(inv_id)
+        .bind(org_id)
+        .bind(inviter_user_id)
+        .bind(&invitee_id)
+        .bind(&invitee_email)
+        .bind(role)
+        .bind(token_hash)
+        .bind(expires_at)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("写入组织邀请失败", e))?;
+        Ok(OrgInviteCreateResult {
+            created: true,
+            message: format!("已向 {invitee_email} 发送邀请"),
+        })
+    }
+
+    pub async fn list_my_org_invitations(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT i.id, i.org_id, o.name, i.inviter_user_id, u.email, i.role, i.status,
+                    to_char(i.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(i.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_invitations i
+             JOIN organizations o ON o.id = i.org_id
+             JOIN users u ON u.id = i.inviter_user_id
+             WHERE i.invitee_user_id = $1 AND i.status = 'pending' AND i.expires_at > NOW()
+             ORDER BY i.created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织邀请失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "invitation_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "org_id": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "org_name": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "inviter_user_id": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "inviter_email": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "role": r.try_get::<String, _>(5).map_err(map_row_err)?,
+                "status": r.try_get::<String, _>(6).map_err(map_row_err)?,
+                "expires_at": r.try_get::<String, _>(7).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(8).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn accept_org_invitation(
+        &self,
+        user_id: &str,
+        invitation_id: Option<&str>,
+        invite_token: Option<&str>,
+        now_str: &str,
+    ) -> Result<OrgAcceptResult, CloudError> {
+        if !self.is_active_paid_member(user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "创建或加入组织需要有效付费席位（$15/年/人）".to_string(),
+            ));
+        }
+        let row = if let Some(token) = invite_token {
+            let th = crate::storage::sha256_hex(token.as_bytes());
+            sqlx::query(
+                "SELECT id, org_id, invitee_user_id, role FROM org_invitations
+                 WHERE token_hash = $1 AND status = 'pending' AND expires_at > NOW()",
+            )
+            .bind(th)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按 token 查找组织邀请失败", e))?
+        } else if let Some(id) = invitation_id {
+            sqlx::query(
+                "SELECT id, org_id, invitee_user_id, role FROM org_invitations
+                 WHERE id = $1 AND status = 'pending' AND expires_at > NOW()",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按 id 查找组织邀请失败", e))?
+        } else {
+            return Err(CloudError::BadRequest(
+                "需要 invitation_id 或 invite_token".to_string(),
+            ));
+        };
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("邀请不存在或已失效".to_string()));
+        };
+        let inv_id: String = r.try_get(0).map_err(map_row_err)?;
+        let org_id: String = r.try_get(1).map_err(map_row_err)?;
+        let invitee: String = r.try_get(2).map_err(map_row_err)?;
+        let role: String = r.try_get(3).map_err(map_row_err)?;
+        if invitee != user_id {
+            return Err(CloudError::ForbiddenQuota(
+                "只能接受发给自己的邀请".to_string(),
+            ));
+        }
+        let mut tx = self.begin_tx().await?;
+        sqlx::query(
+            "UPDATE org_invitations SET status = 'accepted', responded_at = $1::timestamptz WHERE id = $2",
+        )
+        .bind(now_str)
+        .bind(&inv_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("接受组织邀请失败", e))?;
+        sqlx::query(
+            "INSERT INTO org_members (org_id, user_id, role, joined_at)
+             VALUES ($1, $2, $3, $4::timestamptz)
+             ON CONFLICT (org_id, user_id) DO NOTHING",
+        )
+        .bind(&org_id)
+        .bind(user_id)
+        .bind(&role)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("加入组织失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交接受组织邀请失败", e))?;
+        Ok(OrgAcceptResult {
+            invitation_id: inv_id,
+            org_id,
+            role,
+        })
+    }
+
+    pub async fn decline_org_invitation(
+        &self,
+        user_id: &str,
+        invitation_id: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let invitee: Option<String> = sqlx::query_scalar(
+            "SELECT invitee_user_id FROM org_invitations WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(invitation_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查找组织邀请失败", e))?;
+        let Some(invitee) = invitee else {
+            return Err(CloudError::NotFound("邀请不存在或已处理".to_string()));
+        };
+        if invitee != user_id {
+            return Err(CloudError::ForbiddenQuota(
+                "只能拒绝发给自己的邀请".to_string(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE org_invitations SET status = 'declined', responded_at = $1::timestamptz WHERE id = $2",
+        )
+        .bind(now_str)
+        .bind(invitation_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("拒绝组织邀请失败", e))?;
+        Ok(())
+    }
+
+    pub async fn leave_organization(&self, user_id: &str, org_id: &str) -> Result<(), CloudError> {
+        let role = self.ensure_org_member(user_id, org_id).await?;
+        if role == "owner" {
+            return Err(CloudError::BadRequest(
+                "owner 不能直接离开，请先转让组织所有权".to_string(),
+            ));
+        }
+        sqlx::query("DELETE FROM org_members WHERE org_id = $1 AND user_id = $2")
+            .bind(org_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("离开组织失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_org_skills(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let rows = sqlx::query(
+            "SELECT id, slug, name, description, version, package_sha256, signature_b64, publisher_user_id,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_skills WHERE org_id = $1 AND status = 'active'
+             ORDER BY created_at DESC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织 Skill 失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "skill_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "slug": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "description": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "version": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "package_sha256": r.try_get::<String, _>(5).map_err(map_row_err)?,
+                "signature_b64": r.try_get::<String, _>(6).map_err(map_row_err)?,
+                "publisher_user_id": r.try_get::<String, _>(7).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(8).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn publish_org_skill(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        skill_id: &str,
+        slug: &str,
+        name: &str,
+        description: &str,
+        version: &str,
+        sha: &str,
+        signature_b64: &str,
+        rel_path: &str,
+        now_str: &str,
+        raw: &[u8],
+    ) -> Result<(), CloudError> {
+        self.ensure_org_admin(user_id, org_id).await?;
+        // Persist bytes beside DB metadata via local path convention; object store can wrap later.
+        let abs = std::env::temp_dir()
+            .join("wpmmcc-org-skills")
+            .join(org_id)
+            .join(format!("{skill_id}.skillpkg"));
+        if let Some(parent) = abs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&abs, raw)?;
+        let path = abs.to_string_lossy().to_string();
+        let _ = rel_path;
+        sqlx::query(
+            "INSERT INTO org_skills
+             (id, org_id, slug, name, description, version, package_sha256, signature_b64, file_path, publisher_user_id, status, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11::timestamptz)",
+        )
+        .bind(skill_id)
+        .bind(org_id)
+        .bind(slug)
+        .bind(name)
+        .bind(description)
+        .bind(version)
+        .bind(sha)
+        .bind(signature_b64)
+        .bind(path)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("发布组织 Skill 失败", e))?;
+        Ok(())
+    }
+
+    pub async fn download_org_skill(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        skill_id: &str,
+    ) -> Result<(Vec<u8>, String), CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let row = sqlx::query(
+            "SELECT file_path, package_sha256 FROM org_skills
+             WHERE id = $1 AND org_id = $2 AND status = 'active'",
+        )
+        .bind(skill_id)
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织 Skill 失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("组织 Skill 不存在".to_string()));
+        };
+        let path: String = r.try_get(0).map_err(map_row_err)?;
+        let sha: String = r.try_get(1).map_err(map_row_err)?;
+        let bytes = std::fs::read(&path)
+            .map_err(|e| CloudError::Internal(format!("读取 Skill 包失败: {e}")))?;
+        Ok((bytes, sha))
+    }
+
+    pub async fn list_org_env_bindings(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let rows = sqlx::query(
+            "SELECT id, name, env_type, connection_hint, keyring_key_names_json, created_by,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_env_bindings WHERE org_id = $1 ORDER BY name ASC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织环境绑定失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let keys_json: String = r.try_get(4).map_err(map_row_err)?;
+            let keys: serde_json::Value =
+                serde_json::from_str(&keys_json).unwrap_or_else(|_| serde_json::json!([]));
+            out.push(serde_json::json!({
+                "binding_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "env_type": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "connection_hint": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "keyring_key_names": keys,
+                "created_by": r.try_get::<String, _>(5).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(6).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn create_org_env_binding(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        id: &str,
+        name: &str,
+        env_type: &str,
+        connection_hint: &str,
+        keys_json: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        self.ensure_org_admin(user_id, org_id).await?;
+        sqlx::query(
+            "INSERT INTO org_env_bindings
+             (id, org_id, name, env_type, connection_hint, keyring_key_names_json, created_by, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)",
+        )
+        .bind(id)
+        .bind(org_id)
+        .bind(name)
+        .bind(env_type)
+        .bind(connection_hint)
+        .bind(keys_json)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建组织环境绑定失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_org_remote_targets(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let rows = sqlx::query(
+            "SELECT id, name, host_hint, broker_endpoint, notes, created_by,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_remote_targets WHERE org_id = $1 ORDER BY name ASC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织 Staging 目标失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "target_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "host_hint": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "broker_endpoint": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "notes": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "created_by": r.try_get::<String, _>(5).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(6).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn create_org_remote_target(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        id: &str,
+        name: &str,
+        host_hint: &str,
+        broker_endpoint: &str,
+        notes: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        self.ensure_org_admin(user_id, org_id).await?;
+        sqlx::query(
+            "INSERT INTO org_remote_targets
+             (id, org_id, name, host_hint, broker_endpoint, notes, created_by, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)",
+        )
+        .bind(id)
+        .bind(org_id)
+        .bind(name)
+        .bind(host_hint)
+        .bind(broker_endpoint)
+        .bind(notes)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建组织 Staging 目标失败", e))?;
+        Ok(())
+    }
+
+    pub async fn create_org_p2p_expose(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        shared_project_id: &str,
+        service_name: &str,
+        id: &str,
+        expires_at: &str,
+        created_at: &str,
+    ) -> Result<(), CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let belongs: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM shared_projects WHERE id = $1 AND org_id = $2",
+        )
+        .bind(shared_project_id)
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验共享项目归属失败", e))?;
+        if belongs.is_none() {
+            return Err(CloudError::BadRequest(
+                "共享项目不属于该组织".to_string(),
+            ));
+        }
+        let is_member: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2",
+        )
+        .bind(shared_project_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验共享项目成员失败", e))?;
+        if is_member.is_none() {
+            return Err(CloudError::ForbiddenQuota(
+                "须为共享项目成员才能暴露服务".to_string(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO org_p2p_expose_tickets
+             (id, org_id, shared_project_id, service_name, created_by, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz)",
+        )
+        .bind(id)
+        .bind(org_id)
+        .bind(shared_project_id)
+        .bind(service_name)
+        .bind(user_id)
+        .bind(expires_at)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建 P2P 暴露票据失败", e))?;
+        Ok(())
+    }
+
+    pub async fn revoke_org_p2p_expose(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        ticket_id: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        self.ensure_org_admin(user_id, org_id).await?;
+        let n = sqlx::query(
+            "UPDATE org_p2p_expose_tickets SET revoked_at = $1::timestamptz
+             WHERE id = $2 AND org_id = $3 AND revoked_at IS NULL",
+        )
+        .bind(now_str)
+        .bind(ticket_id)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("撤销 P2P 暴露票据失败", e))?;
+        if n.rows_affected() == 0 {
+            return Err(CloudError::NotFound("暴露票据不存在或已撤销".to_string()));
+        }
+        Ok(())
+    }
+
+    pub async fn create_shared_project_in_org(
+        &self,
+        user_id: &str,
+        proj_id: &str,
+        name: &str,
+        org_id: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "共享项目协同为付费席位权益".to_string(),
+            ));
+        }
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("校验组织成员失败", e))?;
+        if role.is_none() {
+            return Err(CloudError::ForbiddenQuota(
+                "您不是该组织成员".to_string(),
+            ));
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM shared_projects WHERE org_id = $1",
+        )
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计组织共享项目失败", e))?;
+        if count >= crate::db::MAX_SHARED_PROJECTS_PER_ORG {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "组织共享项目已达上限 {}",
+                crate::db::MAX_SHARED_PROJECTS_PER_ORG
+            )));
+        }
+        sqlx::query(
+            "INSERT INTO shared_projects (id, owner_user_id, name, org_id, created_at)
+             VALUES ($1, $2, $3, $4, $5::timestamptz)",
+        )
+        .bind(proj_id)
+        .bind(user_id)
+        .bind(name)
+        .bind(org_id)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("创建组织共享项目失败", e))?;
+        sqlx::query(
+            "INSERT INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+             VALUES ($1, $2, 'owner', '', '[]', NULL)",
+        )
+        .bind(proj_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入共享项目所有者失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交组织共享项目失败", e))?;
+        Ok(())
+    }
+}
+
+pub struct OrgInviteCreateResult {
+    pub created: bool,
+    pub message: String,
+}
+
+pub struct OrgAcceptResult {
+    pub invitation_id: String,
+    pub org_id: String,
+    pub role: String,
 }
 
 fn map_pg_invitation_rows(
@@ -7351,7 +8113,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 19);
+        assert_eq!(MIGRATIONS.len(), 20);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

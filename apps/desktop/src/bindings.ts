@@ -716,7 +716,23 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	tags?: string[],
 	license?: string | null,
 	upstream_url?: string | null,
-} } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
+	org_id?: string | null,
+} } | { command: "cloud_shared_projects_list" } | { command: "cloud_org_list" } | { command: "cloud_org_create"; params: {
+	name: string,
+	slug?: string | null,
+} } | { command: "cloud_org_skill_catalog"; params: {
+	org_id: string,
+} } | { command: "cloud_org_skill_import"; params: {
+	org_id: string,
+	skill_id: string,
+	scope: string,
+	project_dir?: string | null,
+} } | { command: "cloud_org_p2p_expose"; params: {
+	org_id: string,
+	shared_project_id: string,
+	service_name: string,
+	expires_in_hours?: number | null,
+} } | { command: "p2p_net_push"; params: {
 	shared_project_id: string,
 	relay_url: string,
 	transfer_id?: string | null,
@@ -1247,7 +1263,23 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	tags: string[],
 	license: string | null,
 	upstream_url: string | null,
-} } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
+	org_id: string | null,
+} } | { command: "cloud_shared_projects_list" } | { command: "cloud_org_list" } | { command: "cloud_org_create"; params: {
+	name: string,
+	slug: string | null,
+} } | { command: "cloud_org_skill_catalog"; params: {
+	org_id: string,
+} } | { command: "cloud_org_skill_import"; params: {
+	org_id: string,
+	skill_id: string,
+	scope: string,
+	project_dir: string | null,
+} } | { command: "cloud_org_p2p_expose"; params: {
+	org_id: string,
+	shared_project_id: string,
+	service_name: string,
+	expires_in_hours: number | null,
+} } | { command: "p2p_net_push"; params: {
 	shared_project_id: string,
 	relay_url: string,
 	transfer_id: string | null,

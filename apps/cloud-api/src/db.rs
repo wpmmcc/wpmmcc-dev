@@ -25,6 +25,7 @@ pub fn next_ledger_id(prefix: &str) -> String {
 pub const ONE_TB_BYTES: i64 = 1_099_511_627_776;
 pub const MAX_PUBLISHED_TEMPLATES: i64 = 100;
 pub const MAX_SHARED_PROJECTS_PER_USER: i64 = 100;
+pub const MAX_SHARED_PROJECTS_PER_ORG: i64 = 100;
 pub const MAX_MEMBERS_PER_SHARED_PROJECT: i64 = 5;
 pub const MAX_ACTIVE_DEVICES_PER_USER: i64 = 5;
 pub const MAX_RELAY_BPS: u64 = 10_000_000;
@@ -353,6 +354,7 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             upstream_url TEXT NOT NULL DEFAULT '',
             author_delist_prior_status TEXT,
             author_delist_prior_review_status TEXT,
+            org_id TEXT,
             created_at TEXT NOT NULL,
             UNIQUE (owner_user_id, slug)
         );
@@ -389,13 +391,107 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
             created_at TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS organizations (
+            id TEXT PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
+            owner_user_id TEXT NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS org_members (
+            org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL REFERENCES users(id),
+            role TEXT NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'guest')),
+            joined_at TEXT NOT NULL,
+            PRIMARY KEY (org_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_members_user ON org_members (user_id);
+
+        CREATE TABLE IF NOT EXISTS org_invitations (
+            id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            inviter_user_id TEXT NOT NULL REFERENCES users(id),
+            invitee_user_id TEXT NOT NULL REFERENCES users(id),
+            invitee_email TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'member'
+                CHECK (role IN ('admin', 'member', 'guest')),
+            token_hash TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL
+                CHECK (status IN ('pending', 'accepted', 'declined', 'revoked', 'expired')),
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            responded_at TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_inv_org_status
+            ON org_invitations (org_id, status, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_org_inv_invitee_status
+            ON org_invitations (invitee_user_id, status, expires_at);
+
         CREATE TABLE IF NOT EXISTS shared_projects (
             id TEXT PRIMARY KEY,
             owner_user_id TEXT NOT NULL REFERENCES users(id),
             name TEXT NOT NULL,
             key_epoch INTEGER NOT NULL DEFAULT 1,
+            org_id TEXT REFERENCES organizations(id),
             created_at TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_shared_projects_org ON shared_projects (org_id);
+
+        CREATE TABLE IF NOT EXISTS org_skills (
+            id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            slug TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            version TEXT NOT NULL,
+            package_sha256 TEXT NOT NULL,
+            signature_b64 TEXT NOT NULL DEFAULT '',
+            file_path TEXT NOT NULL,
+            publisher_user_id TEXT NOT NULL REFERENCES users(id),
+            status TEXT NOT NULL DEFAULT 'active'
+                CHECK (status IN ('active', 'deleted')),
+            created_at TEXT NOT NULL,
+            UNIQUE (org_id, slug, version)
+        );
+
+        CREATE TABLE IF NOT EXISTS org_env_bindings (
+            id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            env_type TEXT NOT NULL
+                CHECK (env_type IN ('postgres', 'redis', 'http', 'other')),
+            connection_hint TEXT NOT NULL DEFAULT '',
+            keyring_key_names_json TEXT NOT NULL DEFAULT '[]',
+            created_by TEXT NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL,
+            UNIQUE (org_id, name)
+        );
+
+        CREATE TABLE IF NOT EXISTS org_remote_targets (
+            id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            host_hint TEXT NOT NULL DEFAULT '',
+            broker_endpoint TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL REFERENCES users(id),
+            created_at TEXT NOT NULL,
+            UNIQUE (org_id, name)
+        );
+
+        CREATE TABLE IF NOT EXISTS org_p2p_expose_tickets (
+            id TEXT PRIMARY KEY,
+            org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+            shared_project_id TEXT NOT NULL REFERENCES shared_projects(id) ON DELETE CASCADE,
+            service_name TEXT NOT NULL,
+            created_by TEXT NOT NULL REFERENCES users(id),
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_p2p_expose_active
+            ON org_p2p_expose_tickets (org_id, shared_project_id, expires_at);
 
         CREATE TABLE IF NOT EXISTS shared_project_members (
             shared_project_id TEXT NOT NULL REFERENCES shared_projects(id),
@@ -566,6 +662,8 @@ fn init_schema(conn: &mut Connection) -> Result<(), CloudError> {
     ensure_sqlite_invitations_allow_declined(conn)?;
 
     ensure_sqlite_column(conn, "shared_projects", "key_epoch", "INTEGER NOT NULL DEFAULT 1")?;
+    ensure_sqlite_column(conn, "shared_projects", "org_id", "TEXT")?;
+    ensure_sqlite_column(conn, "templates", "org_id", "TEXT")?;
     ensure_sqlite_column(conn, "shared_project_members", "public_key_b64", "TEXT")?;
     ensure_sqlite_column(
         conn,

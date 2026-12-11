@@ -34,11 +34,19 @@ import LegalComplianceModal, {
   LEGAL_TABS,
   type LegalTabId,
 } from "./components/LegalComplianceModal";
+import OrganizationsPanel from "./components/OrganizationsPanel";
 import SharedProjectsPanel from "./components/SharedProjectsPanel";
 import TemplateMarketPanel from "./components/TemplateMarketPanel";
 
 type TopView = "portal" | "admin";
-type PortalSection = "all" | "account" | "billing" | "templates" | "shared" | "ecosystem";
+type PortalSection =
+  | "all"
+  | "account"
+  | "billing"
+  | "organizations"
+  | "templates"
+  | "shared"
+  | "ecosystem";
 type NoticeTone = "success" | "error" | "info";
 
 interface NoticeState {
@@ -473,10 +481,11 @@ export default function App() {
                   [
                     { id: "all", label: "全部工作台" },
                     { id: "account", label: "账号与设备会话" },
-                    { id: "billing", label: "会员订阅与电子收据" },
+                    { id: "billing", label: "席位订阅与电子收据" },
+                    { id: "organizations", label: "组织容器" },
                     { id: "templates", label: "模板市场与万级 ACL" },
                     { id: "ecosystem", label: "镜像源与能力目录" },
-                    { id: "shared", label: "共享项目 100×5" },
+                    { id: "shared", label: "组织共享项目" },
                   ] as const
                 ).map((sec) => (
                   <button
@@ -521,6 +530,14 @@ export default function App() {
                 onRefreshPortal={async (): Promise<boolean | void> =>
                   refreshPortal(token, apiBase)
                 }
+                onNotify={notify}
+              />
+            )}
+
+            {(portalSection === "all" || portalSection === "organizations") && (
+              <OrganizationsPanel
+                apiBase={apiBase}
+                token={token}
                 onNotify={notify}
               />
             )}

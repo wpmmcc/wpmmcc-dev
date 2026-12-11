@@ -940,6 +940,11 @@ impl CommandBus {
                     | CommandRequest::CloudTemplateInstall { .. }
                     | CommandRequest::TemplateCloudPublish { .. }
                     | CommandRequest::CloudSharedProjectsList
+                    | CommandRequest::CloudOrgList
+                    | CommandRequest::CloudOrgCreate { .. }
+                    | CommandRequest::CloudOrgSkillCatalog { .. }
+                    | CommandRequest::CloudOrgSkillImport { .. }
+                    | CommandRequest::CloudOrgP2pExpose { .. }
                     | CommandRequest::P2pIdentity
                     | CommandRequest::P2pSyncInbox { .. }
                     | CommandRequest::HwMigrateStorage { .. }
@@ -2460,6 +2465,7 @@ impl CommandBus {
                 tags,
                 license,
                 upstream_url,
+                org_id,
             } => {
                 return match self
                     .handle_template_cloud_publish(
@@ -2478,6 +2484,7 @@ impl CommandBus {
                         tags,
                         license.as_deref(),
                         upstream_url.as_deref(),
+                        org_id.as_deref(),
                     )
                     .await
                 {
@@ -2487,6 +2494,63 @@ impl CommandBus {
             }
             CommandRequest::CloudSharedProjectsList => {
                 return match self.handle_cloud_shared_projects_list().await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+
+            CommandRequest::CloudOrgList => {
+                return match self.handle_cloud_org_list().await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudOrgCreate { name, slug } => {
+                return match self.handle_cloud_org_create(&name, slug.as_deref()).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudOrgSkillCatalog { org_id } => {
+                return match self.handle_cloud_org_skill_catalog(&org_id).await {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudOrgSkillImport {
+                org_id,
+                skill_id,
+                scope,
+                project_dir,
+            } => {
+                return match self
+                    .handle_cloud_org_skill_import(
+                        &org_id,
+                        &skill_id,
+                        &scope,
+                        project_dir.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(data) => ok_json(command_id, None, &data, vec![], started),
+                    Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
+                };
+            }
+            CommandRequest::CloudOrgP2pExpose {
+                org_id,
+                shared_project_id,
+                service_name,
+                expires_in_hours,
+            } => {
+                return match self
+                    .handle_cloud_org_p2p_expose(
+                        &org_id,
+                        &shared_project_id,
+                        &service_name,
+                        expires_in_hours.as_ref().copied(),
+                    )
+                    .await
+                {
                     Ok(data) => ok_json(command_id, None, &data, vec![], started),
                     Err(e) => CommandEnvelope::failure(command_id, None, e, meta_elapsed(started)),
                 };
@@ -4998,6 +5062,11 @@ impl CommandBus {
             | CommandRequest::CloudTemplateInstall { .. }
             | CommandRequest::TemplateCloudPublish { .. }
             | CommandRequest::CloudSharedProjectsList
+            | CommandRequest::CloudOrgList
+            | CommandRequest::CloudOrgCreate { .. }
+            | CommandRequest::CloudOrgSkillCatalog { .. }
+            | CommandRequest::CloudOrgSkillImport { .. }
+            | CommandRequest::CloudOrgP2pExpose { .. }
             | CommandRequest::P2pIdentity
             | CommandRequest::P2pSyncInbox { .. }
             | CommandRequest::HwMigrateStorage { .. }
@@ -11710,6 +11779,7 @@ impl CommandBus {
         tags: &[String],
         license: Option<&str>,
         upstream_url: Option<&str>,
+        org_id: Option<&str>,
     ) -> Result<CloudTemplatePublishReport, CommandError> {
         let base = self.resolve_cloud_api_base_url(api_base_url);
         let Some(token) = self.optional_cloud_token(&base) else {
@@ -11854,6 +11924,9 @@ impl CommandBus {
                 }
                 if let Some(up) = upstream_url.map(str::trim).filter(|s| !s.is_empty()) {
                     req = req.header("X-Template-Upstream-Url", encode_header_component(up));
+                }
+                if let Some(oid) = org_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    req = req.header("X-Template-Org-Id", encode_header_component(oid));
                 }
                 if let Some(ref b) = bundle_json_str {
                     req = req.header("X-Validation-Bundle", encode_header_component(b));
@@ -12313,6 +12386,171 @@ impl CommandBus {
         Ok(serde_json::json!({
             "shared_projects": parsed.shared_projects,
         }))
+    }
+
+    async fn handle_cloud_org_list(&self) -> Result<serde_json::Value, CommandError> {
+        let (base, token) = self.require_cloud_session()?;
+        let url = format!("{base}/v1/organizations");
+        let client = build_http_client(15)?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("获取组织列表", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(status, &body, "获取组织列表失败"));
+        }
+        resp.json()
+            .await
+            .map_err(|e| internal_err(&format!("解析组织列表失败: {e}")))
+    }
+
+    async fn handle_cloud_org_create(
+        &self,
+        name: &str,
+        slug: Option<&str>,
+    ) -> Result<serde_json::Value, CommandError> {
+        let (base, token) = self.require_cloud_session()?;
+        let url = format!("{base}/v1/organizations");
+        let client = build_http_client(15)?;
+        let mut body = serde_json::json!({ "name": name });
+        if let Some(s) = slug.map(str::trim).filter(|s| !s.is_empty()) {
+            body["slug"] = serde_json::Value::String(s.to_string());
+        }
+        let resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("创建组织", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(status, &body, "创建组织失败"));
+        }
+        resp.json()
+            .await
+            .map_err(|e| internal_err(&format!("解析创建组织响应失败: {e}")))
+    }
+
+    async fn handle_cloud_org_skill_catalog(
+        &self,
+        org_id: &str,
+    ) -> Result<serde_json::Value, CommandError> {
+        let (base, token) = self.require_cloud_session()?;
+        let clean = validate_safe_remote_id(org_id.trim(), "org_id")?;
+        let url = format!("{base}/v1/organizations/{clean}/skills");
+        let client = build_http_client(15)?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("获取组织 Skill 目录", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(status, &body, "获取组织 Skill 目录失败"));
+        }
+        resp.json()
+            .await
+            .map_err(|e| internal_err(&format!("解析组织 Skill 目录失败: {e}")))
+    }
+
+    async fn handle_cloud_org_skill_import(
+        &self,
+        org_id: &str,
+        skill_id: &str,
+        scope: &str,
+        project_dir: Option<&str>,
+    ) -> Result<serde_json::Value, CommandError> {
+        let (base, token) = self.require_cloud_session()?;
+        let clean_org = validate_safe_remote_id(org_id.trim(), "org_id")?;
+        let clean_skill = validate_safe_remote_id(skill_id.trim(), "skill_id")?;
+        let url = format!("{base}/v1/organizations/{clean_org}/skills/{clean_skill}/download");
+        let client = build_http_client(60)?;
+        let resp = client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("下载组织 Skill", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(status, &body, "下载组织 Skill 失败"));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| internal_err(&format!("读取 Skill 包失败: {e}")))?;
+        let scope = scope.trim();
+        let target = if scope == "project" {
+            let dir = project_dir
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid_params("project scope 需要 project_dir"))?;
+            PathBuf::from(dir)
+                .join(".wpmmcc")
+                .join("skills")
+                .join(format!("{clean_skill}.skillpkg"))
+        } else {
+            self.profile
+                .data_dir
+                .join("skills")
+                .join("org")
+                .join(format!("{clean_skill}.skillpkg"))
+        };
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| internal_err(&format!("创建 Skill 目录失败: {e}")))?;
+        }
+        fs::write(&target, &bytes)
+            .map_err(|e| internal_err(&format!("写入组织 Skill 失败: {e}")))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "org_id": clean_org,
+            "skill_id": clean_skill,
+            "scope": scope,
+            "target_path": target.to_string_lossy(),
+        }))
+    }
+
+    async fn handle_cloud_org_p2p_expose(
+        &self,
+        org_id: &str,
+        shared_project_id: &str,
+        service_name: &str,
+        expires_in_hours: Option<i64>,
+    ) -> Result<serde_json::Value, CommandError> {
+        let (base, token) = self.require_cloud_session()?;
+        let clean_org = validate_safe_remote_id(org_id.trim(), "org_id")?;
+        let url = format!("{base}/v1/organizations/{clean_org}/p2p-expose");
+        let client = build_http_client(15)?;
+        let body = serde_json::json!({
+            "shared_project_id": shared_project_id,
+            "service_name": service_name,
+            "expires_in_hours": expires_in_hours,
+        });
+        let resp = client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| cloud_transport_err("签发 P2P 暴露票据", &e))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_cloud_http_error(status, &body, "签发 P2P 暴露票据失败"));
+        }
+        resp.json()
+            .await
+            .map_err(|e| internal_err(&format!("解析 P2P 暴露响应失败: {e}")))
     }
 
     async fn handle_cloud_invitation_list(&self) -> Result<serde_json::Value, CommandError> {
@@ -19426,6 +19664,7 @@ mod tests {
                 tags: vec![],
                 license: None,
                 upstream_url: None,
+                org_id: None,
             },
             CommandRequest::P2pNetPull {
                 shared_project_id: "shr_1".into(),
@@ -32343,6 +32582,7 @@ compose_service = "db"
                     tags: vec!["ai".into(), "mcp".into()],
                     license: Some("Apache-2.0".into()),
                     upstream_url: None,
+                    org_id: None,
                 },
             )
             .await;
@@ -32382,6 +32622,7 @@ compose_service = "db"
                     tags: vec![],
                     license: None,
                     upstream_url: None,
+                    org_id: None,
                 },
             )
             .await;
@@ -33627,6 +33868,234 @@ compose_service = "db"
             "opt-out must omit associated_resources"
         );
 
+        let _ = fs::remove_dir_all(home);
+    }
+
+    /// Org-seat client path: CloudOrg* commands hit /v1/organizations* and
+    /// skill import writes the downloaded package onto local disk.
+    #[tokio::test]
+    async fn org_seat_cloud_org_commands_list_create_skill_and_p2p_expose() {
+        use axum::{
+            Json, Router,
+            extract::{Path as AxumPath, State},
+            http::{HeaderMap, StatusCode},
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        #[derive(Clone, Default)]
+        struct OrgMockState {
+            creates: Arc<Mutex<Vec<serde_json::Value>>>,
+            exposes: Arc<Mutex<Vec<serde_json::Value>>>,
+            skill_bytes: Arc<Vec<u8>>,
+        }
+
+        let skill_payload = b"# SKILL.md\norg helper\n".to_vec();
+        let st = OrgMockState {
+            creates: Arc::new(Mutex::new(Vec::new())),
+            exposes: Arc::new(Mutex::new(Vec::new())),
+            skill_bytes: Arc::new(skill_payload.clone()),
+        };
+
+        let app = Router::new()
+            .route(
+                "/v1/organizations",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "organizations": [{
+                            "org_id": "org_acme",
+                            "slug": "acme",
+                            "name": "Acme",
+                            "my_role": "owner",
+                            "member_count": 1
+                        }]
+                    }))
+                })
+                .post(
+                    |State(s): State<OrgMockState>, headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        assert!(auth.starts_with("Bearer "), "org create must send bearer");
+                        s.creates.lock().unwrap().push(body.clone());
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "org_id": "org_new",
+                            "slug": "new",
+                            "name": body["name"],
+                            "my_role": "owner"
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/v1/organizations/{org_id}/skills",
+                get(|AxumPath(org_id): AxumPath<String>| async move {
+                    assert_eq!(org_id, "org_acme");
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "org_id": org_id,
+                        "skills": [{
+                            "skill_id": "oskill_1",
+                            "slug": "team-helper",
+                            "name": "Team Helper",
+                            "version": "1.0.0",
+                            "package_sha256": "ab".repeat(32)
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/organizations/{org_id}/skills/{skill_id}/download",
+                get(
+                    |State(s): State<OrgMockState>,
+                     AxumPath((org_id, skill_id)): AxumPath<(String, String)>| async move {
+                        assert_eq!(org_id, "org_acme");
+                        assert_eq!(skill_id, "oskill_1");
+                        (StatusCode::OK, s.skill_bytes.as_ref().clone()).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/v1/organizations/{org_id}/p2p-expose",
+                post(
+                    |State(s): State<OrgMockState>,
+                     AxumPath(org_id): AxumPath<String>,
+                     Json(body): Json<serde_json::Value>| async move {
+                        assert_eq!(org_id, "org_acme");
+                        s.exposes.lock().unwrap().push(body.clone());
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "expose_ticket_id": "opex_test",
+                                "org_id": org_id,
+                                "shared_project_id": body["shared_project_id"],
+                                "service_name": body["service_name"],
+                                "expires_at": "2099-01-01T00:00:00Z"
+                            })),
+                        )
+                            .into_response()
+                    },
+                ),
+            )
+            .with_state(st.clone());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let home = temp_dir("org-seat-bus");
+        let bus = CommandBus::new(ProfileConfig::resolve_with_home(&home, Some("org")));
+        seed_offline_cloud_session_for_test(&bus, &api_url, "owner@org.test", "wpt_org_test");
+
+        let list = bus
+            .dispatch(&CallerContext::HumanUi, None, CommandRequest::CloudOrgList)
+            .await;
+        assert!(list.ok, "list failed: {:?}", list.error);
+        let list_data = list.data.unwrap();
+        assert_eq!(list_data["organizations"][0]["org_id"], "org_acme");
+
+        let create = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudOrgCreate {
+                    name: "New Org".into(),
+                    slug: Some("new-org".into()),
+                },
+            )
+            .await;
+        assert!(create.ok, "create failed: {:?}", create.error);
+        assert_eq!(create.data.as_ref().unwrap()["org_id"], "org_new");
+        {
+            let creates = st.creates.lock().unwrap();
+            assert_eq!(creates.len(), 1);
+            assert_eq!(creates[0]["name"], "New Org");
+            assert_eq!(creates[0]["slug"], "new-org");
+        }
+
+        let catalog = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudOrgSkillCatalog {
+                    org_id: "org_acme".into(),
+                },
+            )
+            .await;
+        assert!(catalog.ok, "catalog failed: {:?}", catalog.error);
+        assert_eq!(
+            catalog.data.as_ref().unwrap()["skills"][0]["skill_id"],
+            "oskill_1"
+        );
+
+        let bad_id = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudOrgSkillCatalog {
+                    org_id: "../evil".into(),
+                },
+            )
+            .await;
+        assert!(!bad_id.ok, "path-traversal org_id must fail");
+
+        let proj = home.join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let import = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudOrgSkillImport {
+                    org_id: "org_acme".into(),
+                    skill_id: "oskill_1".into(),
+                    scope: "project".into(),
+                    project_dir: Some(proj.to_string_lossy().to_string()),
+                },
+            )
+            .await;
+        assert!(import.ok, "import failed: {:?}", import.error);
+        let target = import.data.as_ref().unwrap()["target_path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let written = fs::read(&target).unwrap();
+        assert_eq!(written, skill_payload);
+
+        let expose = bus
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::CloudOrgP2pExpose {
+                    org_id: "org_acme".into(),
+                    shared_project_id: "shr_1".into(),
+                    service_name: "web".into(),
+                    expires_in_hours: Some(2),
+                },
+            )
+            .await;
+        assert!(expose.ok, "expose failed: {:?}", expose.error);
+        assert_eq!(
+            expose.data.as_ref().unwrap()["expose_ticket_id"],
+            "opex_test"
+        );
+        {
+            let exposes = st.exposes.lock().unwrap();
+            assert_eq!(exposes.len(), 1);
+            assert_eq!(exposes[0]["shared_project_id"], "shr_1");
+            assert_eq!(exposes[0]["service_name"], "web");
+            assert_eq!(exposes[0]["expires_in_hours"], 2);
+        }
+
+        srv_task.abort();
         let _ = fs::remove_dir_all(home);
     }
 }

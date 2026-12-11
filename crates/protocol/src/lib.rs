@@ -3822,8 +3822,34 @@ pub enum CommandRequest {
         license: Option<String>,
         #[serde(default)]
         upstream_url: Option<String>,
+        /// Required when visibility=`org`.
+        #[serde(default)]
+        org_id: Option<String>,
     },
     CloudSharedProjectsList,
+    CloudOrgList,
+    CloudOrgCreate {
+        name: String,
+        #[serde(default)]
+        slug: Option<String>,
+    },
+    CloudOrgSkillCatalog {
+        org_id: String,
+    },
+    CloudOrgSkillImport {
+        org_id: String,
+        skill_id: String,
+        scope: String,
+        #[serde(default)]
+        project_dir: Option<String>,
+    },
+    CloudOrgP2pExpose {
+        org_id: String,
+        shared_project_id: String,
+        service_name: String,
+        #[serde(default)]
+        expires_in_hours: Option<i64>,
+    },
     P2pNetPush {
         shared_project_id: String,
         relay_url: String,
@@ -4291,6 +4317,12 @@ const DESC_CLOUD_TEMPLATE_PREVIEW: CommandDescriptor = desc("cloud.template.prev
 const DESC_CLOUD_TEMPLATE_INSTALL: CommandDescriptor = desc("cloud.template.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_template_install.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_CLOUD_PUBLISH: CommandDescriptor = desc("template.cloud_publish", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_cloud_publish.v2", "wpmmcc.res.template_cloud_publish.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_CLOUD_SHARED_PROJECTS_LIST: CommandDescriptor = desc("cloud.shared_projects.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_shared_projects_list.v2", "wpmmcc.res.cloud_shared_project_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+
+const DESC_CLOUD_ORG_LIST: CommandDescriptor = desc("cloud.org.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_org_list.v2", "wpmmcc.res.cloud_org_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_ORG_CREATE: CommandDescriptor = desc("cloud.org.create", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.cloud_org_create.v2", "wpmmcc.res.cloud_org_create.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CLOUD_ORG_SKILL_CATALOG: CommandDescriptor = desc("cloud.org.skill.catalog", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_org_skill_catalog.v2", "wpmmcc.res.cloud_org_skill_catalog.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_ORG_SKILL_IMPORT: CommandDescriptor = desc("cloud.org.skill.import", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.cloud_org_skill_import.v2", "wpmmcc.res.cloud_org_skill_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CLOUD_ORG_P2P_EXPOSE: CommandDescriptor = desc("cloud.org.p2p.expose", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.cloud_org_p2p_expose.v2", "wpmmcc.res.cloud_org_p2p_expose.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_P2P_NET_PUSH: CommandDescriptor = desc("p2p.net.push", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.p2p_net_push.v2", "wpmmcc.res.cloud_p2p_sync.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_P2P_NET_PULL: CommandDescriptor = desc("p2p.net.pull", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.p2p_net_pull.v2", "wpmmcc.res.cloud_p2p_sync.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_P2P_SYNC_INBOX: CommandDescriptor = desc("p2p.sync.inbox", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_sync_inbox.v2", "wpmmcc.res.p2p_inbox.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
@@ -4440,6 +4472,11 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_CLOUD_TEMPLATE_INSTALL,
     DESC_TEMPLATE_CLOUD_PUBLISH,
     DESC_CLOUD_SHARED_PROJECTS_LIST,
+    DESC_CLOUD_ORG_LIST,
+    DESC_CLOUD_ORG_CREATE,
+    DESC_CLOUD_ORG_SKILL_CATALOG,
+    DESC_CLOUD_ORG_SKILL_IMPORT,
+    DESC_CLOUD_ORG_P2P_EXPOSE,
     DESC_P2P_NET_PUSH,
     DESC_P2P_NET_PULL,
     DESC_P2P_SYNC_INBOX,
@@ -4591,6 +4628,11 @@ impl CommandRequest {
             Self::CloudTemplateInstall { .. } => &DESC_CLOUD_TEMPLATE_INSTALL,
             Self::TemplateCloudPublish { .. } => &DESC_TEMPLATE_CLOUD_PUBLISH,
             Self::CloudSharedProjectsList => &DESC_CLOUD_SHARED_PROJECTS_LIST,
+            Self::CloudOrgList => &DESC_CLOUD_ORG_LIST,
+            Self::CloudOrgCreate { .. } => &DESC_CLOUD_ORG_CREATE,
+            Self::CloudOrgSkillCatalog { .. } => &DESC_CLOUD_ORG_SKILL_CATALOG,
+            Self::CloudOrgSkillImport { .. } => &DESC_CLOUD_ORG_SKILL_IMPORT,
+            Self::CloudOrgP2pExpose { .. } => &DESC_CLOUD_ORG_P2P_EXPOSE,
             Self::P2pNetPush { .. } => &DESC_P2P_NET_PUSH,
             Self::P2pNetPull { .. } => &DESC_P2P_NET_PULL,
             Self::P2pSyncInbox { .. } => &DESC_P2P_SYNC_INBOX,
@@ -4671,6 +4713,8 @@ impl CommandRequest {
             | Self::CloudTemplatesList { .. }
             | Self::CloudTemplatePreview { .. }
             | Self::CloudSharedProjectsList
+            | Self::CloudOrgList
+            | Self::CloudOrgSkillCatalog { .. }
             | Self::P2pIdentity
             | Self::P2pSyncInbox { .. }
             | Self::RuntimeCatalogList
@@ -4733,6 +4777,9 @@ impl CommandRequest {
             | Self::SettingsProjectsDirSet { .. }
             | Self::HostFitPolicySet { .. }
             | Self::SkillImport { .. }
+            | Self::CloudOrgCreate { .. }
+            | Self::CloudOrgSkillImport { .. }
+            | Self::CloudOrgP2pExpose { .. }
             | Self::ProjectGitIdentitySet { .. }
             | Self::EnvManagedBind { .. }
             | Self::EnvManagedUnbind { .. }
@@ -4885,8 +4932,24 @@ mod tests {
                 tags: vec![],
                 license: None,
                 upstream_url: None,
+                org_id: None,
             },
             CommandRequest::CloudSharedProjectsList,
+            CommandRequest::CloudOrgList,
+            CommandRequest::CloudOrgCreate { name: "Acme".into(), slug: None },
+            CommandRequest::CloudOrgSkillCatalog { org_id: "org_1".into() },
+            CommandRequest::CloudOrgSkillImport {
+                org_id: "org_1".into(),
+                skill_id: "oskill_1".into(),
+                scope: "user".into(),
+                project_dir: None,
+            },
+            CommandRequest::CloudOrgP2pExpose {
+                org_id: "org_1".into(),
+                shared_project_id: "shr_1".into(),
+                service_name: "web".into(),
+                expires_in_hours: Some(2),
+            },
             CommandRequest::P2pNetPush {
                 shared_project_id: "shr_1".into(),
                 relay_url: "http://127.0.0.1:8788".into(),
@@ -4919,6 +4982,74 @@ mod tests {
             assert_eq!(desc.permission, req.permission_level());
             assert!(desc.mcp_tool_name.is_none());
         }
+    }
+
+    #[test]
+    fn org_seat_cloud_org_commands_are_ui_cli_only_and_wire_roundtrip() {
+        let cases = [
+            (
+                CommandRequest::CloudOrgList,
+                "cloud.org.list",
+                PermissionLevel::L0Read,
+            ),
+            (
+                CommandRequest::CloudOrgCreate {
+                    name: "Acme".into(),
+                    slug: Some("acme".into()),
+                },
+                "cloud.org.create",
+                PermissionLevel::L1LocalSoftWrite,
+            ),
+            (
+                CommandRequest::CloudOrgSkillCatalog {
+                    org_id: "org_abc".into(),
+                },
+                "cloud.org.skill.catalog",
+                PermissionLevel::L0Read,
+            ),
+            (
+                CommandRequest::CloudOrgSkillImport {
+                    org_id: "org_abc".into(),
+                    skill_id: "oskill_1".into(),
+                    scope: "project".into(),
+                    project_dir: Some("/tmp/p".into()),
+                },
+                "cloud.org.skill.import",
+                PermissionLevel::L1LocalSoftWrite,
+            ),
+            (
+                CommandRequest::CloudOrgP2pExpose {
+                    org_id: "org_abc".into(),
+                    shared_project_id: "shr_1".into(),
+                    service_name: "web".into(),
+                    expires_in_hours: Some(2),
+                },
+                "cloud.org.p2p.expose",
+                PermissionLevel::L1LocalSoftWrite,
+            ),
+        ];
+
+        for (req, id, level) in cases {
+            assert_eq!(req.command_id(), id);
+            assert_eq!(req.permission_level(), level);
+            assert!(!req.is_mcp_exposed(), "{id} must stay off MCP");
+            let desc = req.descriptor();
+            assert_eq!(desc.command_id, id);
+            assert!(desc.mcp_tool_name.is_none());
+            assert!(!desc.supported_surfaces.contains(&CommandSurface::Mcp));
+            assert!(desc.supported_surfaces.contains(&CommandSurface::Ui));
+            assert!(desc.supported_surfaces.contains(&CommandSurface::Cli));
+
+            let wire = serde_json::to_value(&req).unwrap();
+            let back: CommandRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(back.command_id(), id);
+        }
+
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(mcp_tools.len(), 11, "org commands must not expand MCP tools");
     }
 
     #[test]
@@ -5102,7 +5233,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 145);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 150);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -5481,8 +5612,24 @@ mod tests {
                 tags: vec![],
                 license: None,
                 upstream_url: None,
+                org_id: None,
             },
             CommandRequest::CloudSharedProjectsList,
+            CommandRequest::CloudOrgList,
+            CommandRequest::CloudOrgCreate { name: "Acme".into(), slug: None },
+            CommandRequest::CloudOrgSkillCatalog { org_id: "org_1".into() },
+            CommandRequest::CloudOrgSkillImport {
+                org_id: "org_1".into(),
+                skill_id: "oskill_1".into(),
+                scope: "user".into(),
+                project_dir: None,
+            },
+            CommandRequest::CloudOrgP2pExpose {
+                org_id: "org_1".into(),
+                shared_project_id: "shr_1".into(),
+                service_name: "web".into(),
+                expires_in_hours: Some(2),
+            },
             CommandRequest::P2pNetPush {
                 shared_project_id: "s".into(),
                 relay_url: "r".into(),

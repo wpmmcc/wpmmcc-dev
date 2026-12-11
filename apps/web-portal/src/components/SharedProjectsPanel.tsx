@@ -46,6 +46,7 @@ export default function SharedProjectsPanel({
   onNotify,
 }: Props) {
   const [sharedName, setSharedName] = useState("电商项目协同组");
+  const [createOrgId, setCreateOrgId] = useState("");
   const [selectedSharedId, setSelectedSharedId] = useState("");
   const [inviteMemberEmail, setInviteMemberEmail] = useState("");
   const [busyCreate, setBusyCreate] = useState(false);
@@ -248,7 +249,7 @@ export default function SharedProjectsPanel({
 
   const handleCreateShared = async () => {
     if (!token) {
-      onNotify("请先登录 $15/年 Pro 付费会员账号后再创建共享协同项目。", "error");
+      onNotify("请先登录有效付费席位后再创建共享协同项目。", "error");
       return;
     }
     if (!sharedName.trim()) {
@@ -262,13 +263,19 @@ export default function SharedProjectsPanel({
         shared_project_id: string;
         name: string;
         max_members: number;
+        org_id?: string | null;
       }>(apiBase, "/v1/shared-projects", token, {
         method: "POST",
-        body: JSON.stringify({ name: sharedName.trim() }),
+        body: JSON.stringify({
+          name: sharedName.trim(),
+          org_id: createOrgId.trim() || undefined,
+        }),
       });
       setSelectedSharedId(resp.shared_project_id);
       onNotify(
-        `已创建共享协同项目 ${resp.shared_project_id}（成员上限 ${resp.max_members} 人）`,
+        `已创建共享协同项目 ${resp.shared_project_id}${
+          resp.org_id ? `（组织 ${resp.org_id}）` : ""
+        }`,
         "success"
       );
       await onRefreshProjects();
@@ -329,16 +336,15 @@ export default function SharedProjectsPanel({
         <div>
           <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
             <Share2 className="h-4 w-4 text-emerald-600" />
-            <span>P2P 共享协同项目管理（100 项目 × 5 成员）</span>
+            <span>组织共享项目管理（席位 · 组织容器）</span>
           </div>
           <p className="mt-0.5 text-[11px] text-slate-500">
-            云端仅保存成员授权与 P2P 节点信令目录，项目源码永不上云；优先 iroh QUIC 直连不限速，对称 NAT 自动回落 10 Mbps 计量中转。
+            推荐填写 org_id 归属组织；项目成员 ⊆ 组织成员。云端仅存授权与信令，源码永不上云。
           </p>
         </div>
         {me && (
           <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 font-medium text-slate-700">
-            当前配额：{me.shared_projects_count} / {me.shared_projects_limit} 项目（上限{" "}
-            {me.max_members_per_project} 人/项目）
+            席位配额：{me.shared_projects_count} / {me.shared_projects_limit} 项目
           </div>
         )}
       </div>
@@ -351,6 +357,12 @@ export default function SharedProjectsPanel({
             onChange={(e) => setSharedName(e.target.value)}
             placeholder="新建共享项目名称"
             className="min-w-44 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-1.5"
+          />
+          <input
+            value={createOrgId}
+            onChange={(e) => setCreateOrgId(e.target.value)}
+            placeholder="org_id（推荐）"
+            className="w-40 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono"
           />
           <button
             type="button"

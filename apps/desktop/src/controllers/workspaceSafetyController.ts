@@ -113,7 +113,8 @@ export interface WorkspaceSafetyState {
   validateReport: TemplateValidateReportDto | null;
   validateError: string | null;
   publishSlug: string;
-  publishVisibility: "free_public" | "designated_paid";
+  publishVisibility: "free_public" | "designated_paid" | "org";
+  publishOrgId: string;
   publishTags: string;
   publishTargetId: string;
   publishChangelog: string;
@@ -266,6 +267,7 @@ export function createWorkspaceSafetyController(
     validateError: null,
     publishSlug: "my-starter",
     publishVisibility: "free_public",
+    publishOrgId: "",
     publishTags: "",
     publishTargetId: "",
     publishChangelog: "",
@@ -1163,6 +1165,10 @@ export function createWorkspaceSafetyController(
                 tags,
                 license: state.publishLicense.trim() || null,
                 upstream_url: state.publishUpstreamUrl.trim() || null,
+                org_id:
+                  state.publishVisibility === "org"
+                    ? state.publishOrgId.trim() || null
+                    : null,
               },
             });
             if (!mounted || sessSeq !== projectSessionSeq) return;
@@ -1918,8 +1924,9 @@ export function createWorkspaceSafetyController(
       packTouched.publishSlug = true;
       updateState({ publishSlug: v });
     },
-    setPublishVisibility: (v: "free_public" | "designated_paid") =>
+    setPublishVisibility: (v: "free_public" | "designated_paid" | "org") =>
       updateState({ publishVisibility: v }),
+    setPublishOrgId: (v: string) => updateState({ publishOrgId: v }),
     setPublishTags: (v: string) => updateState({ publishTags: v }),
     setPublishTargetId: (v: string) => updateState({ publishTargetId: v }),
     setPublishChangelog: (v: string) => updateState({ publishChangelog: v }),

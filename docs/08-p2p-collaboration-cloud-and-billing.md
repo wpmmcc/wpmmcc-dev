@@ -3,7 +3,7 @@
 | 文档属性 | 内容 |
 |---|---|
 | **文档编号** | `DOC-08`（对应文件名 `08-p2p-collaboration-cloud-and-billing.md`） |
-| **版本状态** | `v1.0.0` · 正式立项基线 |
+| **版本状态** | `v1.1.0` · 席位计费 + 组织容器 + 三阶段远程调用 |
 | **上游依赖文档** | [01-business-architecture-and-commercialization.md](./01-business-architecture-and-commercialization.md), [02-technical-architecture-and-oss-compliance.md](./02-technical-architecture-and-oss-compliance.md), [04-template-standard-and-acl-ecosystem.md](./04-template-standard-and-acl-ecosystem.md), [05-unified-control-plane-cli-mcp-protocol.md](./05-unified-control-plane-cli-mcp-protocol.md), [07-ui-ux-and-domain-adaptive-interaction.md](./07-ui-ux-and-domain-adaptive-interaction.md) |
 | **下游关联文档** | [10-qa-sre-dogfooding-and-roadmap.md](./10-qa-sre-dogfooding-and-roadmap.md) |
 | **对应工程模块** | `crates/p2p-sync`, `apps/cloud-api`, `apps/relay-server`, `apps/web-portal` |
@@ -12,22 +12,27 @@
 
 ## 一、双维项目管理与网络协同总览
 
-`wpmmcc-dev` 将项目管理明确分为两个维度：
-* **维度一（本地单机管理 · 免费免登录）**：完全本地运行，覆盖项目初始化、规范、看板、测试预览、Issue 与打包导出。
-* **维度二（共享项目 P2P 协同 · $15/年付费会员）**：单个付费会员合计可创建或加入最多 **100 个**共享项目，每个共享项目最多 **5 名成员**（成员均须为有效付费会员）。
+`wpmmcc-dev` 将项目管理明确分为两个维度，并以**席位 + 组织容器**承载付费协同：
+* **维度一（本地单机管理 · 免费免登录）**：完全本地运行，覆盖项目初始化、规范、看板、测试预览、Issue 与打包导出；到期不锁本地副本。
+* **维度二（组织内共享项目 P2P 协同 · $15/席位/年）**：有效席位方可创建/加入组织；共享项目归属 `org_id`；每组织默认 ≤ **100** 个共享项目；项目成员 ⊆ 组织成员；组织成员上限 = 已付费席位人数（取消「每项目硬 5 人」硬帽）。组织本身 **$0**，不收组织年费。
+* **远程调用三阶段**：① 组织内共享项目/模板/`visibility=org` Skill 包分发 → ② 组织环境绑定引用（无跨机明文密钥）→ ③ 组织 Staging（Secret-Broker）+ 协作期内 P2P 服务临时暴露。
 
 ```mermaid
 flowchart LR
-    Owner["项目 Owner (小白 · 付费会员)"]
-    Collab["协作者 (高手 · 付费会员)"]
-    Cloud["cloud-api 轻云端控制面\n(配额/身份/信令目录 · 零代码存储)"]
-    Relay["app-relay 计量中转集群\n(基于 iroh-relay · 票据鉴权 · 10Mbps · 1TB)"]
+    Owner["席位 Owner"]
+    Collab["席位协作者"]
+    Org["组织容器 $0\n(成员/项目/模板/Skill)"]
+    Cloud["cloud-api 轻云端控制面\n(席位配额/组织策略/信令 · 零代码存储)"]
+    Relay["app-relay 计量中转\n(票据鉴权 · 10Mbps · 1TB/席)"]
 
-    Owner <==>|"1. 优先直连 (免费不限速)：\nmDNS 局域网 -> IPv6 直连 -> QUIC UDP 打洞"| Collab
-    Owner -.->|"2. 对称 NAT 兜底：E2EE 加密流量"| Relay
-    Relay -.->|"最高 10 Mbps · 扣除流量包"| Collab
-    Owner ---|"交换在线 NodeId 与中转票据"| Cloud
-    Collab ---|"交换在线 NodeId 与中转票据"| Cloud
+    Owner --> Org
+    Collab --> Org
+    Owner <==>|"1. 优先直连 (免费不限速)"| Collab
+    Owner -.->|"2. NAT 兜底 E2EE"| Relay
+    Relay -.->|"扣组织池或席位额度"| Collab
+    Org --- Cloud
+    Owner --- Cloud
+    Collab --- Cloud
 ```
 
 ---
@@ -70,11 +75,11 @@ flowchart LR
    * 在中转数据包转发循环内挂载令牌桶整形器（Token Bucket），将单用户中转通道峰值带宽严格控制在 **10 Mbps（1.25 MB/s）**。
 3. **持久化围栏账本、30 秒批量计量与串行年费周期 1 TB 额度（`N-02` / `K01`）**：
    * **持久化账本与重启对账（`N-02`）**：`app-relay` 持久化稳定 `ledger_id`，每次启动递增单调 `fencing_epoch` 并加 `flock` 独占锁，重启启动期优先完成 `relay_usage_outbox` 对账后再对外放流；正常运行时每 30 秒及会话结束时通过幂等事件 ID 上报至 `cloud-api`。
-   * **串行年费周期窗口 `[start_i, end_i)` 1 TB 赠送额度（`K01`）**：每个付费会员的赠送 **1 TB** 中转额度严格按串行年费授予周期窗口 `[start_i, end_i)` 独立计算与重置——
+   * **串行年费周期窗口 `[start_i, end_i)` 1 TB 赠送额度（`K01`）**：每个**付费席位**的赠送 **1 TB** 中转额度严格按串行年费授予周期窗口 `[start_i, end_i)` 独立计算与重置——
      * 赠送额度**不跨年累积**，周期到期后自动失效；
      * 用户提前续费时，新周期顺延衔接 `[end_i, end_{i+1})`，完整保护当前周期剩余赠送额度；
      * 若后续退订/退款某笔续费订单，仅精准撤销对应周期窗口，不误伤当期仍有效的赠送额度；
-     * 另行购买的 **$3 / 1 TB** 增值流量包（`quota_topup_batches`）独立于年费赠送窗口并保持跨期有效；额度耗尽时仅关闭中转隧道，**P2P 直连协同依然永久免费畅通**。
+     * 另行购买的 **$3 / 1 TB** 增值流量包（`quota_topup_batches`）独立于年费赠送窗口并保持跨期有效；**优先扣组织管理员配置的组织中转池，否则扣个人席位额度**；额度耗尽时仅关闭中转隧道，**P2P 直连协同依然永久免费畅通**。
 
 ---
 
@@ -89,17 +94,17 @@ flowchart LR
      * 收紧旧版 `wpmmcc://` 回调，禁止无确认自动登录与 URL 明文 Token；桌面端写入会话前必须经 `ConfirmL3Modal` 明确展示目标 `api_url` 并先验证 `GET /v1/me` 成功再落盘。
      * **安全登出（`POST /v1/auth/logout` · SQLite + PG 双实现）**：仅吊销当前桌面设备会话而不踢出网页端；`cloud.logout` 先吊销服务端会话再调用 `delete_account_secret` 真实删除本地钥匙串/凭证并**严格传播本地清理错误**（绝不用 `let _ =` 吞错，`K28`）；离线登出时先清本地凭证并返回结构化告警。`optional_cloud_token` 严格校验 `cloud-session.json` 存在且 `api_base_url` 匹配；`web-portal` 将 Token 绑定至签发 `apiBase`，修改 `apiBase` 须显式确认并先清空旧 Token。
      * **官方 API 白名单与内置模板仓 Ed25519 根公钥（`B5`）**：默认仅放行官方 HTTPS API（`api.wpmmcc.dev`），使用自定义 HTTPS API 须在设置中显式开启开关并通过确认弹窗；客户端内置官方模板仓 Ed25519 根公钥，对非官方仓**禁用静默 TOFU**（信任缓存 `trusted-template-registries.json` 损坏时返回 `ErrorCode::CorruptTrustStore` 阻断安装）。
-  2. **共享项目严格邀请同意制与防枚举（`K29`）**：
-     * **废除直加成员**：旧端点 `POST /v1/shared-projects/{id}/members` 返回 **`410 Gone`**，任何协作者必须经本人显式同意邀请方可加入共享项目。
-     * **完整邀请收件箱闭环**：提供 `POST /v1/shared-projects/{id}/invitations`（发起邀请）、`GET /v1/shared-projects/invitations`（Web Portal 与桌面端“我的邀请”收件箱）、`POST /v1/shared-projects/invitations/accept`（接受）及 **`POST /v1/shared-projects/invitations/{id}/decline`**（显式拒绝）。
-     * **严格防枚举与频控**：对未注册、未付费或已禁用账号发起邀请时统一返回相同的**脱敏受理提示**，绝不泄露目标邮箱注册状态或会员身份；叠加每用户每小时邀请频控及单项目/单用户待处理邀请数量上限。
-  3. **配额仲裁器与模板授权安全（`K02` / `K03`）**：
-     * 硬性执行会员期限检查、`published_templates ≤ 100`、`shared_projects ≤ 100`、`project_members ≤ 5`、设备并发限额（单账号同时活跃 **3–5 台**设备防拼号共享）及中转流量校验；支付对接海外 **Stripe** 与国内 **支付宝 RSA2 / 微信支付 v3**。
-     * **模板邀请码幂等兑换（`K02`）**：同事务内先检调用方是否已持有该模板有效授权，重复兑换幂等返回 `200`（`already_granted: true`）而不重复扣减邀请码次数。
-     * **模板授权 Webhook 独立密钥与防重放（`K03`）**：`POST /v1/templates/{id}/grants/webhook` 强制使用独立环境变量 **`WPMMCC_GRANT_WEBHOOK_HMAC_SECRET`**（与计费/内部 HMAC 密钥物理隔离），签名规范严格绑定 **`(template_id, timestamp, nonce, body)`**，校验时间戳窗口并在 SQLite + PostgreSQL 持久 replay 表拦截重放与跨模板签名复用。
+  2. **组织容器 + 共享项目严格邀请同意制（`K29` 风格）**：
+     * **组织模型**：`organizations` / `org_members`（`owner`|`admin`|`member`|`guest`，guest 亦占席）/ `org_invitations`；创建组织与接受邀请均要求有效席位；共享项目挂 `org_id`。
+     * **废除直加成员**：旧端点 `POST /v1/shared-projects/{id}/members` 返回 **`410 Gone`**；组织与共享项目均走邀请同意制。
+     * **完整邀请收件箱闭环**：组织邀请与共享项目邀请（`POST …/invitations`、收件箱、accept/decline）；对未注册、无席位或已禁用账号统一脱敏受理提示，叠加频控。
+  3. **席位配额仲裁器与模板/Skill 组织 ACL（`K02` / `K03`）**：
+     * 硬性执行**席位**期限检查、组织级 `shared_projects ≤ 100`、成员 ⊆ 组织、设备并发 **3–5** 台及中转流量校验；支付对接海外 **Stripe** 与国内 **支付宝 RSA2 / 微信支付 v3**（按席位订阅）。
+     * 模板 `visibility` 含 `free_public` / `designated_paid` / **`org`**；组织成员对 `org` 模板默认 acquire；Skill 仅组织库元数据 + 签名包 CDN 分发（**无云端执行面**）。
+     * **模板邀请码幂等兑换（`K02`）** 与 **授权 Webhook 防重放（`K03`）** 契约不变。
   4. **极轻 P2P 信令目录（Rendezvous）与双轨资产调度**：
-     * 仅帮同一共享项目内已认证的最多 5 名在线成员交换当前 `NodeId` 地址向量，**永不持久化用户业务源码**。
-     * 提供 Ed25519 签名的 `mirrors.json`、`agent-adapters.json` 与桌面端更新清单分发；依据区域网络策略优先调度低成本高性价比亚太/欧美中转边缘节点，结合 IPv6 高直连率严格守住单位经济模型健康度。
+     * 仅帮同一共享项目内已认证的组织成员交换当前 `NodeId` 地址向量，**永不持久化用户业务源码**；阶段 3 P2P 服务暴露票据绑定 `org_id` + `shared_project_id`，默认超时关闭，禁止通用代理。
+     * 提供 Ed25519 签名的 `mirrors.json`、`agent-adapters.json` 与桌面端更新清单分发；依据区域网络策略优先调度低成本高性价比亚太/欧美中转边缘节点。
 
 ---
 
