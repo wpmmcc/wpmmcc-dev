@@ -920,6 +920,9 @@ enum TemplateSub {
         license: Option<String>,
         #[arg(long = "upstream-url")]
         upstream_url: Option<String>,
+        /// Required when visibility=`org` (publish into an organization container).
+        #[arg(long = "org-id")]
+        org_id: Option<String>,
         #[arg(long)]
         api_base_url: Option<String>,
     },
@@ -2576,6 +2579,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 tags,
                 license,
                 upstream_url,
+                org_id,
                 api_base_url,
             } => CommandRequest::TemplateCloudPublish {
                 api_base_url,
@@ -2593,6 +2597,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 tags,
                 license,
                 upstream_url,
+                org_id,
             },
             TemplateSub::Preview { file } => CommandRequest::TemplatePreview { template_path: file },
             TemplateSub::Import {
