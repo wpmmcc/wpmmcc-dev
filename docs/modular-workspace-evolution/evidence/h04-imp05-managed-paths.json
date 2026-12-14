@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h04-imp05-managed-paths",
+  "result": "pass",
+  "started_at": "2026-12-08T11:16:14Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "IMP-05 only: import managed_set filter + upgrade lock_managed re-filter + poisoned-lock scrub; IMP-06..11 still open",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+  ],
+  "counts": {
+    "tests": 2
+  },
+  "notes": [
+    "imp05_import_filters_unsafe_managed_paths_and_upgrade_scrubs_poisoned_lock",
+    "t3_t4_upgrade_rejects_mismatched_template_and_blocks_unauthorized_managed_paths (regression)"
+  ],
+  "task_ids": [
+    "H04",
+    "IMP-05"
+  ],
+  "run_link": "cargo test -p wpmmcc-pm-engine imp05_import_filters_unsafe_managed_paths t3_t4_upgrade_rejects"
+}

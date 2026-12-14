@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R0",
+  "environment_code": "mac-dev-keyring",
+  "suite": "q04-keyring-smoke",
+  "result": "pass",
+  "started_at": "2026-12-08T10:24:11Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "Soft-skips real OS roundtrip when keyring unavailable unless WPMMCC_Q04_REQUIRE_KEYRING=1",
+    "Nightly matrix now runs verify-q04-keyring-smoke.py on all six OS with WPMMCC_Q04_REQUIRE_KEYRING=0 (soft-skip)",
+    "Windows Credential Manager / Linux Secret Service coverage is the same unit path when keyring works",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+  ],
+  "versions": {
+    "harness": "pm-engine-unit+os-keyring",
+    "require_keyring": "1",
+    "test_service_prefix": "dev.wpmmcc.app.q04-smoke"
+  },
+  "run_link": "scripts/verify-q04-keyring-smoke.py",
+  "counts": {
+    "library_cases": 2
+  },
+  "notes": [
+    "mock unavailable → KeyringUnavailable; no secrets-fallback.json",
+    "dedicated service prefix dev.wpmmcc.app.q04-smoke write/read/delete",
+    "does not touch production dev.wpmmcc.app user Keychain entries"
+  ],
+  "task_ids": [
+    "Q04",
+    "TA-02",
+    "T13"
+  ]
+}

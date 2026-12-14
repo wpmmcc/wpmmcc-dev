@@ -1,8 +1,16 @@
 # Repo-local Cargo config (profiles live in workspace Cargo.toml).
 # Goal: keep packaging/release rebuilds fast while avoiding accidental disk bloat.
+# Network: crates.io / GitHub are reachable without Clash on this host; do not force a
+# proxy here. Prefer `cargo check -p <crate>` over workspace-wide test during iteration.
 
 [build]
 # Prefer the workspace `target/` (default). Do not point this at a second tree.
+# Cap parallelism to host cores to avoid thrashing on large crates (core-bus / cloud-api).
+jobs = 8
+
+[net]
+# Retry flaky registry fetches; sparse index is Cargo's default for crates.io.
+retry = 3
 
 [term]
 # Keep normal progress so long release/package builds are observable.

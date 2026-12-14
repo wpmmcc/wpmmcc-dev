@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R1",
+  "environment_code": "mac-dev-colima",
+  "suite": "t07-no-agent-mainline",
+  "result": "pass",
+  "started_at": "2026-12-08T12:40:28Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "CLI+ui-bridge under isolated HOME; no human A07 walkthrough",
+    "Desktop Settings UI for projects-dir/git-identity not wired yet (CLI/protocol only)",
+    "Reinforcement gap scan 2026-12-08: no new code; settings/export/feedback already covered",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+  ],
+  "counts": {
+    "tests": 1,
+    "unit_t07": 1
+  },
+  "notes": [
+    "doctor→settings.projects_dir→official-use→git_identity→env.status→issue.create→release.prepare/export→diagnostics",
+    "Guards: relocates_existing_projects=false; remote_push_attempted=false",
+    "Reverify: cargo test -p wpmmcc-core-bus --lib -- t07_ (pass); scripts/verify-t07-no-agent-mainline.py remains smoke entry",
+    "Gap scan: settings default dir (unit), offline export (smoke+L3 + release.prepare MCP/prepare path), human issue.create without Agent (smoke) — all solid; no thin code slice"
+  ],
+  "task_ids": [
+    "T07"
+  ]
+}

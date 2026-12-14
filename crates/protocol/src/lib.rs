@@ -1,6 +1,8 @@
 //! Pure data contracts, L0-L3 permission labels, and single-source command descriptors
 //! shared across `core-bus`, `app-cli`, `app-mcp`, and Tauri desktop (`tauri-specta`).
 
+pub mod archive_path;
+
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
@@ -141,6 +143,11 @@ pub enum ErrorCode {
     UntrustedProject,
     RecoveryRequired,
     KeyringUnavailable,
+    RemoteHostKeyMismatch,
+    RemoteAuthFailed,
+    RemoteDockerMissing,
+    PanelIpWhitelistBlocked,
+    TopologyCycleDetected,
 }
 
 /// Non-blocking soft governance warning emitted by `CommandBus` (DOC-01 / DOC-05).
@@ -389,7 +396,187 @@ pub struct HardwareReport {
     pub gpus: Vec<GpuSummary>,
     #[serde(default)]
     pub wsl2_status: Option<String>,
+    #[serde(default)]
+    pub docker_status: Option<DockerEngineStatus>,
     pub recommendations: Vec<String>,
+}
+
+/// Fit / capacity action being gated (`host.fit.evaluate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FitIntent {
+    EnvUp,
+    DemoRun,
+    TemplateInstantiate,
+    SkillImport,
+    AgentInstall,
+    Browse,
+}
+
+impl FitIntent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EnvUp => "env_up",
+            Self::DemoRun => "demo_run",
+            Self::TemplateInstantiate => "template_instantiate",
+            Self::SkillImport => "skill_import",
+            Self::AgentInstall => "agent_install",
+            Self::Browse => "browse",
+        }
+    }
+}
+
+/// Declared requirements for a Fit evaluation (template / skill / agent / stack).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema, Default)]
+pub struct FitRequirementDto {
+    #[serde(default)]
+    pub requires_docker: bool,
+    #[serde(default)]
+    pub min_ram_mb: Option<u32>,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub requires_agents: Vec<String>,
+}
+
+/// Probe-derived recommended capacity knobs (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct FitPolicyRecommendedDto {
+    pub max_concurrent_stacks: u32,
+    pub heavy_start_parallel: u32,
+    pub memory_reserve_mib: u32,
+    pub strict_mode: bool,
+    pub auto_hibernate_idle: bool,
+    pub workload_budget_mib: u32,
+    pub median_stack_mib: u32,
+}
+
+/// User overrides; `None` means “use Recommended”.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema, Default)]
+pub struct FitPolicyOverridesDto {
+    #[serde(default)]
+    pub max_concurrent_stacks: Option<u32>,
+    #[serde(default)]
+    pub heavy_start_parallel: Option<u32>,
+    #[serde(default)]
+    pub memory_reserve_mib: Option<u32>,
+    #[serde(default)]
+    pub strict_mode: Option<bool>,
+    #[serde(default)]
+    pub auto_hibernate_idle: Option<bool>,
+}
+
+/// Effective Fit policy = Override ?? Recommended (always editable via `host.fit.policy.set`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct FitPolicyEffectiveDto {
+    pub schema_version: String,
+    pub max_concurrent_stacks: u32,
+    pub heavy_start_parallel: u32,
+    pub memory_reserve_mib: u32,
+    pub strict_mode: bool,
+    pub auto_hibernate_idle: bool,
+    pub overrides: FitPolicyOverridesDto,
+    pub recommended: FitPolicyRecommendedDto,
+}
+
+/// Result of `host.fit.evaluate` (`allow` | `degrade` | `deny`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct FitDecisionDto {
+    pub outcome: String,
+    pub uncertain: bool,
+    pub reasons: Vec<String>,
+    pub suggested_actions: Vec<String>,
+    pub force_required: bool,
+    pub force_applied: bool,
+    pub intent: String,
+    pub strict_mode: bool,
+    pub running_stack_count: u32,
+    pub max_concurrent_stacks: u32,
+}
+
+/// Host Profile SSOT snapshot for Machine / Fit consumers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct HostProfileReportDto {
+    pub os: String,
+    pub arch: String,
+    pub ram_total_mb: u32,
+    pub ram_available_mb: u32,
+    pub docker_state: String,
+    pub running_stack_count: u32,
+    pub policy: FitPolicyEffectiveDto,
+    pub capacity_summary: String,
+    pub hardware: HardwareReport,
+}
+
+/// Official Skill catalog entry (vendor-curated; no user upload).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OfficialSkillItemDto {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub category: String,
+    pub description: String,
+    #[serde(default)]
+    pub compatibility: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    #[serde(default)]
+    pub requires_agents: Vec<String>,
+    #[serde(default)]
+    pub min_ram_mb: u32,
+    /// When an Agent should load this skill.
+    #[serde(default)]
+    pub when_to_use: String,
+    /// MCP tool names this skill typically uses (subset of the 11 L0–L2 tools).
+    #[serde(default)]
+    pub mcp_tools: Vec<String>,
+    /// Mock-verifiable checklist after import (no real Agent session required).
+    #[serde(default)]
+    pub verify_checklist: Vec<String>,
+}
+
+/// Official Skill catalog listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct OfficialSkillCatalogDto {
+    pub schema_version: String,
+    pub skills: Vec<OfficialSkillItemDto>,
+}
+
+/// Result of importing an official skill into user or project scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SkillImportReportDto {
+    pub skill_id: String,
+    pub scope: String,
+    pub target_path: String,
+    pub fit: FitDecisionDto,
+}
+
+/// Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerEngineStatus {
+    /// `"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"`
+    pub state: String,
+    pub cli_available: bool,
+    pub cli_path: Option<String>,
+    pub compose_available: bool,
+    pub compose_path: Option<String>,
+    pub compose_version: Option<String>,
+    pub daemon_reachable: bool,
+    pub active_context: Option<String>,
+    pub endpoint: Option<String>,
+    pub server_version: Option<String>,
+    #[serde(default)]
+    pub detected_providers: Vec<String>,
+    pub recommended_oss_plan: String,
+    pub recommended_vm_memory_mb: u32,
+    pub recommended_vm_cpus: u32,
+    #[serde(default)]
+    pub cn_registry_mirrors: Vec<String>,
+    #[serde(default)]
+    pub native_os_boundaries: Vec<String>,
+    pub summary: String,
 }
 
 /// Resolved runtime profile & isolated path summary (`--profile <name>`).
@@ -424,6 +611,8 @@ pub struct MirrorProbe {
     pub ok: bool,
     pub latency_ms: u32,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 /// Result of a concurrent mirror race (`runtime-mgr`).
@@ -433,6 +622,10 @@ pub struct MirrorRaceResult {
     pub winner_url: Option<String>,
     pub latency_ms: u32,
     pub tested: Vec<MirrorProbe>,
+    #[serde(default)]
+    pub layer_summary: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_region: Option<String>,
 }
 
 fn default_true_bool() -> bool {
@@ -888,6 +1081,15 @@ pub struct IssueRecord {
     pub expected_behavior: Option<String>,
     #[serde(default)]
     pub repro_steps: Option<String>,
+    /// Stable board card reference for acceptance linkage (R06).
+    #[serde(default)]
+    pub source_card_id: Option<String>,
+    /// Checklist step number on `source_card_id` (1-based `ChecklistItem.step`).
+    #[serde(default)]
+    pub source_step: Option<u32>,
+    /// Board/card baseline commit captured when the defect was filed (pending retest version).
+    #[serde(default)]
+    pub fix_baseline_commit: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1062,14 +1264,191 @@ pub struct TemplatePendingRename {
     pub local_modified: bool,
 }
 
+/// Two-tier canonical template taxonomy leaf (level-2 category).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemplateCategorySubSpec {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+}
+
+/// Two-tier canonical template taxonomy primary group (level-1 category).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TemplateCategoryPrimarySpec {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+    pub subcategories: &'static [TemplateCategorySubSpec],
+}
+
+/// Canonical two-tier template marketplace taxonomy (8 primary groups x 33 leaf categories).
+pub const TEMPLATE_CATEGORY_TAXONOMY: &[TemplateCategoryPrimarySpec] = &[
+    TemplateCategoryPrimarySpec {
+        id: "web-content",
+        label_zh: "建站与内容管理",
+        label_en: "Websites & CMS",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "cms", label_zh: "官网与 CMS 建站", label_en: "CMS & Site Builders" },
+            TemplateCategorySubSpec { id: "commerce-cms", label_zh: "电商与支付商城", label_en: "E-Commerce & Stores" },
+            TemplateCategorySubSpec { id: "docs-blog", label_zh: "文档站与技术博客", label_en: "Docs & Blogs" },
+            TemplateCategorySubSpec { id: "docs", label_zh: "知识库与维基站点", label_en: "Knowledge Base & Wikis" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "app-backend",
+        label_zh: "全栈应用与 API 服务",
+        label_en: "Fullstack, SaaS & APIs",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "fullstack", label_zh: "全栈 Web 起步应用", label_en: "Fullstack Web Apps" },
+            TemplateCategorySubSpec { id: "fullstack-monorepo", label_zh: "Monorepo 多端工程", label_en: "Monorepo Fullstack" },
+            TemplateCategorySubSpec { id: "admin-saas", label_zh: "SaaS 与管理后台", label_en: "SaaS & Admin Dashboards" },
+            TemplateCategorySubSpec { id: "baas", label_zh: "BaaS 与身份认证平台", label_en: "BaaS & Auth" },
+            TemplateCategorySubSpec { id: "api", label_zh: "后端微服务 API", label_en: "Backend APIs & Services" },
+            TemplateCategorySubSpec { id: "lowcode", label_zh: "低代码与表单平台", label_en: "Low-Code Platforms" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "ai-agents",
+        label_zh: "AI 大模型、RAG 与智能体",
+        label_en: "AI, LLMs & Agents",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "rag", label_zh: "RAG 知识库问答", label_en: "RAG & Knowledge QA" },
+            TemplateCategorySubSpec { id: "search-rag", label_zh: "混合检索与 GraphRAG", label_en: "Hybrid Search & GraphRAG" },
+            TemplateCategorySubSpec { id: "mcp-agent", label_zh: "MCP 与多智能体工作流", label_en: "MCP & Agent Workflows" },
+            TemplateCategorySubSpec { id: "vector-db", label_zh: "向量数据库与语义索引", label_en: "Vector Databases" },
+            TemplateCategorySubSpec { id: "llm-ops", label_zh: "模型网关与 LLMOps", label_en: "LLM Gateway & Ops" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "data-bi",
+        label_zh: "数据管道、数据库与 BI",
+        label_en: "Data, Databases & BI",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "database", label_zh: "数据库与缓存底座", label_en: "Databases & Caches" },
+            TemplateCategorySubSpec { id: "data-etl", label_zh: "数据采集与 ETL 管道", label_en: "Data Pipelines & ETL" },
+            TemplateCategorySubSpec { id: "bi", label_zh: "BI 报表与自助看板", label_en: "BI & Reporting" },
+            TemplateCategorySubSpec { id: "analytics", label_zh: "产品埋点与流量分析", label_en: "Analytics & Telemetry" },
+            TemplateCategorySubSpec { id: "data-app", label_zh: "交互式数据与 Notebook", label_en: "Data Apps & Notebooks" },
+            TemplateCategorySubSpec { id: "storage", label_zh: "对象存储与私有云盘", label_en: "Object Storage & Drives" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "automation-ops",
+        label_zh: "自动化、消息与运维监控",
+        label_en: "Automation, Messaging & Ops",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "automation", label_zh: "工作流与定时自动化", label_en: "Workflow Automation" },
+            TemplateCategorySubSpec { id: "messaging", label_zh: "消息队列、邮件与客服", label_en: "Messaging & Support" },
+            TemplateCategorySubSpec { id: "observability", label_zh: "日志监控与可观测告警", label_en: "Observability & Alerts" },
+            TemplateCategorySubSpec { id: "search", label_zh: "站内全文检索引擎", label_en: "Full-Text Search" },
+            TemplateCategorySubSpec { id: "growth", label_zh: "增长短链与表单收集", label_en: "Growth, Links & Forms" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "client-apps",
+        label_zh: "桌面端与跨平台客户端",
+        label_en: "Desktop & Mobile Clients",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "desktop-app", label_zh: "桌面端 GUI 应用", label_en: "Desktop GUI Apps" },
+            TemplateCategorySubSpec { id: "mobile-cross", label_zh: "跨平台移动应用", label_en: "Cross-Platform Mobile" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "hardware-iot",
+        label_zh: "硬件固件与物联网遥测",
+        label_en: "Hardware, Embedded & IoT",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "embedded-esp32", label_zh: "ESP32 / MCU 嵌入式固件", label_en: "Embedded & Firmware" },
+            TemplateCategorySubSpec { id: "iot", label_zh: "物联网网关与设备控制", label_en: "IoT Gateways & Home" },
+            TemplateCategorySubSpec { id: "telemetry", label_zh: "设备遥测与工业时序", label_en: "Industrial Telemetry" },
+            TemplateCategorySubSpec { id: "iot-logger", label_zh: "串口日志与采数脚本", label_en: "Serial Loggers & Collectors" },
+        ],
+    },
+    TemplateCategoryPrimarySpec {
+        id: "general",
+        label_zh: "通用脚本与自定义模板",
+        label_en: "General & Custom",
+        subcategories: &[
+            TemplateCategorySubSpec { id: "general", label_zh: "通用工具与脚本起步", label_en: "General Starters & Scripts" },
+        ],
+    },
+];
+
+/// Infer the canonical level-1 (`primary_category`) ID from a level-2 slug, legacy slug, or L1 ID.
+pub fn infer_primary_category(raw: &str) -> &'static str {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return "general";
+    }
+    for group in TEMPLATE_CATEGORY_TAXONOMY {
+        if group.id == clean {
+            return group.id;
+        }
+        if group.subcategories.iter().any(|sub| sub.id == clean) {
+            return group.id;
+        }
+    }
+    match clean.as_str() {
+        "frontend" | "backend" | "web" | "starter" | "saas" | "monorepo" => "app-backend",
+        "site" | "blog" | "ecommerce" | "wiki" => "web-content",
+        "ai" | "llm" | "agent" | "agents" => "ai-agents",
+        "data" | "etl" | "db" => "data-bi",
+        "devops" | "ops" | "monitoring" | "workflow" => "automation-ops",
+        "desktop" | "mobile" | "app" | "client" => "client-apps",
+        "hardware" | "embedded" | "firmware" | "serial" => "hardware-iot",
+        _ => "general",
+    }
+}
+
+/// Resolve normalized `(primary_category, category)` metadata while preserving legacy explicit leaf slugs.
+pub fn normalize_template_category_pair(
+    primary: Option<&str>,
+    leaf: Option<&str>,
+) -> (String, String) {
+    let clean_leaf = leaf
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let clean_primary = primary
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .filter(|p| TEMPLATE_CATEGORY_TAXONOMY.iter().any(|g| g.id == p));
+
+    match (clean_primary, clean_leaf) {
+        (Some(p), Some(c)) => (p, c),
+        (Some(p), None) => {
+            let default_sub = TEMPLATE_CATEGORY_TAXONOMY
+                .iter()
+                .find(|g| g.id == p)
+                .and_then(|g| g.subcategories.first())
+                .map(|s| s.id.to_string())
+                .unwrap_or_else(|| p.clone());
+            (p, default_sub)
+        }
+        (None, Some(c)) => (infer_primary_category(&c).to_string(), c),
+        (None, None) => ("general".to_string(), "general".to_string()),
+    }
+}
+
+/// Maximum compressed `.tplpkg` size for local import and cloud publication.
+pub const MAX_TPLPKG_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Metadata stored inside `.tplpkg` (`template.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+///
+/// COMP-01-REMAIN: unknown JSON keys are preserved via `extra_unknown_fields` so
+/// upgrade/import/inspect round-trips never silently drop forward-compat fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplateManifest {
     pub schema_version: String,
     pub template_id: String,
     pub name: String,
     pub version: String,
     pub profile: ProjectProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
     pub description: String,
     pub author: String,
     pub managed_paths: Vec<String>,
@@ -1082,6 +1461,53 @@ pub struct TemplateManifest {
     pub signature_b64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrations: Option<TemplateMigrations>,
+    /// Residual map for unknown `template.json` keys (forward-compat; not content-hashed).
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[specta(skip)]
+    #[schemars(skip)]
+    pub extra_unknown_fields: BTreeMap<String, serde_json::Value>,
+}
+
+/// Summary of the workspace `.template-lock.json` provenance & managed-file binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateLockSummary {
+    pub template_id: String,
+    pub template_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_source: Option<String>,
+    pub source_path: String,
+    pub managed_files_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_public_key_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_target_version: Option<String>,
+}
+
+/// Result returned when publishing a `.tplpkg` or new version directly from Desktop/CLI to Cloud Marketplace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CloudTemplatePublishReport {
+    pub template_id: String,
+    #[serde(default)]
+    pub slug: String,
+    pub version: String,
+    #[serde(default)]
+    pub primary_category: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub review_status: String,
+    #[serde(default)]
+    pub is_new_version: bool,
 }
 
 /// Equality condition controlling whether a wizard field is shown and validated.
@@ -1166,6 +1592,18 @@ impl TemplateValidationLevel {
     }
 }
 
+/// Observed identity of one real Compose container inside an L-C smoke project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateContainerEvidence {
+    /// Full container ID returned by the engine, not a Compose service alias.
+    pub container_id: String,
+    pub compose_service: String,
+    /// Image reference recorded by the actual container configuration.
+    pub image_ref: String,
+    /// OCI image content ID observed on the actual container (for example sha256:...).
+    pub image_digest: String,
+}
+
 /// One service smoke/pull result inside a Validation Bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplateSmokeResult {
@@ -1173,10 +1611,18 @@ pub struct TemplateSmokeResult {
     pub passed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// Primary target container's image reference, retained for bundle compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_ref: Option<String>,
+    /// Primary target container's image content ID, never inferred from the first YAML image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_digest: Option<String>,
+    /// Target and dependency containers observed in this isolated Compose project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<TemplateContainerEvidence>,
+    /// Concrete readiness proof used for the target (loopback HTTP or container health).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<String>,
 }
 
 /// Client/CI attestation that a `.tplpkg` was validated (architecture 04).
@@ -1196,11 +1642,78 @@ pub struct ValidationBundle {
     #[serde(default)]
     pub smoke_results: Vec<TemplateSmokeResult>,
     pub created_at: String,
-    /// Opaque client attestation token / signature placeholder (strengthened in later W2).
+    /// Unsigned local marker or a domain-separated Ed25519 attestation from a pinned verifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_attestation: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+pub const VALIDATION_ATTESTATION_ALGORITHM: &str = "wpmmcc-validation-ed25519-v1";
+const VALIDATION_ATTESTATION_DOMAIN: &[u8] =
+    b"wpmmcc-template-validation-ed25519-v1\npassed=true\n";
+
+/// Known Validation Bundle `schema_version` values (COMP-04: reject unknown).
+pub const VALIDATION_BUNDLE_SCHEMA_VERSIONS: &[&str] = &["1.0"];
+
+/// Return true when `schema_version` is an explicitly supported Validation Bundle revision.
+pub fn is_supported_validation_bundle_schema(schema_version: &str) -> bool {
+    VALIDATION_BUNDLE_SCHEMA_VERSIONS
+        .iter()
+        .any(|known| *known == schema_version.trim())
+}
+
+/// Canonical signed bytes for a successful Validation Bundle. The attestation itself is excluded,
+/// while package identity, host, targets, readiness, dependency images and warnings are signed.
+pub fn validation_attestation_message(
+    bundle: &ValidationBundle,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let mut unsigned = bundle.clone();
+    unsigned.client_attestation = None;
+    validation_attestation_message_from_value(serde_json::to_value(unsigned)?)
+}
+
+/// COMP-04: build attestation message from the caller's original JSON value tree
+/// (strip `client_attestation`, canonicalize object key order) — prefer this over
+/// typed round-trip when the raw request/header bytes are available.
+pub fn validation_attestation_message_from_value(
+    mut value: serde_json::Value,
+) -> Result<Vec<u8>, serde_json::Error> {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("client_attestation");
+    }
+    let value = canonical_validation_json(value);
+    let mut message = VALIDATION_ATTESTATION_DOMAIN.to_vec();
+    serde_json::to_writer(&mut message, &value)?;
+    Ok(message)
+}
+
+/// COMP-04: parse original canonical JSON bytes and build the attestation message.
+pub fn validation_attestation_message_from_raw_json(
+    raw_json: &str,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(raw_json)?;
+    validation_attestation_message_from_value(value)
+}
+
+fn canonical_validation_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(object) => {
+            let sorted: std::collections::BTreeMap<String, serde_json::Value> = object
+                .into_iter()
+                .map(|(key, value)| (key, canonical_validation_json(value)))
+                .collect();
+            serde_json::Value::Object(sorted.into_iter().collect())
+        }
+        serde_json::Value::Array(values) => serde_json::Value::Array(
+            values.into_iter().map(canonical_validation_json).collect(),
+        ),
+        scalar => scalar,
+    }
+}
+
+pub fn format_validation_attestation(key_id: &str, signature_b64: &str) -> String {
+    format!("{VALIDATION_ATTESTATION_ALGORITHM};key_id={key_id};signature={signature_b64}")
 }
 
 /// Result of `template.validate`.
@@ -1257,6 +1770,18 @@ pub struct DetectionReport {
     pub errors: Vec<String>,
 }
 
+/// One Agent/IDE behavior file surfaced in template preview (IMP-06-NARROW).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateAgentIdeBehaviorFile {
+    pub path: String,
+    /// `instruction` (warn, stay in place) or `auto_run_hook` (quarantine when untrusted).
+    pub kind: String,
+    /// When true, untrusted import writes the file under `.wpmmcc-dev/quarantine/` instead.
+    pub will_quarantine: bool,
+    /// Full UTF-8 text (or a short binary placeholder) for human review.
+    pub content: String,
+}
+
 /// Dry-run security and contents inspection of a `.tplpkg` archive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct TemplatePreviewReport {
@@ -1276,6 +1801,9 @@ pub struct TemplatePreviewReport {
     pub wizard_fields: Vec<TemplateWizardField>,
     #[serde(default = "default_true_bool")]
     pub recipe_valid: bool,
+    /// IMP-06-NARROW: Agent/IDE behavior files group (instructions + auto-run hooks) with full text.
+    #[serde(default)]
+    pub agent_ide_behavior_files: Vec<TemplateAgentIdeBehaviorFile>,
 }
 
 /// Persistent local command execution audit trail record (`command_audit_logs`).
@@ -1390,6 +1918,8 @@ pub struct CloudTemplateItem {
     pub created_at: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub is_official: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub primary_category: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub category: String,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -1602,6 +2132,249 @@ pub struct WslAssistReport {
     pub output_summary: String,
 }
 
+/// Guided / OSS-default Docker Engine installation, wake-up, or mirror configuration report (L3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerAssistReport {
+    pub os: String,
+    pub action: String,
+    pub plan_id: String,
+    pub executed: bool,
+    pub ok: bool,
+    #[serde(default)]
+    pub commands_to_run: Vec<String>,
+    #[serde(default)]
+    pub external_download_urls: Vec<String>,
+    #[serde(default)]
+    pub managed_tools_installed: Vec<String>,
+    pub mirror_config_path: Option<String>,
+    pub summary: String,
+}
+
+/// Default per-container resource caps required by `compose_residency`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CapabilityResources {
+    pub mem_limit_mb: u32,
+    pub cpus: String,
+    pub min_host_ram_mb: u32,
+    #[serde(default)]
+    pub min_vram_mb: Option<u32>,
+}
+
+/// Container readiness probe definition inside `registry/capability-catalog.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CapabilityHealthcheck {
+    /// `"http" | "cmd" | "tcp"`
+    pub kind: String,
+    pub target: String,
+    pub interval_s: u32,
+    pub retries: u32,
+    pub start_period_s: u32,
+}
+
+/// Single curated OCI capability image entry in `registry/capability-catalog.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CapabilityAtom {
+    pub capability_id: String,
+    pub category: String,
+    pub display_name: String,
+    pub description: String,
+    pub image: String,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+    pub default_resources: CapabilityResources,
+    /// `"exposed_http" | "internal_dep" | "ephemeral_worker"`
+    pub service_role: String,
+    #[serde(default)]
+    pub container_port: Option<u32>,
+    pub protocol: String,
+    #[serde(default)]
+    pub healthcheck: Option<CapabilityHealthcheck>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub secrets_contract: Vec<String>,
+    #[serde(default)]
+    pub native_host_preferred: bool,
+    #[serde(default)]
+    pub native_fallback: Option<String>,
+    #[serde(default)]
+    pub verified_digest: Option<String>,
+    #[serde(default)]
+    pub profile_affinity: Vec<String>,
+    #[serde(default)]
+    pub lightweight_alternative: Option<String>,
+    #[serde(default)]
+    pub host_arch_verified: Vec<String>,
+}
+
+/// Built-in business sub-archetype preset paired with a top-level `ProjectProfile`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ArchetypePresetDto {
+    pub archetype_id: String,
+    pub profile: ProjectProfile,
+    pub display_name: String,
+    pub description: String,
+    #[serde(default)]
+    pub default_capabilities: Vec<String>,
+    #[serde(default)]
+    pub optional_capabilities: Vec<String>,
+    pub supports_containers: bool,
+    #[serde(default)]
+    pub host_native_note: Option<String>,
+}
+
+/// Response returned by `container.capabilities.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct CapabilityCatalogReport {
+    pub schema_version: String,
+    pub updated_at: String,
+    pub capabilities: Vec<CapabilityAtom>,
+    pub archetypes: Vec<ArchetypePresetDto>,
+}
+
+/// Inputs consumed by `SmartContainerRuleEngine::synthesize` for both new projects and templates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ContainerSynthesisInput {
+    pub project_name: String,
+    pub profile: ProjectProfile,
+    #[serde(default)]
+    pub archetype: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub scan_dir: Option<String>,
+    #[serde(default)]
+    pub runtime_preference: Option<String>,
+    #[serde(default)]
+    pub include_compose: Option<bool>,
+}
+
+/// Hardware/OS boundary advisory emitted during smart container rule synthesis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ContainerRuleAdvisory {
+    /// `"info" | "warn" | "blocked_os"`
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// Synthesized isolation- and residency-compliant workspace & Compose blueprint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ContainerSynthesisPlan {
+    pub profile: ProjectProfile,
+    pub archetype: String,
+    #[serde(default)]
+    pub detected_frameworks: Vec<String>,
+    #[serde(default)]
+    pub selected_capabilities: Vec<String>,
+    #[serde(default)]
+    pub advisories: Vec<ContainerRuleAdvisory>,
+    pub workspace_toml: String,
+    pub compose_yml: Option<String>,
+    pub compose_file_rel: Option<String>,
+    pub env_prod_example: String,
+    pub run_json: String,
+    pub estimated_memory_mb: u32,
+    pub estimated_cpu_millis: u32,
+    pub uses_containers: bool,
+}
+
+/// Single verification row inside post-install / first-launch `hw.setup_check` report (`W6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SetupCheckItem {
+    pub id: String,
+    pub label: String,
+    /// `"pass" | "warn" | "fail"`
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub target_action: Option<String>,
+}
+
+/// Aggregated non-blocking first-launch & post-install readiness report (`W6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SetupCheckReport {
+    /// `"ready" | "needs_attention"`
+    pub overall_status: String,
+    pub runtimes_dir: String,
+    #[specta(type = f64)]
+    pub runtimes_disk_free_mb: u64,
+    pub disk_low_warning: bool,
+    pub storage_override_configured: bool,
+    #[serde(default)]
+    pub wsl2_status: Option<String>,
+    pub docker_status: DockerEngineStatus,
+    pub daemon_mirrors_configured: bool,
+    #[serde(default)]
+    pub daemon_mirrors_path: Option<String>,
+    pub mirror_probe_checked: bool,
+    #[serde(default)]
+    pub mirror_reachable: Option<bool>,
+    #[serde(default)]
+    pub mirror_best_url: Option<String>,
+    #[serde(default)]
+    pub installed_agents: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<SetupCheckItem>,
+}
+
+/// Cached local Docker image summary entry (`W7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerImageInfo {
+    pub repository: String,
+    pub tag: String,
+    pub image_id: String,
+    #[specta(type = f64)]
+    pub size_bytes: u64,
+    pub size_human: String,
+    pub dangling: bool,
+    pub created_since: String,
+}
+
+/// Local Docker image cache inventory returned by `container.images.list` (`W7`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerImagesListReport {
+    pub engine_reachable: bool,
+    #[specta(type = f64)]
+    pub total_size_bytes: u64,
+    pub dangling_count: u32,
+    #[specta(type = f64)]
+    pub dangling_size_bytes: u64,
+    #[serde(default)]
+    pub images: Vec<DockerImageInfo>,
+    pub summary: String,
+}
+
+/// Result of previewing or pruning dangling Docker image layers (`W7`, L3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct DockerImagesPruneReport {
+    pub executed: bool,
+    pub ok: bool,
+    #[specta(type = f64)]
+    pub reclaimed_bytes: u64,
+    pub deleted_count: u32,
+    pub summary: String,
+}
+
+/// Collaborator environment alignment & key-name readiness report (`W8`, zero plaintext secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct P2pEnvCheckReport {
+    pub project_id: String,
+    #[serde(default)]
+    pub missing_secret_keys: Vec<String>,
+    #[serde(default)]
+    pub present_secret_keys: Vec<String>,
+    #[serde(default)]
+    pub required_compose_images: Vec<String>,
+    #[serde(default)]
+    pub missing_compose_images: Vec<String>,
+    pub docker_ready: bool,
+    pub ready_for_collab: bool,
+    #[serde(default)]
+    pub advisories: Vec<String>,
+    pub summary: String,
+}
+
 /// Catalog entry describing an optional managed runtime/container engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct RuntimeCatalogItem {
@@ -1637,10 +2410,169 @@ pub struct OfficialTemplateSummary {
     pub version: String,
     pub profile: ProjectProfile,
     #[serde(default)]
+    pub primary_category: String,
+    #[serde(default)]
     pub category: String,
     pub description: String,
     pub tags: Vec<String>,
     pub requires_login: bool,
+}
+
+/// T06: isolated official-template demo run under profile `demos/<demo_run_id>/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateDemoRunReport {
+    pub demo_run_id: String,
+    pub template_id: String,
+    pub template_version: String,
+    pub demo_root: String,
+    pub workspace_dir: String,
+    pub compose_project_name: String,
+    /// Honest lifecycle: prepared|starting|ready|blocked|failed|stopped.
+    pub status: String,
+    /// Human-readable detail for blocked/failed (engine missing, probe timeout, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_detail: Option<String>,
+    /// Coarse failure stage: engine|image|port|health|fit|mirror|unknown (when blocked/failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stage: Option<String>,
+    /// Stable recovery action id for UI/CLI CTA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<String>,
+    /// Localized (zh) recovery hint matching `recovery_action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_hint: Option<String>,
+    /// Lifecycle stage labels already completed (prepare|up|health|preview).
+    #[serde(default)]
+    pub stage_timeline: Vec<String>,
+    pub interactive_ready_path: String,
+    pub requires_docker: bool,
+    /// Loopback preview URL derived from health_url/port after env up; null when not ready.
+    #[serde(default)]
+    pub preview_url: Option<String>,
+    pub import: TemplateImportReport,
+}
+
+/// T06: stop and/or purge a single demo run (never touches formal projects).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateDemoStopReport {
+    pub demo_run_id: String,
+    pub stopped: bool,
+    pub purged: bool,
+    pub demo_root: String,
+    pub compose_project_name: String,
+}
+
+/// T06: convert demo → formal project via separate re-instantiate (no demo volume migration).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct TemplateDemoPromoteReport {
+    pub demo_run_id: String,
+    pub template_id: String,
+    pub note: String,
+    pub import: TemplateImportReport,
+}
+
+/// T14: one sanitized side for `env.contrast.build` (UI+CLI; no vault/keyring).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct EnvContrastSideInput {
+    pub env_id: String,
+    #[serde(default)]
+    pub label: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub image_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_excerpt: Option<String>,
+}
+
+/// T14: field-level diff row in an env contrast report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct EnvContrastFieldDiffDto {
+    pub field: String,
+    pub left: String,
+    pub right: String,
+}
+
+/// T14: secret-safe side-by-side contrast report (read-only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct EnvContrastReportDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_label: Option<String>,
+    pub left_env_id: String,
+    pub right_env_id: String,
+    pub left_status: String,
+    pub right_status: String,
+    pub diffs: Vec<EnvContrastFieldDiffDto>,
+    pub has_material_diff: bool,
+}
+
+/// T15: bind managed environment association only (no ownership/volume transfer).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ManagedEnvBindReport {
+    pub env_project_id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_id: Option<String>,
+    pub canonical_root_path: String,
+    pub compose_project_name: String,
+    pub lease_namespace: String,
+    pub updated_at_ms: i64,
+    pub ownership_transferred: bool,
+    pub volumes_migrated: bool,
+}
+
+/// T15: unbind managed environment association only (no volume delete).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ManagedEnvUnbindReport {
+    pub env_project_id: String,
+    pub removed: bool,
+    pub ownership_transferred: bool,
+    pub volumes_deleted: bool,
+    /// True when unbind kept a still-running runtime (`retain_running`).
+    #[serde(default)]
+    pub runtime_retained: bool,
+}
+
+/// T04: presence of one associated-resource row (CLI `project.resources.list`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssociatedResourcePresence {
+    Present,
+    Missing,
+    Unknown,
+    Unauthorized,
+}
+
+/// T04: kind bucket for associated-resource projection rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssociatedResourceKindDto {
+    Project,
+    Template,
+    RuntimeService,
+    PortLease,
+    RemoteTarget,
+    Agent,
+}
+
+/// T04: one ID-stable associated-resource row (never invents IDs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AssociatedResourceRowDto {
+    pub kind: AssociatedResourceKindDto,
+    pub id: String,
+    pub presence: AssociatedResourcePresence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// T04: read-only associated-resources projection for one project (CLI-first).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct AssociatedResourcesReportDto {
+    pub project_id: String,
+    pub rows: Vec<AssociatedResourceRowDto>,
 }
 
 /// Output of exporting a secret-redacted diagnostic `.tar.gz` bundle.
@@ -1660,6 +2592,182 @@ pub struct RegistryRefreshReport {
     pub installed_path: String,
     pub sha256: String,
     pub verified_ed25519: bool,
+}
+
+/// Output of syncing official Track-B registry manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RegistryOfficialSyncReport {
+    pub api_base_url: String,
+    pub bundle_etag: String,
+    pub not_modified: bool,
+    pub updated_assets: Vec<RegistryRefreshReport>,
+    pub skipped_assets: Vec<String>,
+    pub synced_at: String,
+    pub verified_ed25519: bool,
+}
+
+/// Persisted mirror region preset and effective mainland status (`mirror.preset.get` / `mirror.preset.set`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorPresetState {
+    pub preset: String,
+    pub effective_china_mainland: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_region: Option<String>,
+}
+
+/// Default new-project root directory (`settings.projects_dir.get` / `settings.projects_dir.set`).
+/// Changing this never relocates already-managed projects (A07 / T07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct SettingsProjectsDirState {
+    pub default_projects_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_default_projects_dir: Option<String>,
+    /// Always `false` for this command — migration of old projects is a separate flow.
+    pub relocates_existing_projects: bool,
+    /// Fixed to `new_projects_only`.
+    pub applies_to: String,
+}
+
+/// Per-project local Git commit identity (`project.git_identity.get` / `project.git_identity.set`).
+/// Set writes only `git config --local`; never pushes remotes (A07 / T07).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ProjectGitIdentityState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_email: Option<String>,
+    /// Fixed to `local` (repository `.git/config` only).
+    pub scope: String,
+    /// Always `false` — identity set must not attempt remote push.
+    pub remote_push_attempted: bool,
+}
+
+/// Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorEndpointHealthDto {
+    pub url: String,
+    pub layer: String,
+    pub region: String,
+    pub status: String,
+    #[serde(default)]
+    pub ewma_latency_ms: Option<u32>,
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub cooldown_remaining_secs: Option<u32>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// Active global mirror routing matrix, selected endpoints, and circuit-breaker state (`mirror.route.status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorRouteStatusReport {
+    pub preset: String,
+    pub effective_region: String,
+    pub detection_source: String,
+    pub effective_china_mainland: bool,
+    pub active_endpoints: BTreeMap<String, String>,
+    pub candidate_pools: BTreeMap<String, Vec<String>>,
+    pub endpoint_health: Vec<MirrorEndpointHealthDto>,
+    pub available_regions: Vec<String>,
+    #[serde(default)]
+    pub providers: Vec<MirrorProviderSummaryDto>,
+    #[serde(default)]
+    pub probed: bool,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+/// Summary of a smart mirror provider hub (one provider serves many dynamic path/index templates).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorProviderSummaryDto {
+    pub provider_id: String,
+    pub display_name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub regions: Vec<String>,
+    #[serde(default)]
+    pub ecosystems: Vec<String>,
+    pub health_status: String,
+    #[serde(default)]
+    pub ewma_latency_ms: Option<u32>,
+}
+
+/// Resolved candidate artifact returned by `mirror.resolve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorResolveCandidateDto {
+    pub version: String,
+    pub url: String,
+    pub provider_id: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
+    pub verified: bool,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Dynamic resource & version resolution report (`mirror.resolve`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorResolveReport {
+    pub kind: String,
+    pub query: String,
+    #[serde(default)]
+    pub requested_version: Option<String>,
+    pub effective_region: String,
+    #[serde(default)]
+    pub resolved_version: Option<String>,
+    #[serde(default)]
+    pub resolved_url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    pub source_mode: String,
+    #[serde(default)]
+    pub candidates: Vec<MirrorResolveCandidateDto>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Detected version conflict or cross-mirror compatibility advisory (`mirror.compat.check`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorCompatIssueDto {
+    pub code: String,
+    pub severity: String,
+    pub ecosystem: String,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub conflicting_items: Vec<String>,
+    #[serde(default)]
+    pub recommended_fix: Option<String>,
+}
+
+/// Cross-mirror & project runtime version compatibility diagnostics report (`mirror.compat.check`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct MirrorCompatReport {
+    #[serde(default)]
+    pub project_dir: Option<String>,
+    pub effective_region: String,
+    pub host_os: String,
+    pub host_arch: String,
+    pub recommended_cuda_tag: String,
+    #[serde(default)]
+    pub detected_runtimes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub issues: Vec<MirrorCompatIssueDto>,
+    #[serde(default)]
+    pub recommended_env_overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub remote_drift_checked: bool,
+    pub healthy: bool,
 }
 
 /// Persisted local offline delivery archive export record (`.wpmmcc-dev/export-history.json`).
@@ -1764,15 +2872,56 @@ pub struct CloudInvitationItem {
     pub expires_at: Option<String>,
 }
 
+fn default_ownership_project() -> String {
+    "project".into()
+}
+
 /// Active managed local service summary surfaced in Desktop header (`B6`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
 pub struct RunningServiceSummary {
     pub project_id: String,
     pub project_name: String,
+    #[serde(default)]
+    pub worktree_id: Option<String>,
     pub service_id: String,
     pub pid: Option<u32>,
     pub port: Option<u32>,
     pub preview_proxy_url: Option<String>,
+    #[serde(default)]
+    pub compose: Option<ComposeServiceObservation>,
+    /// `demo` | `project` — Containers rail ownership badge.
+    #[serde(default = "default_ownership_project")]
+    pub ownership_kind: String,
+    /// Environment label (e.g. worktree id, `default`, or demo template id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceRuntimeState {
+    Ready,
+    Running,
+    Starting,
+    Restarting,
+    Paused,
+    Unhealthy,
+    Degraded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Type, JsonSchema)]
+pub struct PublishedPort {
+    pub host: String,
+    pub host_port: u32,
+    pub container_port: u32,
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct ComposeServiceObservation {
+    pub engine: String,
+    pub state: ServiceRuntimeState,
+    pub published_ports: Vec<PublishedPort>,
 }
 
 /// Pre-restore conflict entry surfaced before checkpoint restore overwrites diverged files (`A7`).
@@ -1793,6 +2942,293 @@ pub struct WorktreeInfo {
     pub created_at: String,
     #[serde(default)]
     pub allocated_port_base: Option<u32>,
+}
+
+/// Redacted SSH credential readiness metadata for a registered remote target (`ARCH-18` · zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteTargetSshSummary {
+    pub port: u16,
+    pub username: String,
+    #[serde(default)]
+    pub host_key_sha256: Option<String>,
+    pub has_privkey: bool,
+    pub has_passphrase: bool,
+    pub has_password: bool,
+}
+
+/// Redacted panel connector metadata for a registered remote target (`ARCH-18` · zero secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteTargetPanelSummary {
+    pub api_base: String,
+    pub tls_insecure: bool,
+    #[serde(default)]
+    pub endpoint_id: Option<String>,
+    pub has_api_token: bool,
+}
+
+/// Registered remote deployment node or server panel target (never embeds raw credentials).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteTargetSummaryDto {
+    pub target_id: String,
+    pub display_name: String,
+    pub env_tier: String,
+    pub connection_kind: String,
+    pub host: String,
+    #[serde(default)]
+    pub mesh_ip: Option<String>,
+    pub port: u16,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub ssh: Option<RemoteTargetSshSummary>,
+    #[serde(default)]
+    pub panel: Option<RemoteTargetPanelSummary>,
+}
+
+/// Service-to-node topology binding inside a project deployment plan (`remote-plan.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteServiceBindingDto {
+    pub service_id: String,
+    pub target_id: String,
+    pub runtime_mode: String,
+    #[serde(default)]
+    pub panel_driver: Option<String>,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default)]
+    pub public_route: Option<String>,
+    #[serde(default)]
+    pub tls_mode: Option<String>,
+    #[serde(default = "default_private_mesh_policy")]
+    pub expose_policy: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub cross_node_env_map: BTreeMap<String, String>,
+}
+
+fn default_private_mesh_policy() -> String {
+    "private_mesh_only".to_string()
+}
+
+/// Multi-server consolidated cluster profile (`fanout_lb_pool`, `docker_swarm`, `panel_cluster`, `k3s_gitops`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteClusterSpecDto {
+    pub mode: String,
+    #[serde(default)]
+    pub manager_target_id: Option<String>,
+    #[serde(default)]
+    pub worker_target_ids: Vec<String>,
+    #[serde(default = "default_cluster_replicas")]
+    pub replicas: u16,
+    #[serde(default)]
+    pub lb_gateway_target_id: Option<String>,
+    #[serde(default)]
+    pub overlay_cidr: Option<String>,
+}
+
+fn default_cluster_replicas() -> u16 {
+    2
+}
+
+/// Named deployment profile inside `<project>/.wpmmcc-dev/remote-plan.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemotePlanProfileDto {
+    pub profile_name: String,
+    pub env_tier: String,
+    pub strategy: String,
+    #[serde(default)]
+    pub domain: Option<String>,
+    #[serde(default = "default_caddy_tls_mode")]
+    pub tls_mode: String,
+    #[serde(default = "default_true_bool")]
+    pub preserve_volumes: bool,
+    #[serde(default = "default_true_bool")]
+    pub preserve_remote_env: bool,
+    #[serde(default = "default_interconnect_mode")]
+    pub interconnect: String,
+    #[serde(default)]
+    pub mirror_preset_override: Option<String>,
+    #[serde(default)]
+    pub bindings: Vec<RemoteServiceBindingDto>,
+    #[serde(default)]
+    pub cluster_spec: Option<RemoteClusterSpecDto>,
+}
+
+fn default_caddy_tls_mode() -> String {
+    "caddy_auto".to_string()
+}
+
+fn default_interconnect_mode() -> String {
+    "tailscale_mesh_preferred".to_string()
+}
+
+/// Pending human-review proposal submitted by an external Agent or user CLI (`remote.plan.propose`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemotePlanProposalSummaryDto {
+    pub proposal_id: String,
+    pub proposed_by: String,
+    pub created_at: String,
+    pub base_revision: u32,
+    pub profile_name: String,
+    pub summary_plain: String,
+    #[serde(default)]
+    pub diff_lines: Vec<String>,
+    pub status: String,
+}
+
+/// Active time-boxed staging lease granted exclusively via Human UI (`remote.lease.grant`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteStagingLeaseDto {
+    pub lease_id: String,
+    pub project_id: String,
+    pub target_profile: String,
+    #[serde(default)]
+    pub target_ids: Vec<String>,
+    #[serde(default)]
+    pub allowed_commands: Vec<String>,
+    pub remaining_secs: u32,
+    pub expires_at: String,
+}
+
+/// Project deployment plan & approval status report (`remote.plan.get`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemotePlanReportDto {
+    pub project_id: String,
+    pub revision: u32,
+    pub active_profile: String,
+    #[serde(default)]
+    pub profiles: Vec<RemotePlanProfileDto>,
+    #[serde(default)]
+    pub pending_proposals: Vec<RemotePlanProposalSummaryDto>,
+    #[serde(default)]
+    pub active_staging_lease: Option<RemoteStagingLeaseDto>,
+}
+
+/// Read-only probe result for a single remote host or server panel (`remote.probe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteNodeProbeDto {
+    pub target_id: String,
+    pub host: String,
+    pub reachable: bool,
+    #[serde(default)]
+    pub host_key_sha256: Option<String>,
+    pub host_key_trusted: bool,
+    #[serde(default)]
+    pub os: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub distro: Option<String>,
+    #[serde(default)]
+    pub cpu_cores: Option<u32>,
+    #[serde(default)]
+    pub mem_total_mb: Option<u32>,
+    #[serde(default)]
+    pub disk_free_mb: Option<u32>,
+    pub docker_installed: bool,
+    pub compose_v2: bool,
+    pub systemd_available: bool,
+    pub launchd_available: bool,
+    pub caddy_installed: bool,
+    #[serde(default)]
+    pub tailscale_ip: Option<String>,
+    #[serde(default)]
+    pub wireguard_ifaces: Vec<String>,
+    #[serde(default)]
+    pub gpu_summary: Option<String>,
+    #[serde(default)]
+    pub panel_version: Option<String>,
+    #[serde(default)]
+    pub mirror_compat_warnings: Vec<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub error_message: Option<String>,
+}
+
+/// Aggregate multi-node & DAG readiness probe report (`remote.probe` / `remote.plan.diff`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteProbeReportDto {
+    pub profile_name: String,
+    #[serde(default)]
+    pub nodes: Vec<RemoteNodeProbeDto>,
+    #[serde(default)]
+    pub dag_waves: Vec<Vec<String>>,
+    #[serde(default)]
+    pub topology_warnings: Vec<String>,
+    #[serde(default)]
+    pub cross_arch_warnings: Vec<String>,
+    pub healthy: bool,
+}
+
+/// Execution telemetry for a single service deployment step in a wave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteDeployStepDto {
+    pub wave: u32,
+    pub service_id: String,
+    pub target_id: String,
+    pub driver_used: String,
+    pub status: String,
+    #[serde(default)]
+    pub release_id: Option<String>,
+    #[serde(default)]
+    pub endpoint_resolved: Option<String>,
+    pub health_ok: bool,
+    pub elapsed_ms: u32,
+    pub message: String,
+}
+
+/// Summary report emitted after `remote.deploy` or `remote.rollback` (secret-redacted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteDeployReportDto {
+    pub deploy_id: String,
+    pub profile_name: String,
+    pub env_tier: String,
+    pub strategy: String,
+    pub release_id: String,
+    pub dry_run: bool,
+    pub ok: bool,
+    pub rolled_back: bool,
+    #[serde(default)]
+    pub public_urls: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<RemoteDeployStepDto>,
+    #[serde(default)]
+    pub redacted_log_excerpt: Vec<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    pub summary: String,
+}
+
+/// Redacted tail log response from a remote service/panel (`remote.logs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteLogsReportDto {
+    pub profile_name: String,
+    pub service_id: String,
+    pub target_id: String,
+    pub driver_used: String,
+    pub tail: u32,
+    #[serde(default)]
+    pub lines: Vec<String>,
+}
+
+/// Redacted summary surfaced to AI Agents inside `brief.get` (never carries hosts/IPs/secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, JsonSchema)]
+pub struct RemoteDeployBriefSummary {
+    pub active_profile: String,
+    pub strategy: String,
+    pub env_tier: String,
+    pub target_count: u32,
+    pub binding_count: u32,
+    pub has_pending_proposal: bool,
+    pub has_active_staging_lease: bool,
 }
 
 /// Brief payload returned to external Agents on session start (`brief.get`).
@@ -1826,6 +3262,22 @@ pub struct ProjectBriefData {
     /// Recent agent runs for this project (W4.3 read-only ledger).
     #[serde(default)]
     pub agent_runs: Vec<AgentRunRecord>,
+    /// Lightweight Docker engine readiness hint (`"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"`, W8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_readiness: Option<String>,
+    /// Active `.template-lock.json` provenance summary when created from or adopted by a template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_lock: Option<TemplateLockSummary>,
+    /// Redacted remote deployment plan overview (`ARCH-18`; zero credentials/keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_deploy_summary: Option<RemoteDeployBriefSummary>,
+    /// Relative paths under docs/ / specs/req-* / knowledge/ / run.json for human document UI.
+    #[serde(default)]
+    pub project_asset_files: Vec<String>,
+    /// T10: ID-stable associated-resources narrow projection (template/container/server/…).
+    /// Opt-in via `BriefGet.include_associated_resources`; never invents IDs; MCP stays 11/0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub associated_resources: Option<AssociatedResourcesReportDto>,
 }
 
 /// Strongly-typed command union routed through `CommandBus::dispatch`.
@@ -1863,6 +3315,13 @@ pub enum CommandRequest {
         #[serde(default = "default_origin_remote")]
         name: String,
     },
+    /// Read local Git commit identity (`user.name` / `user.email`) for this project (T07).
+    ProjectGitIdentityGet,
+    /// Set local Git commit identity only (`git config --local`; never push) (T07 / A07).
+    ProjectGitIdentitySet {
+        user_name: String,
+        user_email: String,
+    },
     /// List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1).
     ProjectOrphanVolumesList,
     /// Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm).
@@ -1872,6 +3331,9 @@ pub enum CommandRequest {
     BriefGet {
         include_standards: bool,
         include_open_issues: bool,
+        /// When true, attach T10 associated-resources narrow projection (template/container/server).
+        #[serde(default = "default_true_bool")]
+        include_associated_resources: bool,
     },
     SpecGet,
     SpecPropose {
@@ -1940,6 +3402,12 @@ pub enum CommandRequest {
         expected_behavior: Option<String>,
         #[serde(default)]
         repro_steps: Option<String>,
+        #[serde(default)]
+        source_card_id: Option<String>,
+        #[serde(default)]
+        source_step: Option<u32>,
+        #[serde(default)]
+        fix_baseline_commit: Option<String>,
     },
     IssueResolve {
         issue_id: String,
@@ -1957,6 +3425,10 @@ pub enum CommandRequest {
         id: String,
         title: String,
         content: String,
+        /// R11: required when the target asset already exists. Missing or stale SHA → `VersionConflict`
+        /// (no silent overwrite). Omit only on first create of a new path.
+        #[serde(default)]
+        expected_sha256: Option<String>,
     },
     SecretSet {
         key: String,
@@ -2017,6 +3489,12 @@ pub enum CommandRequest {
         extra_managed_paths: Vec<String>,
         #[serde(default)]
         migrations: Option<TemplateMigrationManifest>,
+        #[serde(default)]
+        primary_category: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        wizard_fields: Vec<TemplateWizardField>,
     },
     TemplatePreview {
         template_path: String,
@@ -2053,6 +3531,8 @@ pub enum CommandRequest {
         accept_renames: Vec<String>,
         #[serde(default)]
         wizard_answers: BTreeMap<String, String>,
+        #[serde(default)]
+        allow_signer_change: bool,
     },
     /// Adopt a template into a lockless existing project (managed paths only; Q19).
     TemplateAdopt {
@@ -2086,11 +3566,14 @@ pub enum CommandRequest {
         /// Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup.
         #[serde(default)]
         dest_dir: Option<String>,
-        /// When true, write missing governance files only (C-13). Needs local_path or dest_dir.
+        /// When true, bootstrap and index a project. Needs local_path or an empty dest_dir.
         #[serde(default)]
         ensure_governance: bool,
         #[serde(default)]
         project_name: Option<String>,
+        /// Project profile for new metadata. Defaults to Web for older callers.
+        #[serde(default)]
+        project_profile: Option<ProjectProfile>,
     },
     TemplateTrustReset {
         #[serde(default)]
@@ -2139,6 +3622,8 @@ pub enum CommandRequest {
         source_url: Option<String>,
         expected_sha256: Option<String>,
         offline_archive: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
     },
     TemplateCatalogOfficial,
     TemplateInstantiateOfficial {
@@ -2148,12 +3633,106 @@ pub enum CommandRequest {
         #[serde(default)]
         overwrite: bool,
     },
+    /// T06: create an isolated demo run, prepare/up its workspace env, return loopback preview (L3, UI/CLI only).
+    TemplateDemoRun {
+        template_id: String,
+    },
+    /// T06: env-down then stop/purge a single demo_run_id tree (never formal projects).
+    TemplateDemoStop {
+        demo_run_id: String,
+        #[serde(default)]
+        purge: bool,
+    },
+    /// T06: re-instantiate the demo's template into a formal project directory.
+    TemplateDemoPromote {
+        demo_run_id: String,
+        dest_dir: String,
+        project_name: String,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// T14: build a secret-safe env contrast report from caller-supplied sides (L0, UI+CLI).
+    EnvContrastBuild {
+        left: EnvContrastSideInput,
+        right: EnvContrastSideInput,
+        #[serde(default)]
+        task_label: Option<String>,
+    },
+    /// T15: bind/rebind environment↔project association only (L1, UI+CLI; no volume migrate).
+    EnvManagedBind {
+        env_project_id: String,
+        project_id: String,
+        #[serde(default)]
+        worktree_id: Option<String>,
+        canonical_root_path: String,
+        compose_project_name: String,
+        lease_namespace: String,
+    },
+    /// T15: remove environment association only (L1, UI+CLI; delete_volumes rejected).
+    /// When the managed runtime is still running, callers must pass either `require_stopped`
+    /// (refuse until stopped) or `retain_running` (keep containers; association-only).
+    EnvManagedUnbind {
+        env_project_id: String,
+        #[serde(default)]
+        require_stopped: bool,
+        /// Allow association-only unbind while Compose/native services are still running.
+        #[serde(default)]
+        retain_running: bool,
+        #[serde(default)]
+        delete_volumes: bool,
+    },
+    /// T04: list associated containers/servers/agents as an ID-stable read projection (L0, CLI-only).
+    ProjectResourcesList,
     DiagnosticsExport {
         output_path: String,
     },
     RegistryRefresh {
         url: String,
         public_key_b64: String,
+    },
+    RegistrySyncOfficial {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    MirrorPresetGet,
+    MirrorPresetSet {
+        preset: String,
+    },
+    /// Read the profile default directory used for *new* projects (T07).
+    SettingsProjectsDirGet,
+    /// Persist a new default projects directory without relocating existing projects (T07 / A07).
+    SettingsProjectsDirSet {
+        dir: String,
+    },
+    MirrorRouteStatus {
+        #[serde(default)]
+        probe: bool,
+    },
+    MirrorResolve {
+        kind: String,
+        query: String,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        target_os: Option<String>,
+        #[serde(default)]
+        target_arch: Option<String>,
+        #[serde(default)]
+        cuda: Option<String>,
+    },
+    MirrorCompatCheck {
+        #[serde(default)]
+        check_remote: bool,
+        #[serde(default)]
+        target_tool: Option<String>,
+        #[serde(default)]
+        target_version: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
     },
     HardwareSerialList,
     HardwareSerialRead {
@@ -2185,9 +3764,22 @@ pub enum CommandRequest {
         #[serde(default)]
         profile: Option<String>,
         #[serde(default)]
+        primary_category: Option<String>,
+        #[serde(default)]
         category: Option<String>,
         #[serde(default)]
         source: Option<String>,
+        /// PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50).
+        #[serde(default)]
+        limit: Option<u32>,
+        /// PERF-02 forward: opaque keyset cursor from a prior `next_cursor`.
+        #[serde(default)]
+        cursor: Option<String>,
+    },
+    CloudTemplatePreview {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        template_id: String,
     },
     CloudTemplateInstall {
         #[serde(default)]
@@ -2197,8 +3789,67 @@ pub enum CommandRequest {
         project_name: String,
         #[serde(default)]
         overwrite: bool,
+        #[serde(default)]
+        wizard_answers: BTreeMap<String, String>,
+    },
+    TemplateCloudPublish {
+        #[serde(default)]
+        api_base_url: Option<String>,
+        template_path: String,
+        #[serde(default)]
+        validation_bundle_path: Option<String>,
+        #[serde(default)]
+        target_template_id: Option<String>,
+        #[serde(default)]
+        slug: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(default)]
+        primary_category: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        visibility: Option<String>,
+        #[serde(default)]
+        changelog: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        license: Option<String>,
+        #[serde(default)]
+        upstream_url: Option<String>,
+        /// Required when visibility=`org`.
+        #[serde(default)]
+        org_id: Option<String>,
     },
     CloudSharedProjectsList,
+    CloudOrgList,
+    CloudOrgCreate {
+        name: String,
+        #[serde(default)]
+        slug: Option<String>,
+    },
+    CloudOrgSkillCatalog {
+        org_id: String,
+    },
+    CloudOrgSkillImport {
+        org_id: String,
+        skill_id: String,
+        scope: String,
+        #[serde(default)]
+        project_dir: Option<String>,
+    },
+    CloudOrgP2pExpose {
+        org_id: String,
+        shared_project_id: String,
+        service_name: String,
+        #[serde(default)]
+        expires_in_hours: Option<u32>,
+    },
     P2pNetPush {
         shared_project_id: String,
         relay_url: String,
@@ -2281,6 +3932,10 @@ pub enum CommandRequest {
     ProjectSetExecTrusted {
         project_id: String,
         trusted: bool,
+        /// IMP-06-NARROW: when true (and trusting), restore quarantined auto-run hooks
+        /// from `.wpmmcc-dev/quarantine/` back to their original paths.
+        #[serde(default)]
+        release_quarantine: bool,
     },
     CheckpointRestorePreview {
         checkpoint_id: String,
@@ -2295,6 +3950,183 @@ pub enum CommandRequest {
     },
     ReleaseExportManifest,
     SchemasExport,
+    HwDockerAssist {
+        execute: bool,
+        #[serde(default = "default_docker_assist_action")]
+        action: String,
+        #[serde(default = "default_auto_preset")]
+        preset: String,
+        #[serde(default)]
+        memory_mb: Option<u32>,
+        #[serde(default)]
+        cpus: Option<u32>,
+    },
+    ContainerCapabilitiesList,
+    ContainerRulesSynthesize {
+        input: ContainerSynthesisInput,
+    },
+    ProjectSmartInit {
+        dir: String,
+        input: ContainerSynthesisInput,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    TemplateSmartConfigure {
+        input: ContainerSynthesisInput,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    HwSetupCheck {
+        #[serde(default)]
+        probe_mirrors: bool,
+    },
+    /// Host Profile SSOT (hardware + running stacks + effective Fit policy).
+    HostProfileGet,
+    /// Read Fit Recommended / Overrides / Effective.
+    HostFitPolicyGet,
+    /// Patch Fit overrides or reset to Recommended (`reset_to_recommended`).
+    HostFitPolicySet {
+        #[serde(default)]
+        overrides: FitPolicyOverridesDto,
+        #[serde(default)]
+        reset_to_recommended: bool,
+    },
+    /// Evaluate whether an intent may proceed on this host.
+    HostFitEvaluate {
+        intent: FitIntent,
+        #[serde(default)]
+        requirements: FitRequirementDto,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Official Skill catalog (vendor-only; no user publish).
+    SkillCatalog,
+    /// Import an official skill into `user` or `project` scope.
+    SkillImport {
+        skill_id: String,
+        /// `user` (default when no project) or `project`.
+        scope: String,
+        #[serde(default)]
+        project_dir: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    ContainerImagesList,
+    ContainerImagesPrune {
+        #[serde(default)]
+        execute: bool,
+    },
+    P2pEnvCheck,
+    RemoteTargetList,
+    RemoteTargetUpsert {
+        target_id: String,
+        display_name: String,
+        env_tier: String,
+        connection_kind: String,
+        host: String,
+        #[serde(default)]
+        mesh_ip: Option<String>,
+        port: u16,
+        #[serde(default)]
+        os: Option<String>,
+        #[serde(default)]
+        arch: Option<String>,
+        #[serde(default)]
+        ssh_username: Option<String>,
+        #[serde(default)]
+        host_key_sha256: Option<String>,
+        #[serde(default)]
+        ssh_privkey: Option<String>,
+        #[serde(default)]
+        ssh_passphrase: Option<String>,
+        #[serde(default)]
+        ssh_password: Option<String>,
+        #[serde(default)]
+        panel_api_base: Option<String>,
+        #[serde(default)]
+        panel_tls_insecure: bool,
+        #[serde(default)]
+        panel_endpoint_id: Option<String>,
+        #[serde(default)]
+        panel_api_token: Option<String>,
+        #[serde(default)]
+        capabilities: Vec<String>,
+        #[serde(default)]
+        labels: Vec<String>,
+    },
+    RemoteTargetRemove {
+        target_id: String,
+        #[serde(default)]
+        purge_credentials: bool,
+    },
+    RemotePlanGet {
+        #[serde(default)]
+        profile_name: Option<String>,
+    },
+    RemotePlanDiff {
+        #[serde(default)]
+        profile_name: Option<String>,
+        #[serde(default)]
+        proposal_id: Option<String>,
+    },
+    RemotePlanPropose {
+        #[serde(default)]
+        expected_revision: Option<u32>,
+        summary_plain: String,
+        plan_profile: RemotePlanProfileDto,
+    },
+    RemotePlanApply {
+        #[serde(default)]
+        proposal_id: Option<String>,
+        #[serde(default)]
+        expected_revision: Option<u32>,
+        #[serde(default)]
+        plan_profile: Option<RemotePlanProfileDto>,
+        #[serde(default)]
+        activate_profile: Option<String>,
+    },
+    RemoteProbe {
+        #[serde(default)]
+        profile_name: Option<String>,
+    },
+    RemoteDeploy {
+        #[serde(default)]
+        profile_name: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    RemoteRollback {
+        #[serde(default)]
+        profile_name: Option<String>,
+        #[serde(default)]
+        service_id: Option<String>,
+        #[serde(default)]
+        to_release: Option<String>,
+    },
+    RemoteLogs {
+        #[serde(default)]
+        profile_name: Option<String>,
+        service_id: String,
+        #[serde(default)]
+        tail: Option<u32>,
+    },
+    RemoteStagingLeaseGrant {
+        profile_name: String,
+        #[serde(default)]
+        ttl_minutes: Option<u32>,
+    },
+    RemoteStagingLeaseRevoke {
+        #[serde(default)]
+        lease_id: Option<String>,
+    },
+}
+
+fn default_docker_assist_action() -> String {
+    "oss_default".to_string()
+}
+
+fn default_auto_preset() -> String {
+    "auto".to_string()
 }
 
 /// Idempotency classification for runtime operation deduplication (`A-01` / `A-02`).
@@ -2316,6 +4148,7 @@ pub enum CommandSurface {
 }
 
 pub const SURFACES_UI_ONLY: &[CommandSurface] = &[CommandSurface::Ui];
+pub const SURFACES_CLI_ONLY: &[CommandSurface] = &[CommandSurface::Cli];
 pub const SURFACES_UI_CLI: &[CommandSurface] = &[CommandSurface::Ui, CommandSurface::Cli];
 pub const SURFACES_UI_CLI_MCP: &[CommandSurface] =
     &[CommandSurface::Ui, CommandSurface::Cli, CommandSurface::Mcp];
@@ -2392,6 +4225,8 @@ const DESC_AGENT_UNINSTALL: CommandDescriptor = desc("adapter.uninstall", Permis
 const DESC_PROJECT_INIT: CommandDescriptor = desc("project.init", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_init.v2", "wpmmcc.res.project.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PROJECT_GIT_REMOTE_GET: CommandDescriptor = desc("project.git_remote.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_git_remote_get.v2", "wpmmcc.res.git_remote.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_PROJECT_GIT_REMOTE_SET: CommandDescriptor = desc("project.git_remote.set", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_git_remote_set.v2", "wpmmcc.res.git_remote.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_PROJECT_GIT_IDENTITY_GET: CommandDescriptor = desc("project.git_identity.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_git_identity_get.v2", "wpmmcc.res.project_git_identity.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_GIT_IDENTITY_SET: CommandDescriptor = desc("project.git_identity.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.project_git_identity_set.v2", "wpmmcc.res.project_git_identity.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_PROJECT_ORPHAN_VOLUMES_LIST: CommandDescriptor = desc("project.orphan_volumes.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_orphan_volumes_list.v2", "wpmmcc.res.orphan_volumes.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_PROJECT_ORPHAN_VOLUME_CLEAR: CommandDescriptor = desc("project.orphan_volumes.clear", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.project_orphan_volumes_clear.v2", "wpmmcc.res.orphan_volumes.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
@@ -2454,8 +4289,23 @@ const DESC_RUNTIME_CATALOG_LIST: CommandDescriptor = desc("runtime.catalog.list"
 const DESC_RUNTIME_INSTALL: CommandDescriptor = desc("runtime.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.runtime_install.v2", "wpmmcc.res.runtime_install.v2", IdempotencyMode::NonIdempotent, true, SURFACES_UI_CLI);
 const DESC_TEMPLATE_CATALOG_OFFICIAL: CommandDescriptor = desc("template.catalog.official", PermissionLevel::L0Read, None, "wpmmcc.cmd.template_catalog_official.v2", "wpmmcc.res.official_template_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_TEMPLATE_INSTANTIATE_OFFICIAL: CommandDescriptor = desc("template.instantiate.official", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_instantiate_official.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_DEMO_RUN: CommandDescriptor = desc("template.demo.run", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_run.v2", "wpmmcc.res.template_demo_run.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_DEMO_STOP: CommandDescriptor = desc("template.demo.stop", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_stop.v2", "wpmmcc.res.template_demo_stop.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_DEMO_PROMOTE: CommandDescriptor = desc("template.demo.promote", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_demo_promote.v2", "wpmmcc.res.template_demo_promote.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ENV_CONTRAST_BUILD: CommandDescriptor = desc("env.contrast.build", PermissionLevel::L0Read, None, "wpmmcc.cmd.env_contrast_build.v2", "wpmmcc.res.env_contrast_report.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_ENV_MANAGED_BIND: CommandDescriptor = desc("env.managed.bind", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.env_managed_bind.v2", "wpmmcc.res.managed_env_bind.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_ENV_MANAGED_UNBIND: CommandDescriptor = desc("env.managed.unbind", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.env_managed_unbind.v2", "wpmmcc.res.managed_env_unbind.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_PROJECT_RESOURCES_LIST: CommandDescriptor = desc("project.resources.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.project_resources_list.v2", "wpmmcc.res.associated_resources.v2", IdempotencyMode::PureRead, false, SURFACES_CLI_ONLY);
 const DESC_DIAGNOSTICS_EXPORT: CommandDescriptor = desc("diagnostics.export", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.diagnostics_export.v2", "wpmmcc.res.diagnostic_bundle.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_REGISTRY_REFRESH: CommandDescriptor = desc("registry.refresh", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.registry_refresh.v2", "wpmmcc.res.registry_refresh.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_REGISTRY_SYNC_OFFICIAL: CommandDescriptor = desc("registry.sync_official", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.registry_sync_official.v2", "wpmmcc.res.registry_sync_official.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_MIRROR_PRESET_GET: CommandDescriptor = desc("mirror.preset.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_preset_get.v2", "wpmmcc.res.mirror_preset.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_MIRROR_PRESET_SET: CommandDescriptor = desc("mirror.preset.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.mirror_preset_set.v2", "wpmmcc.res.mirror_preset.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_SETTINGS_PROJECTS_DIR_GET: CommandDescriptor = desc("settings.projects_dir.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.settings_projects_dir_get.v2", "wpmmcc.res.settings_projects_dir.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SETTINGS_PROJECTS_DIR_SET: CommandDescriptor = desc("settings.projects_dir.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.settings_projects_dir_set.v2", "wpmmcc.res.settings_projects_dir.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_MIRROR_ROUTE_STATUS: CommandDescriptor = desc("mirror.route.status", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_route_status.v2", "wpmmcc.res.mirror_route_status.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_MIRROR_RESOLVE: CommandDescriptor = desc("mirror.resolve", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_resolve.v2", "wpmmcc.res.mirror_resolve.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_MIRROR_COMPAT_CHECK: CommandDescriptor = desc("mirror.compat.check", PermissionLevel::L0Read, None, "wpmmcc.cmd.mirror_compat_check.v2", "wpmmcc.res.mirror_compat_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_HW_SERIAL_LIST: CommandDescriptor = desc("hw.serial.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_serial_list.v2", "wpmmcc.res.serial_port_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_HW_SERIAL_READ: CommandDescriptor = desc("hw.serial.read", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_serial_read.v2", "wpmmcc.res.serial_read.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_BOARD_SYNC_EXTERNAL: CommandDescriptor = desc("board.sync.external", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.board_sync_external.v2", "wpmmcc.res.issue_sync.v2", IdempotencyMode::NonIdempotent, true, SURFACES_UI_CLI);
@@ -2463,8 +4313,16 @@ const DESC_WORKTREE_LIST: CommandDescriptor = desc("worktree.list", PermissionLe
 const DESC_WORKTREE_CREATE: CommandDescriptor = desc("worktree.create", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.worktree_create.v2", "wpmmcc.res.worktree_info.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_WORKTREE_REMOVE: CommandDescriptor = desc("worktree.remove", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.worktree_remove.v2", "wpmmcc.res.worktree_remove.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_CLOUD_TEMPLATES_LIST: CommandDescriptor = desc("cloud.templates.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_templates_list.v2", "wpmmcc.res.cloud_template_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_TEMPLATE_PREVIEW: CommandDescriptor = desc("cloud.template.preview", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_template_preview.v2", "wpmmcc.res.template_preview.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_CLOUD_TEMPLATE_INSTALL: CommandDescriptor = desc("cloud.template.install", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.cloud_template_install.v2", "wpmmcc.res.template_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_CLOUD_PUBLISH: CommandDescriptor = desc("template.cloud_publish", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.template_cloud_publish.v2", "wpmmcc.res.template_cloud_publish.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
 const DESC_CLOUD_SHARED_PROJECTS_LIST: CommandDescriptor = desc("cloud.shared_projects.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_shared_projects_list.v2", "wpmmcc.res.cloud_shared_project_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+
+const DESC_CLOUD_ORG_LIST: CommandDescriptor = desc("cloud.org.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_org_list.v2", "wpmmcc.res.cloud_org_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_ORG_CREATE: CommandDescriptor = desc("cloud.org.create", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.cloud_org_create.v2", "wpmmcc.res.cloud_org_create.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CLOUD_ORG_SKILL_CATALOG: CommandDescriptor = desc("cloud.org.skill.catalog", PermissionLevel::L0Read, None, "wpmmcc.cmd.cloud_org_skill_catalog.v2", "wpmmcc.res.cloud_org_skill_catalog.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CLOUD_ORG_SKILL_IMPORT: CommandDescriptor = desc("cloud.org.skill.import", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.cloud_org_skill_import.v2", "wpmmcc.res.cloud_org_skill_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CLOUD_ORG_P2P_EXPOSE: CommandDescriptor = desc("cloud.org.p2p.expose", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.cloud_org_p2p_expose.v2", "wpmmcc.res.cloud_org_p2p_expose.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 const DESC_P2P_NET_PUSH: CommandDescriptor = desc("p2p.net.push", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.p2p_net_push.v2", "wpmmcc.res.cloud_p2p_sync.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_P2P_NET_PULL: CommandDescriptor = desc("p2p.net.pull", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.p2p_net_pull.v2", "wpmmcc.res.cloud_p2p_sync.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
 const DESC_P2P_SYNC_INBOX: CommandDescriptor = desc("p2p.sync.inbox", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_sync_inbox.v2", "wpmmcc.res.p2p_inbox.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
@@ -2486,6 +4344,34 @@ const DESC_RUNNING_SERVICES_STOP_ALL: CommandDescriptor = desc("env.services.sto
 const DESC_ADAPTER_PREVIEW: CommandDescriptor = desc("agent.adapter.preview", PermissionLevel::L0Read, None, "wpmmcc.cmd.agent_adapter_preview.v2", "wpmmcc.res.adapter_change_preview.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_RELEASE_EXPORT_MANIFEST: CommandDescriptor = desc("release.export.manifest", PermissionLevel::L0Read, None, "wpmmcc.cmd.release_export_manifest.v2", "wpmmcc.res.release_export_manifest.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
 const DESC_SCHEMAS_EXPORT: CommandDescriptor = desc("schemas.export", PermissionLevel::L0Read, None, "wpmmcc.cmd.schemas_export.v2", "wpmmcc.res.schemas_export.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HW_DOCKER_ASSIST: CommandDescriptor = desc("hw.docker.assist", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.hw_docker_assist.v2", "wpmmcc.res.docker_assist.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_CAPABILITIES_LIST: CommandDescriptor = desc("container.capabilities.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_capabilities_list.v2", "wpmmcc.res.container_capabilities_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_RULES_SYNTHESIZE: CommandDescriptor = desc("container.rules.synthesize", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_rules_synthesize.v2", "wpmmcc.res.container_rules_synthesize.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_PROJECT_SMART_INIT: CommandDescriptor = desc("project.smart_init", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.project_smart_init.v2", "wpmmcc.res.project_init.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_TEMPLATE_SMART_CONFIGURE: CommandDescriptor = desc("template.smart_configure", PermissionLevel::L2ControlledEnv, None, "wpmmcc.cmd.template_smart_configure.v2", "wpmmcc.res.template_smart_configure.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_HW_SETUP_CHECK: CommandDescriptor = desc("hw.setup_check", PermissionLevel::L0Read, None, "wpmmcc.cmd.hw_setup_check.v2", "wpmmcc.res.setup_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HOST_PROFILE_GET: CommandDescriptor = desc("host.profile.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.host_profile_get.v2", "wpmmcc.res.host_profile.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HOST_FIT_POLICY_GET: CommandDescriptor = desc("host.fit.policy.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.host_fit_policy_get.v2", "wpmmcc.res.fit_policy.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_HOST_FIT_POLICY_SET: CommandDescriptor = desc("host.fit.policy.set", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.host_fit_policy_set.v2", "wpmmcc.res.fit_policy.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_HOST_FIT_EVALUATE: CommandDescriptor = desc("host.fit.evaluate", PermissionLevel::L0Read, None, "wpmmcc.cmd.host_fit_evaluate.v2", "wpmmcc.res.fit_decision.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SKILL_CATALOG: CommandDescriptor = desc("skill.catalog", PermissionLevel::L0Read, None, "wpmmcc.cmd.skill_catalog.v2", "wpmmcc.res.skill_catalog.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_SKILL_IMPORT: CommandDescriptor = desc("skill.import", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.skill_import.v2", "wpmmcc.res.skill_import.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_IMAGES_LIST: CommandDescriptor = desc("container.images.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.container_images_list.v2", "wpmmcc.res.container_images_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_CONTAINER_IMAGES_PRUNE: CommandDescriptor = desc("container.images.prune", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.container_images_prune.v2", "wpmmcc.res.container_images_prune.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_P2P_ENV_CHECK: CommandDescriptor = desc("p2p.env_check", PermissionLevel::L0Read, None, "wpmmcc.cmd.p2p_env_check.v2", "wpmmcc.res.p2p_env_check.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_TARGET_LIST: CommandDescriptor = desc("remote.target.list", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_target_list.v2", "wpmmcc.res.remote_target_list.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_TARGET_UPSERT: CommandDescriptor = desc("remote.target.upsert", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_target_upsert.v2", "wpmmcc.res.remote_target_summary.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_TARGET_REMOVE: CommandDescriptor = desc("remote.target.remove", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_target_remove.v2", "wpmmcc.res.remote_target_remove.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PLAN_GET: CommandDescriptor = desc("remote.plan.get", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_plan_get.v2", "wpmmcc.res.remote_plan.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PLAN_DIFF: CommandDescriptor = desc("remote.plan.diff", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_plan_diff.v2", "wpmmcc.res.remote_probe.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PLAN_PROPOSE: CommandDescriptor = desc("remote.plan.propose", PermissionLevel::L1LocalSoftWrite, None, "wpmmcc.cmd.remote_plan_propose.v2", "wpmmcc.res.remote_plan_proposal.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PLAN_APPLY: CommandDescriptor = desc("remote.plan.apply", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_plan_apply.v2", "wpmmcc.res.remote_plan.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
+const DESC_REMOTE_PROBE: CommandDescriptor = desc("remote.probe", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_probe.v2", "wpmmcc.res.remote_probe.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_DEPLOY: CommandDescriptor = desc("remote.deploy", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_deploy.v2", "wpmmcc.res.remote_deploy.v2", IdempotencyMode::IdempotentWithKey, true, SURFACES_UI_CLI);
+const DESC_REMOTE_ROLLBACK: CommandDescriptor = desc("remote.rollback", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_rollback.v2", "wpmmcc.res.remote_deploy.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_CLI);
+const DESC_REMOTE_LOGS: CommandDescriptor = desc("remote.logs", PermissionLevel::L0Read, None, "wpmmcc.cmd.remote_logs.v2", "wpmmcc.res.remote_logs.v2", IdempotencyMode::PureRead, false, SURFACES_UI_CLI);
+const DESC_REMOTE_LEASE_GRANT: CommandDescriptor = desc("remote.lease.grant", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_lease_grant.v2", "wpmmcc.res.remote_staging_lease.v2", IdempotencyMode::NonIdempotent, false, SURFACES_UI_ONLY);
+const DESC_REMOTE_LEASE_REVOKE: CommandDescriptor = desc("remote.lease.revoke", PermissionLevel::L3HumanOnly, None, "wpmmcc.cmd.remote_lease_revoke.v2", "wpmmcc.res.remote_staging_lease_revoke.v2", IdempotencyMode::IdempotentWithKey, false, SURFACES_UI_CLI);
 
 /// Complete registry of all control-plane commands and their security classifications.
 pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
@@ -2497,6 +4383,8 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_PROJECT_INIT,
     DESC_PROJECT_GIT_REMOTE_GET,
     DESC_PROJECT_GIT_REMOTE_SET,
+    DESC_PROJECT_GIT_IDENTITY_GET,
+    DESC_PROJECT_GIT_IDENTITY_SET,
     DESC_PROJECT_ORPHAN_VOLUMES_LIST,
     DESC_PROJECT_ORPHAN_VOLUME_CLEAR,
     DESC_BRIEF_GET,
@@ -2556,8 +4444,23 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_RUNTIME_INSTALL,
     DESC_TEMPLATE_CATALOG_OFFICIAL,
     DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
+    DESC_TEMPLATE_DEMO_RUN,
+    DESC_TEMPLATE_DEMO_STOP,
+    DESC_TEMPLATE_DEMO_PROMOTE,
+    DESC_ENV_CONTRAST_BUILD,
+    DESC_ENV_MANAGED_BIND,
+    DESC_ENV_MANAGED_UNBIND,
+    DESC_PROJECT_RESOURCES_LIST,
     DESC_DIAGNOSTICS_EXPORT,
     DESC_REGISTRY_REFRESH,
+    DESC_REGISTRY_SYNC_OFFICIAL,
+    DESC_MIRROR_PRESET_GET,
+    DESC_MIRROR_PRESET_SET,
+    DESC_SETTINGS_PROJECTS_DIR_GET,
+    DESC_SETTINGS_PROJECTS_DIR_SET,
+    DESC_MIRROR_ROUTE_STATUS,
+    DESC_MIRROR_RESOLVE,
+    DESC_MIRROR_COMPAT_CHECK,
     DESC_HW_SERIAL_LIST,
     DESC_HW_SERIAL_READ,
     DESC_BOARD_SYNC_EXTERNAL,
@@ -2565,8 +4468,15 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_WORKTREE_CREATE,
     DESC_WORKTREE_REMOVE,
     DESC_CLOUD_TEMPLATES_LIST,
+    DESC_CLOUD_TEMPLATE_PREVIEW,
     DESC_CLOUD_TEMPLATE_INSTALL,
+    DESC_TEMPLATE_CLOUD_PUBLISH,
     DESC_CLOUD_SHARED_PROJECTS_LIST,
+    DESC_CLOUD_ORG_LIST,
+    DESC_CLOUD_ORG_CREATE,
+    DESC_CLOUD_ORG_SKILL_CATALOG,
+    DESC_CLOUD_ORG_SKILL_IMPORT,
+    DESC_CLOUD_ORG_P2P_EXPOSE,
     DESC_P2P_NET_PUSH,
     DESC_P2P_NET_PULL,
     DESC_P2P_SYNC_INBOX,
@@ -2587,6 +4497,34 @@ pub const ALL_COMMAND_DESCRIPTORS: &[CommandDescriptor] = &[
     DESC_ADAPTER_PREVIEW,
     DESC_RELEASE_EXPORT_MANIFEST,
     DESC_SCHEMAS_EXPORT,
+    DESC_HW_DOCKER_ASSIST,
+    DESC_CONTAINER_CAPABILITIES_LIST,
+    DESC_CONTAINER_RULES_SYNTHESIZE,
+    DESC_PROJECT_SMART_INIT,
+    DESC_TEMPLATE_SMART_CONFIGURE,
+    DESC_HW_SETUP_CHECK,
+    DESC_HOST_PROFILE_GET,
+    DESC_HOST_FIT_POLICY_GET,
+    DESC_HOST_FIT_POLICY_SET,
+    DESC_HOST_FIT_EVALUATE,
+    DESC_SKILL_CATALOG,
+    DESC_SKILL_IMPORT,
+    DESC_CONTAINER_IMAGES_LIST,
+    DESC_CONTAINER_IMAGES_PRUNE,
+    DESC_P2P_ENV_CHECK,
+    DESC_REMOTE_TARGET_LIST,
+    DESC_REMOTE_TARGET_UPSERT,
+    DESC_REMOTE_TARGET_REMOVE,
+    DESC_REMOTE_PLAN_GET,
+    DESC_REMOTE_PLAN_DIFF,
+    DESC_REMOTE_PLAN_PROPOSE,
+    DESC_REMOTE_PLAN_APPLY,
+    DESC_REMOTE_PROBE,
+    DESC_REMOTE_DEPLOY,
+    DESC_REMOTE_ROLLBACK,
+    DESC_REMOTE_LOGS,
+    DESC_REMOTE_LEASE_GRANT,
+    DESC_REMOTE_LEASE_REVOKE,
 ];
 
 impl CommandRequest {
@@ -2601,6 +4539,8 @@ impl CommandRequest {
             Self::ProjectInit { .. } => &DESC_PROJECT_INIT,
             Self::ProjectGitRemoteGet { .. } => &DESC_PROJECT_GIT_REMOTE_GET,
             Self::ProjectGitRemoteSet { .. } => &DESC_PROJECT_GIT_REMOTE_SET,
+            Self::ProjectGitIdentityGet => &DESC_PROJECT_GIT_IDENTITY_GET,
+            Self::ProjectGitIdentitySet { .. } => &DESC_PROJECT_GIT_IDENTITY_SET,
             Self::ProjectOrphanVolumesList => &DESC_PROJECT_ORPHAN_VOLUMES_LIST,
             Self::ProjectOrphanVolumeClear { .. } => &DESC_PROJECT_ORPHAN_VOLUME_CLEAR,
             Self::BriefGet { .. } => &DESC_BRIEF_GET,
@@ -2660,8 +4600,23 @@ impl CommandRequest {
             Self::RuntimeInstall { .. } => &DESC_RUNTIME_INSTALL,
             Self::TemplateCatalogOfficial => &DESC_TEMPLATE_CATALOG_OFFICIAL,
             Self::TemplateInstantiateOfficial { .. } => &DESC_TEMPLATE_INSTANTIATE_OFFICIAL,
+            Self::TemplateDemoRun { .. } => &DESC_TEMPLATE_DEMO_RUN,
+            Self::TemplateDemoStop { .. } => &DESC_TEMPLATE_DEMO_STOP,
+            Self::TemplateDemoPromote { .. } => &DESC_TEMPLATE_DEMO_PROMOTE,
+            Self::EnvContrastBuild { .. } => &DESC_ENV_CONTRAST_BUILD,
+            Self::EnvManagedBind { .. } => &DESC_ENV_MANAGED_BIND,
+            Self::EnvManagedUnbind { .. } => &DESC_ENV_MANAGED_UNBIND,
+            Self::ProjectResourcesList => &DESC_PROJECT_RESOURCES_LIST,
             Self::DiagnosticsExport { .. } => &DESC_DIAGNOSTICS_EXPORT,
             Self::RegistryRefresh { .. } => &DESC_REGISTRY_REFRESH,
+            Self::RegistrySyncOfficial { .. } => &DESC_REGISTRY_SYNC_OFFICIAL,
+            Self::MirrorPresetGet => &DESC_MIRROR_PRESET_GET,
+            Self::MirrorPresetSet { .. } => &DESC_MIRROR_PRESET_SET,
+            Self::SettingsProjectsDirGet => &DESC_SETTINGS_PROJECTS_DIR_GET,
+            Self::SettingsProjectsDirSet { .. } => &DESC_SETTINGS_PROJECTS_DIR_SET,
+            Self::MirrorRouteStatus { .. } => &DESC_MIRROR_ROUTE_STATUS,
+            Self::MirrorResolve { .. } => &DESC_MIRROR_RESOLVE,
+            Self::MirrorCompatCheck { .. } => &DESC_MIRROR_COMPAT_CHECK,
             Self::HardwareSerialList => &DESC_HW_SERIAL_LIST,
             Self::HardwareSerialRead { .. } => &DESC_HW_SERIAL_READ,
             Self::BoardSyncExternal { .. } => &DESC_BOARD_SYNC_EXTERNAL,
@@ -2669,8 +4624,15 @@ impl CommandRequest {
             Self::WorktreeCreate { .. } => &DESC_WORKTREE_CREATE,
             Self::WorktreeRemove { .. } => &DESC_WORKTREE_REMOVE,
             Self::CloudTemplatesList { .. } => &DESC_CLOUD_TEMPLATES_LIST,
+            Self::CloudTemplatePreview { .. } => &DESC_CLOUD_TEMPLATE_PREVIEW,
             Self::CloudTemplateInstall { .. } => &DESC_CLOUD_TEMPLATE_INSTALL,
+            Self::TemplateCloudPublish { .. } => &DESC_TEMPLATE_CLOUD_PUBLISH,
             Self::CloudSharedProjectsList => &DESC_CLOUD_SHARED_PROJECTS_LIST,
+            Self::CloudOrgList => &DESC_CLOUD_ORG_LIST,
+            Self::CloudOrgCreate { .. } => &DESC_CLOUD_ORG_CREATE,
+            Self::CloudOrgSkillCatalog { .. } => &DESC_CLOUD_ORG_SKILL_CATALOG,
+            Self::CloudOrgSkillImport { .. } => &DESC_CLOUD_ORG_SKILL_IMPORT,
+            Self::CloudOrgP2pExpose { .. } => &DESC_CLOUD_ORG_P2P_EXPOSE,
             Self::P2pNetPush { .. } => &DESC_P2P_NET_PUSH,
             Self::P2pNetPull { .. } => &DESC_P2P_NET_PULL,
             Self::P2pSyncInbox { .. } => &DESC_P2P_SYNC_INBOX,
@@ -2691,6 +4653,34 @@ impl CommandRequest {
             Self::AdapterPreview { .. } => &DESC_ADAPTER_PREVIEW,
             Self::ReleaseExportManifest => &DESC_RELEASE_EXPORT_MANIFEST,
             Self::SchemasExport => &DESC_SCHEMAS_EXPORT,
+            Self::HwDockerAssist { .. } => &DESC_HW_DOCKER_ASSIST,
+            Self::ContainerCapabilitiesList => &DESC_CONTAINER_CAPABILITIES_LIST,
+            Self::ContainerRulesSynthesize { .. } => &DESC_CONTAINER_RULES_SYNTHESIZE,
+            Self::ProjectSmartInit { .. } => &DESC_PROJECT_SMART_INIT,
+            Self::TemplateSmartConfigure { .. } => &DESC_TEMPLATE_SMART_CONFIGURE,
+            Self::HwSetupCheck { .. } => &DESC_HW_SETUP_CHECK,
+            Self::HostProfileGet => &DESC_HOST_PROFILE_GET,
+            Self::HostFitPolicyGet => &DESC_HOST_FIT_POLICY_GET,
+            Self::HostFitPolicySet { .. } => &DESC_HOST_FIT_POLICY_SET,
+            Self::HostFitEvaluate { .. } => &DESC_HOST_FIT_EVALUATE,
+            Self::SkillCatalog => &DESC_SKILL_CATALOG,
+            Self::SkillImport { .. } => &DESC_SKILL_IMPORT,
+            Self::ContainerImagesList => &DESC_CONTAINER_IMAGES_LIST,
+            Self::ContainerImagesPrune { .. } => &DESC_CONTAINER_IMAGES_PRUNE,
+            Self::P2pEnvCheck => &DESC_P2P_ENV_CHECK,
+            Self::RemoteTargetList => &DESC_REMOTE_TARGET_LIST,
+            Self::RemoteTargetUpsert { .. } => &DESC_REMOTE_TARGET_UPSERT,
+            Self::RemoteTargetRemove { .. } => &DESC_REMOTE_TARGET_REMOVE,
+            Self::RemotePlanGet { .. } => &DESC_REMOTE_PLAN_GET,
+            Self::RemotePlanDiff { .. } => &DESC_REMOTE_PLAN_DIFF,
+            Self::RemotePlanPropose { .. } => &DESC_REMOTE_PLAN_PROPOSE,
+            Self::RemotePlanApply { .. } => &DESC_REMOTE_PLAN_APPLY,
+            Self::RemoteProbe { .. } => &DESC_REMOTE_PROBE,
+            Self::RemoteDeploy { .. } => &DESC_REMOTE_DEPLOY,
+            Self::RemoteRollback { .. } => &DESC_REMOTE_ROLLBACK,
+            Self::RemoteLogs { .. } => &DESC_REMOTE_LOGS,
+            Self::RemoteStagingLeaseGrant { .. } => &DESC_REMOTE_LEASE_GRANT,
+            Self::RemoteStagingLeaseRevoke { .. } => &DESC_REMOTE_LEASE_REVOKE,
         }
     }
 
@@ -2714,13 +4704,17 @@ impl CommandRequest {
             | Self::ProjectList
             | Self::ProjectSearch { .. }
             | Self::ProjectGitRemoteGet { .. }
+            | Self::ProjectGitIdentityGet
             | Self::ProjectOrphanVolumesList
             | Self::ChangeDeltaList
             | Self::SecretListKeys { .. }
             | Self::TemplatePreview { .. }
             | Self::CloudSessionStatus
             | Self::CloudTemplatesList { .. }
+            | Self::CloudTemplatePreview { .. }
             | Self::CloudSharedProjectsList
+            | Self::CloudOrgList
+            | Self::CloudOrgSkillCatalog { .. }
             | Self::P2pIdentity
             | Self::P2pSyncInbox { .. }
             | Self::RuntimeCatalogList
@@ -2738,7 +4732,28 @@ impl CommandRequest {
             | Self::RunningServicesList
             | Self::AdapterPreview { .. }
             | Self::ReleaseExportManifest
-            | Self::SchemasExport => PermissionLevel::L0Read,
+            | Self::SchemasExport
+            | Self::ContainerCapabilitiesList
+            | Self::ContainerRulesSynthesize { .. }
+            | Self::HwSetupCheck { .. }
+            | Self::HostProfileGet
+            | Self::HostFitPolicyGet
+            | Self::HostFitEvaluate { .. }
+            | Self::SkillCatalog
+            | Self::ContainerImagesList
+            | Self::P2pEnvCheck
+            | Self::MirrorPresetGet
+            | Self::SettingsProjectsDirGet
+            | Self::EnvContrastBuild { .. }
+            | Self::ProjectResourcesList
+            | Self::MirrorRouteStatus { .. }
+            | Self::MirrorResolve { .. }
+            | Self::MirrorCompatCheck { .. }
+            | Self::RemoteTargetList
+            | Self::RemotePlanGet { .. }
+            | Self::RemotePlanDiff { .. }
+            | Self::RemoteProbe { .. }
+            | Self::RemoteLogs { .. } => PermissionLevel::L0Read,
             Self::EnvControl {
                 action: EnvAction::Status,
                 ..
@@ -2756,12 +4771,26 @@ impl CommandRequest {
             | Self::ChangeDeltaCreate { .. }
             | Self::P2pSyncPack { .. }
             | Self::DiagnosticsExport { .. }
-            | Self::BoardReleaseLease { .. } => PermissionLevel::L1LocalSoftWrite,
+            | Self::BoardReleaseLease { .. }
+            | Self::RegistrySyncOfficial { .. }
+            | Self::MirrorPresetSet { .. }
+            | Self::SettingsProjectsDirSet { .. }
+            | Self::HostFitPolicySet { .. }
+            | Self::SkillImport { .. }
+            | Self::CloudOrgCreate { .. }
+            | Self::CloudOrgSkillImport { .. }
+            | Self::CloudOrgP2pExpose { .. }
+            | Self::ProjectGitIdentitySet { .. }
+            | Self::EnvManagedBind { .. }
+            | Self::EnvManagedUnbind { .. }
+            | Self::RemotePlanPropose { .. } => PermissionLevel::L1LocalSoftWrite,
             Self::ProjectInit { .. }
+            | Self::ProjectSmartInit { .. }
+            | Self::TemplateSmartConfigure { .. }
             | Self::EnvControl { .. }
             | Self::TestRun { .. }
             | Self::ReleasePrepare { .. }
-            |             Self::TemplatePack { .. }
+            | Self::TemplatePack { .. }
             | Self::TemplateValidate { .. }
             | Self::GithubSoftScan { .. }
             | Self::P2pAssistPropose { .. }
@@ -2793,17 +4822,30 @@ impl CommandRequest {
             | Self::CloudSharedProjectInvite { .. }
             | Self::ProjectSetExecTrusted { .. }
             | Self::CloudTemplateInstall { .. }
+            | Self::TemplateCloudPublish { .. }
             | Self::P2pSyncApply { .. }
             | Self::P2pAssistApprove { .. }
             | Self::P2pNetPull { .. }
             | Self::HwMigrateStorage { .. }
             | Self::HwWslAssist { .. }
+            | Self::HwDockerAssist { .. }
+            | Self::ContainerImagesPrune { .. }
             | Self::RuntimeInstall { .. }
             | Self::TemplateInstantiateOfficial { .. }
+            | Self::TemplateDemoRun { .. }
+            | Self::TemplateDemoStop { .. }
+            | Self::TemplateDemoPromote { .. }
             | Self::RegistryRefresh { .. }
             | Self::BoardSyncExternal { .. }
             | Self::WorktreeCreate { .. }
-            | Self::WorktreeRemove { .. } => PermissionLevel::L3HumanOnly,
+            | Self::WorktreeRemove { .. }
+            | Self::RemoteTargetUpsert { .. }
+            | Self::RemoteTargetRemove { .. }
+            | Self::RemotePlanApply { .. }
+            | Self::RemoteDeploy { .. }
+            | Self::RemoteRollback { .. }
+            | Self::RemoteStagingLeaseGrant { .. }
+            | Self::RemoteStagingLeaseRevoke { .. } => PermissionLevel::L3HumanOnly,
         }
     }
 
@@ -2818,6 +4860,21 @@ impl CommandRequest {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn comp04_validation_attestation_prefers_original_json_bytes() {
+        // Original wire JSON with non-BTree key order; typed round-trip must not be required
+        // when verifying against the caller's original canonicalized Value tree.
+        let raw = r#"{"version":"1.0.0","schema_version":"1.0","template_id":"t1","package_sha256":"aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899","level":"instantiate","recipe_valid":true,"parser_contract_version":"1.1","host":{"os":"linux"},"smoke_results":[],"created_at":"2026-01-01T00:00:00Z","client_attestation":"wpmmcc-validation-ed25519-v1;key_id=dead;signature=cafe","warnings":[]}"#;
+        let from_raw = validation_attestation_message_from_raw_json(raw).unwrap();
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap();
+        let from_value = validation_attestation_message_from_value(value).unwrap();
+        assert_eq!(from_raw, from_value);
+        assert!(!from_raw.windows(b"client_attestation".len()).any(|w| w == b"client_attestation"));
+        assert!(is_supported_validation_bundle_schema("1.0"));
+        assert!(!is_supported_validation_bundle_schema("9.9"));
+        assert!(!is_supported_validation_bundle_schema(""));
+    }
 
     #[test]
     fn all_l3_descriptors_never_expose_mcp_tools() {
@@ -2841,8 +4898,15 @@ mod tests {
             CommandRequest::CloudTemplatesList {
                 api_base_url: None,
                 profile: None,
+                primary_category: None,
                 category: None,
                 source: None,
+                limit: None,
+                cursor: None,
+            },
+            CommandRequest::CloudTemplatePreview {
+                api_base_url: None,
+                template_id: "tpl_1".into(),
             },
             CommandRequest::CloudTemplateInstall {
                 api_base_url: None,
@@ -2850,8 +4914,42 @@ mod tests {
                 dest_dir: "/tmp/demo".into(),
                 project_name: "Demo".into(),
                 overwrite: false,
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateCloudPublish {
+                api_base_url: None,
+                template_path: "demo.tplpkg".into(),
+                validation_bundle_path: None,
+                target_template_id: None,
+                slug: Some("demo".into()),
+                name: Some("Demo".into()),
+                version: Some("1.0.0".into()),
+                description: None,
+                primary_category: Some("app-backend".into()),
+                category: Some("fullstack".into()),
+                visibility: Some("free_public".into()),
+                changelog: None,
+                tags: vec![],
+                license: None,
+                upstream_url: None,
+                org_id: None,
             },
             CommandRequest::CloudSharedProjectsList,
+            CommandRequest::CloudOrgList,
+            CommandRequest::CloudOrgCreate { name: "Acme".into(), slug: None },
+            CommandRequest::CloudOrgSkillCatalog { org_id: "org_1".into() },
+            CommandRequest::CloudOrgSkillImport {
+                org_id: "org_1".into(),
+                skill_id: "oskill_1".into(),
+                scope: "user".into(),
+                project_dir: None,
+            },
+            CommandRequest::CloudOrgP2pExpose {
+                org_id: "org_1".into(),
+                shared_project_id: "shr_1".into(),
+                service_name: "web".into(),
+                expires_in_hours: Some(2),
+            },
             CommandRequest::P2pNetPush {
                 shared_project_id: "shr_1".into(),
                 relay_url: "http://127.0.0.1:8788".into(),
@@ -2887,6 +4985,74 @@ mod tests {
     }
 
     #[test]
+    fn org_seat_cloud_org_commands_are_ui_cli_only_and_wire_roundtrip() {
+        let cases = [
+            (
+                CommandRequest::CloudOrgList,
+                "cloud.org.list",
+                PermissionLevel::L0Read,
+            ),
+            (
+                CommandRequest::CloudOrgCreate {
+                    name: "Acme".into(),
+                    slug: Some("acme".into()),
+                },
+                "cloud.org.create",
+                PermissionLevel::L1LocalSoftWrite,
+            ),
+            (
+                CommandRequest::CloudOrgSkillCatalog {
+                    org_id: "org_abc".into(),
+                },
+                "cloud.org.skill.catalog",
+                PermissionLevel::L0Read,
+            ),
+            (
+                CommandRequest::CloudOrgSkillImport {
+                    org_id: "org_abc".into(),
+                    skill_id: "oskill_1".into(),
+                    scope: "project".into(),
+                    project_dir: Some("/tmp/p".into()),
+                },
+                "cloud.org.skill.import",
+                PermissionLevel::L1LocalSoftWrite,
+            ),
+            (
+                CommandRequest::CloudOrgP2pExpose {
+                    org_id: "org_abc".into(),
+                    shared_project_id: "shr_1".into(),
+                    service_name: "web".into(),
+                    expires_in_hours: Some(2),
+                },
+                "cloud.org.p2p.expose",
+                PermissionLevel::L1LocalSoftWrite,
+            ),
+        ];
+
+        for (req, id, level) in cases {
+            assert_eq!(req.command_id(), id);
+            assert_eq!(req.permission_level(), level);
+            assert!(!req.is_mcp_exposed(), "{id} must stay off MCP");
+            let desc = req.descriptor();
+            assert_eq!(desc.command_id, id);
+            assert!(desc.mcp_tool_name.is_none());
+            assert!(!desc.supported_surfaces.contains(&CommandSurface::Mcp));
+            assert!(desc.supported_surfaces.contains(&CommandSurface::Ui));
+            assert!(desc.supported_surfaces.contains(&CommandSurface::Cli));
+
+            let wire = serde_json::to_value(&req).unwrap();
+            let back: CommandRequest = serde_json::from_value(wire).unwrap();
+            assert_eq!(back.command_id(), id);
+        }
+
+        let mcp_tools: BTreeSet<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter_map(|d| d.mcp_tool_name)
+            .collect();
+        assert_eq!(mcp_tools.len(), 11, "org commands must not expand MCP tools");
+    }
+
+    #[test]
     fn error_codes_serialize_in_screaming_snake_case() {
         let raw = serde_json::to_string(&ErrorCode::AuthHumanApprovalRequired).unwrap();
         assert_eq!(raw, "\"AUTH_HUMAN_APPROVAL_REQUIRED\"");
@@ -2901,13 +5067,16 @@ mod tests {
             CommandRequest::CloudTemplatesList {
                 api_base_url: None,
                 profile: None,
+                primary_category: None,
                 category: None,
                 source: None,
+                limit: None,
+                cursor: None,
             }
         );
 
         let filtered_req: CommandRequest = serde_json::from_str(
-            r#"{"command":"cloud_templates_list","params":{"api_base_url":"https://api.wpmmcc.dev","profile":"web","category":"cms","source":"official"}}"#,
+            r#"{"command":"cloud_templates_list","params":{"api_base_url":"https://api.wpmmcc.dev","profile":"web","category":"cms","source":"official","limit":25,"cursor":"cur_abc"}}"#,
         )
         .unwrap();
         assert_eq!(
@@ -2915,8 +5084,11 @@ mod tests {
             CommandRequest::CloudTemplatesList {
                 api_base_url: Some("https://api.wpmmcc.dev".into()),
                 profile: Some("web".into()),
+                primary_category: None,
                 category: Some("cms".into()),
                 source: Some("official".into()),
+                limit: Some(25),
+                cursor: Some("cur_abc".into()),
             }
         );
 
@@ -3061,7 +5233,7 @@ mod tests {
 
     #[test]
     fn a02_all_command_descriptors_complete_and_mcp_l3_excluded() {
-        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 98);
+        assert_eq!(ALL_COMMAND_DESCRIPTORS.len(), 150);
 
         let mut seen_ids = BTreeSet::new();
         for desc in ALL_COMMAND_DESCRIPTORS {
@@ -3125,11 +5297,20 @@ mod tests {
                 url: "https://github.com/example/repo.git".into(),
                 name: "origin".into(),
             },
+            CommandRequest::ProjectGitIdentityGet,
+            CommandRequest::ProjectGitIdentitySet {
+                user_name: "Ada".into(),
+                user_email: "ada@example.com".into(),
+            },
             CommandRequest::ProjectOrphanVolumesList,
             CommandRequest::ProjectOrphanVolumeClear {
                 tombstone_id: "ovt_1".into(),
             },
-            CommandRequest::BriefGet { include_standards: true, include_open_issues: true },
+            CommandRequest::BriefGet {
+                include_standards: true,
+                include_open_issues: true,
+                include_associated_resources: true,
+            },
             CommandRequest::SpecGet,
             CommandRequest::SpecPropose {
                 title: "t".into(),
@@ -3171,6 +5352,9 @@ mod tests {
                 page_url: None,
                 expected_behavior: None,
                 repro_steps: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             },
             CommandRequest::IssueResolve {
                 issue_id: "i".into(),
@@ -3184,7 +5368,8 @@ mod tests {
                 id: "id".into(),
                 title: "t".into(),
                 content: "c".into(),
-            },
+                    expected_sha256: None,
+                },
             CommandRequest::SecretSet { key: "k".into(), value: "v".into(), env_profile: "dev".into() },
             CommandRequest::VcsCheckpointStatus,
             CommandRequest::VcsCheckpointCreate { note: "n".into() },
@@ -3217,6 +5402,9 @@ mod tests {
                 clean_skeleton: true,
                 extra_managed_paths: vec![],
                 migrations: None,
+                primary_category: None,
+                category: None,
+                wizard_fields: vec![],
             },
             CommandRequest::TemplatePreview { template_path: "p".into() },
             CommandRequest::TemplateImport {
@@ -3240,6 +5428,7 @@ mod tests {
                 accept_delete_paths: vec![],
                 accept_renames: vec![],
                 wizard_answers: BTreeMap::new(),
+                allow_signer_change: false,
             },
             CommandRequest::TemplateAdopt {
                 template_path: "p".into(),
@@ -3259,6 +5448,7 @@ mod tests {
                 dest_dir: None,
                 ensure_governance: false,
                 project_name: None,
+                project_profile: None,
             },
             CommandRequest::TemplateTrustReset { registry_url: None },
             CommandRequest::CloudSessionStatus,
@@ -3292,6 +5482,7 @@ mod tests {
                 source_url: None,
                 expected_sha256: None,
                 offline_archive: None,
+                version: None,
             },
             CommandRequest::TemplateCatalogOfficial,
             CommandRequest::TemplateInstantiateOfficial {
@@ -3300,8 +5491,78 @@ mod tests {
                 project_name: "n".into(),
                 overwrite: false,
             },
+            CommandRequest::TemplateDemoRun {
+                template_id: "official-web-vite-api".into(),
+            },
+            CommandRequest::TemplateDemoStop {
+                demo_run_id: "demo_abc".into(),
+                purge: true,
+            },
+            CommandRequest::TemplateDemoPromote {
+                demo_run_id: "demo_abc".into(),
+                dest_dir: "d".into(),
+                project_name: "n".into(),
+                overwrite: false,
+            },
+            CommandRequest::EnvContrastBuild {
+                left: EnvContrastSideInput {
+                    env_id: "env_a".into(),
+                    label: "A".into(),
+                    status: "ready".into(),
+                    preview_url: None,
+                    image_refs: vec![],
+                    notes_excerpt: None,
+                },
+                right: EnvContrastSideInput {
+                    env_id: "env_b".into(),
+                    label: "B".into(),
+                    status: "blocked".into(),
+                    preview_url: None,
+                    image_refs: vec![],
+                    notes_excerpt: None,
+                },
+                task_label: Some("t14".into()),
+            },
+            CommandRequest::EnvManagedBind {
+                env_project_id: "env_1".into(),
+                project_id: "proj_a".into(),
+                worktree_id: None,
+                canonical_root_path: "/tmp/wpmmcc-fixture/env_1".into(),
+                compose_project_name: "wpmmcc-env-1".into(),
+                lease_namespace: "env_1".into(),
+            },
+            CommandRequest::EnvManagedUnbind {
+                env_project_id: "env_1".into(),
+                require_stopped: false,
+                retain_running: false,
+                delete_volumes: false,
+            },
+            CommandRequest::ProjectResourcesList,
             CommandRequest::DiagnosticsExport { output_path: "o".into() },
             CommandRequest::RegistryRefresh { url: "u".into(), public_key_b64: "k".into() },
+            CommandRequest::RegistrySyncOfficial { api_base_url: None, force: false },
+            CommandRequest::MirrorPresetGet,
+            CommandRequest::MirrorPresetSet { preset: "auto".into() },
+            CommandRequest::SettingsProjectsDirGet,
+            CommandRequest::SettingsProjectsDirSet {
+                dir: "/tmp/wpmmcc-projects".into(),
+            },
+            CommandRequest::MirrorRouteStatus { probe: false },
+            CommandRequest::MirrorResolve {
+                kind: "runtime".into(),
+                query: "node".into(),
+                version: Some("20".into()),
+                preset: None,
+                target_os: None,
+                target_arch: None,
+                cuda: None,
+            },
+            CommandRequest::MirrorCompatCheck {
+                check_remote: false,
+                target_tool: None,
+                target_version: None,
+                preset: None,
+            },
             CommandRequest::HardwareSerialList,
             CommandRequest::HardwareSerialRead { port: "/dev/null".into(), max_lines: None },
             CommandRequest::BoardSyncExternal {
@@ -3317,8 +5578,15 @@ mod tests {
             CommandRequest::CloudTemplatesList {
                 api_base_url: None,
                 profile: None,
+                primary_category: None,
                 category: None,
                 source: None,
+                limit: None,
+                cursor: None,
+            },
+            CommandRequest::CloudTemplatePreview {
+                api_base_url: None,
+                template_id: "t".into(),
             },
             CommandRequest::CloudTemplateInstall {
                 api_base_url: None,
@@ -3326,8 +5594,42 @@ mod tests {
                 dest_dir: "d".into(),
                 project_name: "n".into(),
                 overwrite: false,
+                wizard_answers: BTreeMap::new(),
+            },
+            CommandRequest::TemplateCloudPublish {
+                api_base_url: None,
+                template_path: "p".into(),
+                validation_bundle_path: None,
+                target_template_id: None,
+                slug: None,
+                name: None,
+                version: None,
+                description: None,
+                primary_category: None,
+                category: None,
+                visibility: None,
+                changelog: None,
+                tags: vec![],
+                license: None,
+                upstream_url: None,
+                org_id: None,
             },
             CommandRequest::CloudSharedProjectsList,
+            CommandRequest::CloudOrgList,
+            CommandRequest::CloudOrgCreate { name: "Acme".into(), slug: None },
+            CommandRequest::CloudOrgSkillCatalog { org_id: "org_1".into() },
+            CommandRequest::CloudOrgSkillImport {
+                org_id: "org_1".into(),
+                skill_id: "oskill_1".into(),
+                scope: "user".into(),
+                project_dir: None,
+            },
+            CommandRequest::CloudOrgP2pExpose {
+                org_id: "org_1".into(),
+                shared_project_id: "shr_1".into(),
+                service_name: "web".into(),
+                expires_in_hours: Some(2),
+            },
             CommandRequest::P2pNetPush {
                 shared_project_id: "s".into(),
                 relay_url: "r".into(),
@@ -3384,6 +5686,7 @@ mod tests {
             CommandRequest::ProjectSetExecTrusted {
                 project_id: "proj_1".into(),
                 trusted: true,
+                release_quarantine: false,
             },
             CommandRequest::CheckpointRestorePreview {
                 checkpoint_id: "cp_1".into(),
@@ -3397,6 +5700,149 @@ mod tests {
             },
             CommandRequest::ReleaseExportManifest,
             CommandRequest::SchemasExport,
+            CommandRequest::HwDockerAssist {
+                execute: false,
+                action: "oss_default".into(),
+                preset: "auto".into(),
+                memory_mb: Some(4096),
+                cpus: Some(4),
+            },
+            CommandRequest::ContainerCapabilitiesList,
+            CommandRequest::ContainerRulesSynthesize {
+                input: ContainerSynthesisInput {
+                    project_name: "Demo".into(),
+                    profile: ProjectProfile::Web,
+                    archetype: Some("web.fullstack".into()),
+                    capabilities: vec![],
+                    scan_dir: None,
+                    runtime_preference: None,
+                    include_compose: None,
+                },
+            },
+            CommandRequest::ProjectSmartInit {
+                dir: ".".into(),
+                input: ContainerSynthesisInput {
+                    project_name: "Demo".into(),
+                    profile: ProjectProfile::Web,
+                    archetype: Some("web.fullstack".into()),
+                    capabilities: vec![],
+                    scan_dir: None,
+                    runtime_preference: None,
+                    include_compose: None,
+                },
+                overwrite: false,
+            },
+            CommandRequest::TemplateSmartConfigure {
+                input: ContainerSynthesisInput {
+                    project_name: "Demo".into(),
+                    profile: ProjectProfile::Web,
+                    archetype: Some("web.fullstack".into()),
+                    capabilities: vec![],
+                    scan_dir: None,
+                    runtime_preference: None,
+                    include_compose: None,
+                },
+                overwrite: false,
+            },
+            CommandRequest::HwSetupCheck {
+                probe_mirrors: false,
+            },
+            CommandRequest::HostProfileGet,
+            CommandRequest::HostFitPolicyGet,
+            CommandRequest::HostFitPolicySet {
+                overrides: FitPolicyOverridesDto::default(),
+                reset_to_recommended: false,
+            },
+            CommandRequest::HostFitEvaluate {
+                intent: FitIntent::Browse,
+                requirements: FitRequirementDto::default(),
+                force: false,
+            },
+            CommandRequest::SkillCatalog,
+            CommandRequest::SkillImport {
+                skill_id: "wpmmcc-workflow".into(),
+                scope: "user".into(),
+                project_dir: None,
+                force: false,
+            },
+            CommandRequest::ContainerImagesList,
+            CommandRequest::ContainerImagesPrune { execute: false },
+            CommandRequest::P2pEnvCheck,
+            CommandRequest::RemoteTargetList,
+            CommandRequest::RemoteTargetUpsert {
+                target_id: "prod-1".into(),
+                display_name: "Prod 1".into(),
+                env_tier: "production".into(),
+                connection_kind: "ssh".into(),
+                host: "127.0.0.1".into(),
+                mesh_ip: None,
+                port: 22,
+                os: Some("linux".into()),
+                arch: Some("amd64".into()),
+                ssh_username: Some("deploy".into()),
+                host_key_sha256: None,
+                ssh_privkey: None,
+                ssh_passphrase: None,
+                ssh_password: None,
+                panel_api_base: None,
+                panel_tls_insecure: false,
+                panel_endpoint_id: None,
+                panel_api_token: None,
+                capabilities: vec![],
+                labels: vec![],
+            },
+            CommandRequest::RemoteTargetRemove {
+                target_id: "prod-1".into(),
+                purge_credentials: false,
+            },
+            CommandRequest::RemotePlanGet { profile_name: None },
+            CommandRequest::RemotePlanDiff {
+                profile_name: None,
+                proposal_id: None,
+            },
+            CommandRequest::RemotePlanPropose {
+                expected_revision: Some(1),
+                summary_plain: "Split AI service".into(),
+                plan_profile: RemotePlanProfileDto {
+                    profile_name: "staging".into(),
+                    env_tier: "staging".into(),
+                    strategy: "direct_ssh_container".into(),
+                    domain: None,
+                    tls_mode: "caddy_auto".into(),
+                    preserve_volumes: true,
+                    preserve_remote_env: true,
+                    interconnect: "tailscale_mesh_preferred".into(),
+                    mirror_preset_override: None,
+                    bindings: vec![],
+                    cluster_spec: None,
+                },
+            },
+            CommandRequest::RemotePlanApply {
+                proposal_id: Some("rdelta_1".into()),
+                expected_revision: None,
+                plan_profile: None,
+                activate_profile: None,
+            },
+            CommandRequest::RemoteProbe { profile_name: None },
+            CommandRequest::RemoteDeploy {
+                profile_name: None,
+                version: None,
+            },
+            CommandRequest::RemoteRollback {
+                profile_name: None,
+                service_id: None,
+                to_release: None,
+            },
+            CommandRequest::RemoteLogs {
+                profile_name: None,
+                service_id: "api".into(),
+                tail: Some(50),
+            },
+            CommandRequest::RemoteStagingLeaseGrant {
+                profile_name: "staging".into(),
+                ttl_minutes: Some(30),
+            },
+            CommandRequest::RemoteStagingLeaseRevoke { lease_id: None },
         ];
 
         assert_eq!(all_requests.len(), ALL_COMMAND_DESCRIPTORS.len());
@@ -3542,6 +5988,7 @@ mod tests {
             accept_delete_paths: vec!["deploy/old.yml".into()],
             accept_renames: vec!["deploy/a.yml->deploy/b.yml".into()],
             wizard_answers: BTreeMap::new(),
+            allow_signer_change: false,
         };
         assert_eq!(upg_mig.permission_level(), PermissionLevel::L3HumanOnly);
         assert!(!upg_mig.is_mcp_exposed());
@@ -3693,6 +6140,245 @@ mod tests {
         for key in ["wpmmcc.json", "run.json", "board", "issues", "specs"] {
             assert!(map.contains_key(key), "missing schema for {key}");
             assert!(map[key].is_object(), "schema for {key} must be JSON object");
+        }
+    }
+
+    /// T04 stays CLI-only; T14 contrast + T15 bind/unbind are UI+CLI (Owner panels); none on MCP.
+    #[test]
+    fn t14_t15_cli_only_env_contrast_and_managed_env_descriptors() {
+        let desc = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .find(|d| d.command_id == "project.resources.list")
+            .expect("missing descriptor project.resources.list");
+        assert_eq!(desc.supported_surfaces, SURFACES_CLI_ONLY);
+        assert!(desc.mcp_tool_name.is_none());
+        assert!(!desc.supported_surfaces.contains(&CommandSurface::Ui));
+        assert!(!desc.supported_surfaces.contains(&CommandSurface::Mcp));
+        for id in [
+            "env.contrast.build",
+            "env.managed.bind",
+            "env.managed.unbind",
+        ] {
+            let desc = ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .find(|d| d.command_id == id)
+                .unwrap_or_else(|| panic!("missing descriptor {id}"));
+            assert_eq!(desc.supported_surfaces, SURFACES_UI_CLI);
+            assert!(desc.mcp_tool_name.is_none());
+            assert!(desc.supported_surfaces.contains(&CommandSurface::Ui));
+            assert!(desc.supported_surfaces.contains(&CommandSurface::Cli));
+            assert!(!desc.supported_surfaces.contains(&CommandSurface::Mcp));
+        }
+        assert_eq!(
+            CommandRequest::ProjectResourcesList.command_id(),
+            "project.resources.list"
+        );
+        assert_eq!(
+            CommandRequest::ProjectResourcesList.permission_level(),
+            PermissionLevel::L0Read
+        );
+        assert!(!CommandRequest::ProjectResourcesList.is_mcp_exposed());
+        assert_eq!(
+            CommandRequest::EnvContrastBuild {
+                left: EnvContrastSideInput {
+                    env_id: "a".into(),
+                    label: String::new(),
+                    status: "ready".into(),
+                    preview_url: None,
+                    image_refs: vec![],
+                    notes_excerpt: None,
+                },
+                right: EnvContrastSideInput {
+                    env_id: "b".into(),
+                    label: String::new(),
+                    status: "ready".into(),
+                    preview_url: None,
+                    image_refs: vec![],
+                    notes_excerpt: None,
+                },
+                task_label: None,
+            }
+            .permission_level(),
+            PermissionLevel::L0Read
+        );
+        assert_eq!(
+            CommandRequest::EnvManagedBind {
+                env_project_id: "e".into(),
+                project_id: "p".into(),
+                worktree_id: None,
+                canonical_root_path: "/tmp/x".into(),
+                compose_project_name: "c".into(),
+                lease_namespace: "n".into(),
+            }
+            .permission_level(),
+            PermissionLevel::L1LocalSoftWrite
+        );
+        assert_eq!(
+            CommandRequest::EnvManagedUnbind {
+                env_project_id: "e".into(),
+                require_stopped: false,
+                retain_running: false,
+                delete_volumes: false,
+            }
+            .permission_level(),
+            PermissionLevel::L1LocalSoftWrite
+        );
+        assert!(!CommandRequest::EnvManagedUnbind {
+            env_project_id: "e".into(),
+            require_stopped: false,
+            retain_running: true,
+            delete_volumes: false,
+        }
+        .is_mcp_exposed());
+    }
+
+    /// T12/A04: Staging lease grant stays Human UI-only; revoke is UI+CLI; neither on MCP.
+    #[test]
+    fn t12_staging_lease_surfaces_ui_only_grant_no_mcp() {
+        let grant = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .find(|d| d.command_id == "remote.lease.grant")
+            .expect("remote.lease.grant descriptor");
+        assert_eq!(grant.permission, PermissionLevel::L3HumanOnly);
+        assert_eq!(grant.supported_surfaces, SURFACES_UI_ONLY);
+        assert!(grant.mcp_tool_name.is_none());
+        assert!(!grant.supported_surfaces.contains(&CommandSurface::Mcp));
+        assert!(!grant.supported_surfaces.contains(&CommandSurface::Cli));
+
+        let revoke = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .find(|d| d.command_id == "remote.lease.revoke")
+            .expect("remote.lease.revoke descriptor");
+        assert_eq!(revoke.permission, PermissionLevel::L3HumanOnly);
+        assert_eq!(revoke.supported_surfaces, SURFACES_UI_CLI);
+        assert!(revoke.mcp_tool_name.is_none());
+        assert!(!revoke.supported_surfaces.contains(&CommandSurface::Mcp));
+
+        assert_eq!(
+            CommandRequest::RemoteStagingLeaseGrant {
+                profile_name: "staging".into(),
+                ttl_minutes: Some(120),
+            }
+            .command_id(),
+            "remote.lease.grant"
+        );
+        assert!(!CommandRequest::RemoteStagingLeaseGrant {
+            profile_name: "staging".into(),
+            ttl_minutes: Some(120),
+        }
+        .is_mcp_exposed());
+        assert!(!CommandRequest::RemoteStagingLeaseRevoke { lease_id: None }.is_mcp_exposed());
+    }
+
+    /// T08 entry fixtures: `template.demo.*` share UI+CLI surfaces, stable operation ids, and
+    /// ErrorCode wire strings used by desktop bindings / bridge extractors.
+    #[test]
+    fn t08_template_demo_descriptors_and_cli_ui_error_classification_parity() {
+        let demo_descs: Vec<_> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .filter(|d| d.command_id.starts_with("template.demo."))
+            .collect();
+        assert_eq!(demo_descs.len(), 3);
+
+        let requests = [
+            CommandRequest::TemplateDemoRun {
+                template_id: "official-web-vite-api".into(),
+            },
+            CommandRequest::TemplateDemoStop {
+                demo_run_id: "demo_missing".into(),
+                purge: true,
+            },
+            CommandRequest::TemplateDemoPromote {
+                demo_run_id: "demo_missing".into(),
+                dest_dir: "/tmp/formal".into(),
+                project_name: "Formal".into(),
+                overwrite: false,
+            },
+        ];
+        assert_eq!(requests.len(), demo_descs.len());
+
+        // Desktop bindings.ts ErrorCode union (string forms) for permission / conflict / timeout / not-found.
+        let classification_fixtures = [
+            (
+                ErrorCode::AuthHumanApprovalRequired,
+                "AUTH_HUMAN_APPROVAL_REQUIRED",
+            ),
+            (ErrorCode::VersionConflict, "VERSION_CONFLICT"),
+            (ErrorCode::LeaseConflict, "LEASE_CONFLICT"),
+            (ErrorCode::ResourceBusy, "RESOURCE_BUSY"),
+            (ErrorCode::InternalError, "INTERNAL_ERROR"),
+            (ErrorCode::ProjectNotFound, "PROJECT_NOT_FOUND"),
+        ];
+
+        for req in &requests {
+            let desc = req.descriptor();
+            assert_eq!(desc.permission, PermissionLevel::L3HumanOnly);
+            assert!(desc.mcp_tool_name.is_none());
+            assert_eq!(desc.supported_surfaces, SURFACES_UI_CLI);
+            assert_eq!(desc.idempotency_mode, IdempotencyMode::IdempotentWithKey);
+            assert_eq!(req.command_id(), desc.command_id);
+
+            // Same request semantics: command_id + operation_id survive JSON (CLI --json / UI bridge).
+            let op_id = format!("op_{}", desc.command_id.replace('.', "_"));
+            let op = OperationRecord {
+                operation_id: op_id.clone(),
+                idempotency_key: Some(format!("cli_{}", desc.command_id)),
+                owner_instance_id: "own_t08".into(),
+                caller_kind: "local_cli".into(),
+                caller_id: "cli".into(),
+                command_id: desc.command_id.to_string(),
+                project_id: None,
+                env_project_id: None,
+                resource_scope: "template.demo".into(),
+                state: OperationState::Failed,
+                result_json: None,
+                error: Some(CommandError {
+                    code: ErrorCode::AuthHumanApprovalRequired,
+                    message: "permission prompt".into(),
+                    hint: "use desktop or --ui-ticket".into(),
+                    retryable: false,
+                }),
+                created_at_ms: 1_765_180_800_000,
+                updated_at_ms: 1_765_180_801_000,
+                project_scope: None,
+                request_fingerprint: None,
+            };
+            let op_raw = serde_json::to_string(&op).unwrap();
+            let op_round: OperationRecord = serde_json::from_str(&op_raw).unwrap();
+            assert_eq!(op_round.operation_id, op_id);
+            assert_eq!(op_round.command_id, desc.command_id);
+            assert_eq!(
+                op_round.error.as_ref().unwrap().code,
+                ErrorCode::AuthHumanApprovalRequired
+            );
+            assert_eq!(
+                serde_json::to_value(op_round.error.as_ref().unwrap().code).unwrap(),
+                "AUTH_HUMAN_APPROVAL_REQUIRED"
+            );
+
+            for (code, expected) in classification_fixtures {
+                let env = CommandEnvelope::<serde_json::Value>::failure(
+                    desc.command_id,
+                    Some(op_id.clone()),
+                    CommandError {
+                        code,
+                        message: "t08 fixture".into(),
+                        hint: "parity".into(),
+                        retryable: matches!(
+                            code,
+                            ErrorCode::ResourceBusy
+                                | ErrorCode::VersionConflict
+                                | ErrorCode::LeaseConflict
+                        ),
+                    },
+                    ResponseMeta::default(),
+                );
+                let v: serde_json::Value = serde_json::from_str(&serde_json::to_string(&env).unwrap())
+                    .unwrap();
+                assert_eq!(v["command_id"], desc.command_id);
+                assert_eq!(v["error"]["code"], expected);
+                assert_eq!(v["ok"], false);
+            }
         }
     }
 }

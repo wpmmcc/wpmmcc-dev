@@ -1,0 +1,37 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R0",
+  "environment_code": "mac-dev-library",
+  "suite": "t10-mcp-four-domain",
+  "result": "pass",
+  "started_at": "2026-12-08T10:26:13Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "Claude Code + Codex real workspace sessions still R0/R4 (not signed in this slice)",
+    "Rule single-source across two live clients + revoke/version UX still pending",
+    "Windows MCP negative matrix (TA-08) still guidance-only; no tool-count expansion",
+    "Adapter install/uninstall E2E for non-Cursor hosts not re-run here",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf); T10-ASSOC brief projection is local-uncommitted until next commit"
+  ],
+  "versions": {
+    "harness": "app-mcp-self-check+unit",
+    "mcp_contract": "2.1"
+  },
+  "run_link": "scripts/verify-t10-mcp-four-domain.py",
+  "counts": {
+    "mcp_tools": 11,
+    "mcp_l3": 0,
+    "unit_filters": 3
+  },
+  "notes": [
+    "stdio MCP self-check 11/0 preserved",
+    "cross-project: operation-id jail + wrong-window BriefGet/BoardUpsert",
+    "brief.get / get_project_brief include_associated_resources (default true) attaches CLI-homologous associated_resources rows; MCP tools remain 11/0"
+  ],
+  "task_ids": [
+    "T10",
+    "A05",
+    "TA-08"
+  ]
+}

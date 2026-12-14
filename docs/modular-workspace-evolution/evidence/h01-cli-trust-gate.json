@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h01-cli-trust-gate",
+  "result": "pass",
+  "started_at": "2026-12-08T08:56:44Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "unit test only; MCP E2E CLI negative still pending",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+  ],
+  "counts": {
+    "tests": 1
+  },
+  "notes": [
+    "LocalCli any TTY cannot grant/bypass B3"
+  ],
+  "task_ids": [
+    "H01"
+  ]
+}

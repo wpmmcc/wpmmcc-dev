@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R1",
+  "environment_code": "gh-ubuntu-22.04",
+  "suite": "remote-agent-broker-e2e",
+  "result": "pass",
+  "started_at": "2026-12-08T00:00:00Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "panel mock; not real SSH or Docker ACLs",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+  ],
+  "versions": {
+    "mock": "in-tree"
+  },
+  "run_link": "ci-fast.yml#remote-broker-mock",
+  "task_ids": [
+    "Q01",
+    "T11"
+  ]
+}

@@ -17,6 +17,7 @@ export const commands = {
 	listRunTargets: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<RunTargetDef_Serialize[]>("list_run_targets", { projectDir }, options),
 	listWorkspaceServices: (projectDir: string, options?: InvokeOptions) => __TAURI_INVOKE<WorkspaceServiceBrief_Serialize[]>("list_workspace_services", { projectDir }, options),
 	pickDirectory: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_directory", undefined, options),
+	pickFile: (options?: InvokeOptions) => __TAURI_INVOKE<string | null>("pick_file", undefined, options),
 	parseDeeplinkAuth: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<DeeplinkAuthPayload_Serialize | null>("parse_deeplink_auth", { url }, options),
 	startDesktopCloudAuth: (apiBaseUrl: string, allowCustomApiUrl: boolean, webPortalUrl: string | null, options?: InvokeOptions) => __TAURI_INVOKE<DesktopCloudAuthStartDto>("start_desktop_cloud_auth", { apiBaseUrl, allowCustomApiUrl, webPortalUrl }, options),
 	startPreviewProxy: (upstreamUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<PreviewProxyInfo_Serialize>("start_preview_proxy", { upstreamUrl }, options),
@@ -35,6 +36,21 @@ export const commands = {
 	installDesktopUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<UpdateInstallDto_Serialize>("install_desktop_update", undefined, options),
 	finishUiE2e: (report: JsonPayload, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("finish_ui_e2e", { report }, options),
 	emitE2eNativeProbes: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("emit_e2e_native_probes", undefined, options),
+	/**
+	 *  ui-e2e only: re-emit `e2e.native.ping` after the deeplink modal is handled so the
+	 *  status-bar probe is not overwritten by intervening Owner/bus traffic.
+	 */
+	e2eEmitBusPing: (options?: InvokeOptions) => __TAURI_INVOKE<boolean>("e2e_emit_bus_ping", undefined, options),
+	/**
+	 *  ui-e2e only: fetch a loopback URL from Rust so WKWebView App Transport / local-network
+	 *  privacy cannot raise `TypeError: Load failed` on macOS CI.
+	 */
+	e2eLoopbackGet: (url: string, options?: InvokeOptions) => __TAURI_INVOKE<E2eLoopbackGetResult>("e2e_loopback_get", { url }, options),
+	/**
+	 *  ui-e2e only: POST a synthetic console_error into PreviewProxy telemetry so macOS
+	 *  WKWebView local-network blocks on the live iframe cannot leave the count at 0.
+	 */
+	e2eSeedPreviewTelemetry: (proxyUrl: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("e2e_seed_preview_telemetry", { proxyUrl }, options),
 	listPendingL3CliRequests: (options?: InvokeOptions) => __TAURI_INVOKE<L3PendingRequestDto_Serialize[]>("list_pending_l3_cli_requests", undefined, options),
 	approvePendingL3CliRequest: (requestId: string, ttlSecs: number | null, options?: InvokeOptions) => __TAURI_INVOKE<L3ApprovalTicketDto_Serialize>("approve_pending_l3_cli_request", { requestId, ttlSecs }, options),
 };
@@ -84,6 +100,33 @@ export type AgentRunRecord_Serialize = {
 /**  Lifecycle status of an observed external-agent run (`agent_runs` table). */
 export type AgentRunStatus = "active" | "completed" | "abandoned" | "unknown";
 
+/**  Built-in business sub-archetype preset paired with a top-level `ProjectProfile`. */
+export type ArchetypePresetDto = ArchetypePresetDto_Serialize | ArchetypePresetDto_Deserialize;
+
+/**  Built-in business sub-archetype preset paired with a top-level `ProjectProfile`. */
+export type ArchetypePresetDto_Deserialize = {
+	archetype_id: string,
+	profile: ProjectProfile,
+	display_name: string,
+	description: string,
+	default_capabilities?: string[],
+	optional_capabilities?: string[],
+	supports_containers: boolean,
+	host_native_note?: string | null,
+};
+
+/**  Built-in business sub-archetype preset paired with a top-level `ProjectProfile`. */
+export type ArchetypePresetDto_Serialize = {
+	archetype_id: string,
+	profile: ProjectProfile,
+	display_name: string,
+	description: string,
+	default_capabilities: string[],
+	optional_capabilities: string[],
+	supports_containers: boolean,
+	host_native_note: string | null,
+};
+
 /**  Asset categories editable via `asset.upsert` (never includes `constitution.md` or `.env*`). */
 export type AssetType = "requirement" | "doc" | "knowledge" | "run_manifest";
 
@@ -122,6 +165,105 @@ export type BusEvent_Serialize = {
 	resync_required: boolean,
 };
 
+/**  Single curated OCI capability image entry in `registry/capability-catalog.json`. */
+export type CapabilityAtom = CapabilityAtom_Serialize | CapabilityAtom_Deserialize;
+
+/**  Single curated OCI capability image entry in `registry/capability-catalog.json`. */
+export type CapabilityAtom_Deserialize = {
+	capability_id: string,
+	category: string,
+	display_name: string,
+	description: string,
+	image: string,
+	platforms?: string[],
+	default_resources: CapabilityResources_Deserialize,
+	/**  `"exposed_http" | "internal_dep" | "ephemeral_worker"` */
+	service_role: string,
+	container_port?: number | null,
+	protocol: string,
+	healthcheck?: CapabilityHealthcheck | null,
+	volumes?: string[],
+	secrets_contract?: string[],
+	native_host_preferred?: boolean,
+	native_fallback?: string | null,
+	verified_digest?: string | null,
+	profile_affinity?: string[],
+	lightweight_alternative?: string | null,
+	host_arch_verified?: string[],
+};
+
+/**  Single curated OCI capability image entry in `registry/capability-catalog.json`. */
+export type CapabilityAtom_Serialize = {
+	capability_id: string,
+	category: string,
+	display_name: string,
+	description: string,
+	image: string,
+	platforms: string[],
+	default_resources: CapabilityResources_Serialize,
+	/**  `"exposed_http" | "internal_dep" | "ephemeral_worker"` */
+	service_role: string,
+	container_port: number | null,
+	protocol: string,
+	healthcheck: CapabilityHealthcheck | null,
+	volumes: string[],
+	secrets_contract: string[],
+	native_host_preferred: boolean,
+	native_fallback: string | null,
+	verified_digest: string | null,
+	profile_affinity: string[],
+	lightweight_alternative: string | null,
+	host_arch_verified: string[],
+};
+
+/**  Response returned by `container.capabilities.list`. */
+export type CapabilityCatalogReport = CapabilityCatalogReport_Serialize | CapabilityCatalogReport_Deserialize;
+
+/**  Response returned by `container.capabilities.list`. */
+export type CapabilityCatalogReport_Deserialize = {
+	schema_version: string,
+	updated_at: string,
+	capabilities: CapabilityAtom_Deserialize[],
+	archetypes: ArchetypePresetDto_Deserialize[],
+};
+
+/**  Response returned by `container.capabilities.list`. */
+export type CapabilityCatalogReport_Serialize = {
+	schema_version: string,
+	updated_at: string,
+	capabilities: CapabilityAtom_Serialize[],
+	archetypes: ArchetypePresetDto_Serialize[],
+};
+
+/**  Container readiness probe definition inside `registry/capability-catalog.json`. */
+export type CapabilityHealthcheck = {
+	/**  `"http" | "cmd" | "tcp"` */
+	kind: string,
+	target: string,
+	interval_s: number,
+	retries: number,
+	start_period_s: number,
+};
+
+/**  Default per-container resource caps required by `compose_residency`. */
+export type CapabilityResources = CapabilityResources_Serialize | CapabilityResources_Deserialize;
+
+/**  Default per-container resource caps required by `compose_residency`. */
+export type CapabilityResources_Deserialize = {
+	mem_limit_mb: number,
+	cpus: string,
+	min_host_ram_mb: number,
+	min_vram_mb?: number | null,
+};
+
+/**  Default per-container resource caps required by `compose_residency`. */
+export type CapabilityResources_Serialize = {
+	mem_limit_mb: number,
+	cpus: string,
+	min_host_ram_mb: number,
+	min_vram_mb: number | null,
+};
+
 /**  Plain acceptance step attached to a testing submission. */
 export type ChecklistItem = {
 	step: number,
@@ -140,6 +282,35 @@ export type CloudAuthCallbackPayload = {
 	api_url: string,
 	source: string,
 	allow_custom_api_url: boolean,
+};
+
+/**  Result returned when publishing a `.tplpkg` or new version directly from Desktop/CLI to Cloud Marketplace. */
+export type CloudTemplatePublishReport = CloudTemplatePublishReport_Serialize | CloudTemplatePublishReport_Deserialize;
+
+/**  Result returned when publishing a `.tplpkg` or new version directly from Desktop/CLI to Cloud Marketplace. */
+export type CloudTemplatePublishReport_Deserialize = {
+	template_id: string,
+	slug?: string,
+	version: string,
+	primary_category?: string,
+	category?: string,
+	visibility?: string,
+	status?: string,
+	review_status?: string,
+	is_new_version?: boolean,
+};
+
+/**  Result returned when publishing a `.tplpkg` or new version directly from Desktop/CLI to Cloud Marketplace. */
+export type CloudTemplatePublishReport_Serialize = {
+	template_id: string,
+	slug: string,
+	version: string,
+	primary_category: string,
+	category: string,
+	visibility: string,
+	status: string,
+	review_status: string,
+	is_new_version: boolean,
 };
 
 /**  Serializable / `tauri-specta` TypeScript DTO view of `CommandDescriptor`. */
@@ -194,9 +365,33 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	name: string,
 	profile: ProjectProfile,
 	overwrite?: boolean,
+} } | 
+/**  Read `git remote` URL for this project (W4.4). */
+{ command: "project_git_remote_get"; params: {
+	name?: string,
+} } | 
+/**  Set `git remote` URL (L3; creates remote if missing). */
+{ command: "project_git_remote_set"; params: {
+	url: string,
+	name?: string,
+} } | 
+/**  Read local Git commit identity (`user.name` / `user.email`) for this project (T07). */
+{ command: "project_git_identity_get" } | 
+/**  Set local Git commit identity only (`git config --local`; never push) (T07 / A07). */
+{ command: "project_git_identity_set"; params: {
+	user_name: string,
+	user_email: string,
+} } | 
+/**  List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1). */
+{ command: "project_orphan_volumes_list" } | 
+/**  Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm). */
+{ command: "project_orphan_volume_clear"; params: {
+	tombstone_id: string,
 } } | { command: "brief_get"; params: {
 	include_standards: boolean,
 	include_open_issues: boolean,
+	/**  When true, attach T10 associated-resources narrow projection (template/container/server). */
+	include_associated_resources?: boolean,
 } } | { command: "spec_get" } | { command: "spec_propose"; params: {
 	title: string,
 	summary_plain: string,
@@ -241,6 +436,9 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	page_url?: string | null,
 	expected_behavior?: string | null,
 	repro_steps?: string | null,
+	source_card_id?: string | null,
+	source_step?: number | null,
+	fix_baseline_commit?: string | null,
 } } | { command: "issue_resolve"; params: {
 	issue_id: string,
 	fix_summary_plain: string,
@@ -254,6 +452,11 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	id: string,
 	title: string,
 	content: string,
+	/**
+	 *  R11: required when the target asset already exists. Missing or stale SHA → `VersionConflict`
+	 *  (no silent overwrite). Omit only on first create of a new path.
+	 */
+	expected_sha256?: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
 	value: string,
@@ -271,6 +474,10 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files?: boolean,
+	/**
+	 *  When true, compose teardown also removes named volumes (`docker compose down -v`).
+	 *  Default false (Q6/Q9). Requires L3 human confirmation in UI/CLI.
+	 */
 	delete_volumes?: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
 	query: string,
@@ -289,6 +496,9 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	clean_skeleton?: boolean,
 	extra_managed_paths?: string[],
 	migrations?: TemplateMigrations_Deserialize | null,
+	primary_category?: string | null,
+	category?: string | null,
+	wizard_fields?: TemplateWizardField_Deserialize[],
 } } | { command: "template_preview"; params: {
 	template_path: string,
 } } | { command: "template_import"; params: {
@@ -310,6 +520,37 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	accept_delete_paths?: string[],
 	accept_renames?: string[],
 	wizard_answers?: { [key in string]: string },
+	allow_signer_change?: boolean,
+} } | 
+/**  Adopt a template into a lockless existing project (managed paths only; Q19). */
+{ command: "template_adopt"; params: {
+	template_path: string,
+	accept_conflicts?: string[],
+	wizard_answers?: { [key in string]: string },
+} } | 
+/**  Run publish-gate validation and produce a Validation Bundle (L-A/L-B/L-C). */
+{ command: "template_validate"; params: {
+	template_path: string,
+	/**  `static` | `instantiate` | `env_live` */
+	level: string,
+	wizard_answers?: { [key in string]: string },
+} } | 
+/**  Soft-scan a public Git URL or local path (Coolify Smart Scan–aligned; never blocks create). */
+{ command: "github_soft_scan"; params: {
+	/**  HTTPS / git@ URL. When set, performs shallow clone (unless `local_path` is also set). */
+	repo_url?: string | null,
+	branch?: string | null,
+	/**  Relative base directory inside the repo (monorepo). */
+	base_dir?: string,
+	/**  Optional existing checkout to scan without cloning. */
+	local_path?: string | null,
+	/**  Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup. */
+	dest_dir?: string | null,
+	/**  When true, bootstrap and index a project. Needs local_path or an empty dest_dir. */
+	ensure_governance?: boolean,
+	project_name?: string | null,
+	/**  Project profile for new metadata. Defaults to Web for older callers. */
+	project_profile?: ProjectProfile | null,
 } } | { command: "template_trust_reset"; params: {
 	registry_url?: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -342,16 +583,88 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 	source_url?: string | null,
 	expected_sha256?: string | null,
 	offline_archive?: string | null,
+	version?: string | null,
 } } | { command: "template_catalog_official" } | { command: "template_instantiate_official"; params: {
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
 	overwrite?: boolean,
-} } | { command: "diagnostics_export"; params: {
+} } | 
+/**  T06: create an isolated demo run, prepare/up its workspace env, return loopback preview (L3, UI/CLI only). */
+{ command: "template_demo_run"; params: {
+	template_id: string,
+} } | 
+/**  T06: env-down then stop/purge a single demo_run_id tree (never formal projects). */
+{ command: "template_demo_stop"; params: {
+	demo_run_id: string,
+	purge?: boolean,
+} } | 
+/**  T06: re-instantiate the demo's template into a formal project directory. */
+{ command: "template_demo_promote"; params: {
+	demo_run_id: string,
+	dest_dir: string,
+	project_name: string,
+	overwrite?: boolean,
+} } | 
+/**  T14: build a secret-safe env contrast report from caller-supplied sides (L0, UI+CLI). */
+{ command: "env_contrast_build"; params: {
+	left: EnvContrastSideInput_Deserialize,
+	right: EnvContrastSideInput_Deserialize,
+	task_label?: string | null,
+} } | 
+/**  T15: bind/rebind environment↔project association only (L1, UI+CLI; no volume migrate). */
+{ command: "env_managed_bind"; params: {
+	env_project_id: string,
+	project_id: string,
+	worktree_id?: string | null,
+	canonical_root_path: string,
+	compose_project_name: string,
+	lease_namespace: string,
+} } | 
+/**
+ *  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected).
+ *  When the managed runtime is still running, callers must pass either `require_stopped`
+ *  (refuse until stopped) or `retain_running` (keep containers; association-only).
+ */
+{ command: "env_managed_unbind"; params: {
+	env_project_id: string,
+	require_stopped?: boolean,
+	/**  Allow association-only unbind while Compose/native services are still running. */
+	retain_running?: boolean,
+	delete_volumes?: boolean,
+} } | 
+/**  T04: list associated containers/servers/agents as an ID-stable read projection (L0, CLI-only). */
+{ command: "project_resources_list" } | { command: "diagnostics_export"; params: {
 	output_path: string,
 } } | { command: "registry_refresh"; params: {
 	url: string,
 	public_key_b64: string,
+} } | { command: "registry_sync_official"; params: {
+	api_base_url?: string | null,
+	force?: boolean,
+} } | { command: "mirror_preset_get" } | { command: "mirror_preset_set"; params: {
+	preset: string,
+} } | 
+/**  Read the profile default directory used for *new* projects (T07). */
+{ command: "settings_projects_dir_get" } | 
+/**  Persist a new default projects directory without relocating existing projects (T07 / A07). */
+{ command: "settings_projects_dir_set"; params: {
+	dir: string,
+} } | { command: "mirror_route_status"; params: {
+	probe?: boolean,
+} } | { command: "mirror_resolve"; params: {
+	kind: string,
+	query: string,
+	version?: string | null,
+	preset?: string | null,
+	target_os?: string | null,
+	target_arch?: string | null,
+	cuda?: string | null,
+} } | { command: "mirror_compat_check"; params: {
+	check_remote?: boolean,
+	target_tool?: string | null,
+	target_version?: string | null,
+	preset?: string | null,
 } } | { command: "hardware_serial_list" } | { command: "hardware_serial_read"; params: {
 	port: string,
 	max_lines?: number | null,
@@ -370,15 +683,57 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "cloud_templates_list"; params: {
 	api_base_url?: string | null,
 	profile?: string | null,
+	primary_category?: string | null,
 	category?: string | null,
 	source?: string | null,
+	/**  PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50). */
+	limit?: number | null,
+	/**  PERF-02 forward: opaque keyset cursor from a prior `next_cursor`. */
+	cursor?: string | null,
+} } | { command: "cloud_template_preview"; params: {
+	api_base_url?: string | null,
+	template_id: string,
 } } | { command: "cloud_template_install"; params: {
 	api_base_url?: string | null,
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
 	overwrite?: boolean,
-} } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
+	wizard_answers?: { [key in string]: string },
+} } | { command: "template_cloud_publish"; params: {
+	api_base_url?: string | null,
+	template_path: string,
+	validation_bundle_path?: string | null,
+	target_template_id?: string | null,
+	slug?: string | null,
+	name?: string | null,
+	version?: string | null,
+	description?: string | null,
+	primary_category?: string | null,
+	category?: string | null,
+	visibility?: string | null,
+	changelog?: string | null,
+	tags?: string[],
+	license?: string | null,
+	upstream_url?: string | null,
+	/**  Required when visibility=`org`. */
+	org_id?: string | null,
+} } | { command: "cloud_shared_projects_list" } | { command: "cloud_org_list" } | { command: "cloud_org_create"; params: {
+	name: string,
+	slug?: string | null,
+} } | { command: "cloud_org_skill_catalog"; params: {
+	org_id: string,
+} } | { command: "cloud_org_skill_import"; params: {
+	org_id: string,
+	skill_id: string,
+	scope: string,
+	project_dir?: string | null,
+} } | { command: "cloud_org_p2p_expose"; params: {
+	org_id: string,
+	shared_project_id: string,
+	service_name: string,
+	expires_in_hours?: number | null,
+} } | { command: "p2p_net_push"; params: {
 	shared_project_id: string,
 	relay_url: string,
 	transfer_id?: string | null,
@@ -431,13 +786,118 @@ export type CommandRequest_Deserialize = { command: "hw_doctor" } | { command: "
 } } | { command: "project_set_exec_trusted"; params: {
 	project_id: string,
 	trusted: boolean,
+	/**
+	 *  IMP-06-NARROW: when true (and trusting), restore quarantined auto-run hooks
+	 *  from `.wpmmcc-dev/quarantine/` back to their original paths.
+	 */
+	release_quarantine?: boolean,
 } } | { command: "checkpoint_restore_preview"; params: {
 	checkpoint_id: string,
 } } | { command: "running_services_list" } | { command: "running_services_stop_all" } | { command: "adapter_preview"; params: {
 	agent_id: string,
 	scope: string,
 	uninstall?: boolean,
-} } | { command: "release_export_manifest" } | { command: "schemas_export" };
+} } | { command: "release_export_manifest" } | { command: "schemas_export" } | { command: "hw_docker_assist"; params: {
+	execute: boolean,
+	action?: string,
+	preset?: string,
+	memory_mb?: number | null,
+	cpus?: number | null,
+} } | { command: "container_capabilities_list" } | { command: "container_rules_synthesize"; params: {
+	input: ContainerSynthesisInput_Deserialize,
+} } | { command: "project_smart_init"; params: {
+	dir: string,
+	input: ContainerSynthesisInput_Deserialize,
+	overwrite?: boolean,
+} } | { command: "template_smart_configure"; params: {
+	input: ContainerSynthesisInput_Deserialize,
+	overwrite?: boolean,
+} } | { command: "hw_setup_check"; params: {
+	probe_mirrors?: boolean,
+} } | 
+/**  Host Profile SSOT (hardware + running stacks + effective Fit policy). */
+{ command: "host_profile_get" } | 
+/**  Read Fit Recommended / Overrides / Effective. */
+{ command: "host_fit_policy_get" } | 
+/**  Patch Fit overrides or reset to Recommended (`reset_to_recommended`). */
+{ command: "host_fit_policy_set"; params: {
+	overrides?: FitPolicyOverridesDto_Deserialize,
+	reset_to_recommended?: boolean,
+} } | 
+/**  Evaluate whether an intent may proceed on this host. */
+{ command: "host_fit_evaluate"; params: {
+	intent: FitIntent,
+	requirements?: FitRequirementDto_Deserialize,
+	force?: boolean,
+} } | 
+/**  Official Skill catalog (vendor-only; no user publish). */
+{ command: "skill_catalog" } | 
+/**  Import an official skill into `user` or `project` scope. */
+{ command: "skill_import"; params: {
+	skill_id: string,
+	/**  `user` (default when no project) or `project`. */
+	scope: string,
+	project_dir?: string | null,
+	force?: boolean,
+} } | { command: "container_images_list" } | { command: "container_images_prune"; params: {
+	execute?: boolean,
+} } | { command: "p2p_env_check" } | { command: "remote_target_list" } | { command: "remote_target_upsert"; params: {
+	target_id: string,
+	display_name: string,
+	env_tier: string,
+	connection_kind: string,
+	host: string,
+	mesh_ip?: string | null,
+	port: number,
+	os?: string | null,
+	arch?: string | null,
+	ssh_username?: string | null,
+	host_key_sha256?: string | null,
+	ssh_privkey?: string | null,
+	ssh_passphrase?: string | null,
+	ssh_password?: string | null,
+	panel_api_base?: string | null,
+	panel_tls_insecure?: boolean,
+	panel_endpoint_id?: string | null,
+	panel_api_token?: string | null,
+	capabilities?: string[],
+	labels?: string[],
+} } | { command: "remote_target_remove"; params: {
+	target_id: string,
+	purge_credentials?: boolean,
+} } | { command: "remote_plan_get"; params: {
+	profile_name?: string | null,
+} } | { command: "remote_plan_diff"; params: {
+	profile_name?: string | null,
+	proposal_id?: string | null,
+} } | { command: "remote_plan_propose"; params: {
+	expected_revision?: number | null,
+	summary_plain: string,
+	plan_profile: RemotePlanProfileDto_Deserialize,
+} } | { command: "remote_plan_apply"; params: {
+	proposal_id?: string | null,
+	expected_revision?: number | null,
+	plan_profile?: RemotePlanProfileDto_Deserialize | null,
+	activate_profile?: string | null,
+} } | { command: "remote_probe"; params: {
+	profile_name?: string | null,
+} } | { command: "remote_deploy"; params: {
+	profile_name?: string | null,
+	version?: string | null,
+} } | { command: "remote_rollback"; params: {
+	profile_name?: string | null,
+	service_id?: string | null,
+	to_release?: string | null,
+} } | { command: "remote_logs"; params: {
+	profile_name?: string | null,
+	service_id: string,
+	tail?: number | null,
+} } | { command: "remote_staging_lease_grant"; params: {
+	profile_name: string,
+	ttl_minutes?: number | null,
+} } | { command: "remote_staging_lease_revoke"; params: {
+	lease_id?: string | null,
+} };
 
 /**  Strongly-typed command union routed through `CommandBus::dispatch`. */
 export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mirror_race"; params: {
@@ -453,9 +913,33 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	name: string,
 	profile: ProjectProfile,
 	overwrite: boolean,
+} } | 
+/**  Read `git remote` URL for this project (W4.4). */
+{ command: "project_git_remote_get"; params: {
+	name: string,
+} } | 
+/**  Set `git remote` URL (L3; creates remote if missing). */
+{ command: "project_git_remote_set"; params: {
+	url: string,
+	name: string,
+} } | 
+/**  Read local Git commit identity (`user.name` / `user.email`) for this project (T07). */
+{ command: "project_git_identity_get" } | 
+/**  Set local Git commit identity only (`git config --local`; never push) (T07 / A07). */
+{ command: "project_git_identity_set"; params: {
+	user_name: string,
+	user_email: string,
+} } | 
+/**  List orphan compose-volume tombstones left after delete without --delete-volumes (W5.1). */
+{ command: "project_orphan_volumes_list" } | 
+/**  Drop a tombstone record after volumes were cleaned (L3; does not run docker volume rm). */
+{ command: "project_orphan_volume_clear"; params: {
+	tombstone_id: string,
 } } | { command: "brief_get"; params: {
 	include_standards: boolean,
 	include_open_issues: boolean,
+	/**  When true, attach T10 associated-resources narrow projection (template/container/server). */
+	include_associated_resources: boolean,
 } } | { command: "spec_get" } | { command: "spec_propose"; params: {
 	title: string,
 	summary_plain: string,
@@ -500,6 +984,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	page_url: string | null,
 	expected_behavior: string | null,
 	repro_steps: string | null,
+	source_card_id: string | null,
+	source_step: number | null,
+	fix_baseline_commit: string | null,
 } } | { command: "issue_resolve"; params: {
 	issue_id: string,
 	fix_summary_plain: string,
@@ -513,6 +1000,11 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	id: string,
 	title: string,
 	content: string,
+	/**
+	 *  R11: required when the target asset already exists. Missing or stale SHA → `VersionConflict`
+	 *  (no silent overwrite). Omit only on first create of a new path.
+	 */
+	expected_sha256: string | null,
 } } | { command: "secret_set"; params: {
 	key: string,
 	value: string,
@@ -530,7 +1022,11 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "deploy_history_list" } | { command: "project_delete"; params: {
 	project_id: string,
 	purge_files: boolean,
-	delete_volumes?: boolean,
+	/**
+	 *  When true, compose teardown also removes named volumes (`docker compose down -v`).
+	 *  Default false (Q6/Q9). Requires L3 human confirmation in UI/CLI.
+	 */
+	delete_volumes: boolean,
 } } | { command: "project_list" } | { command: "project_reindex" } | { command: "project_search"; params: {
 	query: string,
 } } | { command: "change_delta_list" } | { command: "change_delta_create"; params: {
@@ -548,6 +1044,9 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	clean_skeleton: boolean,
 	extra_managed_paths: string[],
 	migrations: TemplateMigrations_Serialize | null,
+	primary_category: string | null,
+	category: string | null,
+	wizard_fields: TemplateWizardField_Serialize[],
 } } | { command: "template_preview"; params: {
 	template_path: string,
 } } | { command: "template_import"; params: {
@@ -569,6 +1068,37 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	accept_delete_paths: string[],
 	accept_renames: string[],
 	wizard_answers: { [key in string]: string },
+	allow_signer_change: boolean,
+} } | 
+/**  Adopt a template into a lockless existing project (managed paths only; Q19). */
+{ command: "template_adopt"; params: {
+	template_path: string,
+	accept_conflicts: string[],
+	wizard_answers: { [key in string]: string },
+} } | 
+/**  Run publish-gate validation and produce a Validation Bundle (L-A/L-B/L-C). */
+{ command: "template_validate"; params: {
+	template_path: string,
+	/**  `static` | `instantiate` | `env_live` */
+	level: string,
+	wizard_answers: { [key in string]: string },
+} } | 
+/**  Soft-scan a public Git URL or local path (Coolify Smart Scan–aligned; never blocks create). */
+{ command: "github_soft_scan"; params: {
+	/**  HTTPS / git@ URL. When set, performs shallow clone (unless `local_path` is also set). */
+	repo_url: string | null,
+	branch: string | null,
+	/**  Relative base directory inside the repo (monorepo). */
+	base_dir: string,
+	/**  Optional existing checkout to scan without cloning. */
+	local_path: string | null,
+	/**  Optional destination for clone (kept for bootstrap). When None, uses temp + cleanup. */
+	dest_dir: string | null,
+	/**  When true, bootstrap and index a project. Needs local_path or an empty dest_dir. */
+	ensure_governance: boolean,
+	project_name: string | null,
+	/**  Project profile for new metadata. Defaults to Web for older callers. */
+	project_profile: ProjectProfile | null,
 } } | { command: "template_trust_reset"; params: {
 	registry_url: string | null,
 } } | { command: "cloud_session_status" } | { command: "cloud_login"; params: {
@@ -601,16 +1131,88 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 	source_url: string | null,
 	expected_sha256: string | null,
 	offline_archive: string | null,
+	version: string | null,
 } } | { command: "template_catalog_official" } | { command: "template_instantiate_official"; params: {
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
 	overwrite: boolean,
-} } | { command: "diagnostics_export"; params: {
+} } | 
+/**  T06: create an isolated demo run, prepare/up its workspace env, return loopback preview (L3, UI/CLI only). */
+{ command: "template_demo_run"; params: {
+	template_id: string,
+} } | 
+/**  T06: env-down then stop/purge a single demo_run_id tree (never formal projects). */
+{ command: "template_demo_stop"; params: {
+	demo_run_id: string,
+	purge: boolean,
+} } | 
+/**  T06: re-instantiate the demo's template into a formal project directory. */
+{ command: "template_demo_promote"; params: {
+	demo_run_id: string,
+	dest_dir: string,
+	project_name: string,
+	overwrite: boolean,
+} } | 
+/**  T14: build a secret-safe env contrast report from caller-supplied sides (L0, UI+CLI). */
+{ command: "env_contrast_build"; params: {
+	left: EnvContrastSideInput_Serialize,
+	right: EnvContrastSideInput_Serialize,
+	task_label: string | null,
+} } | 
+/**  T15: bind/rebind environment↔project association only (L1, UI+CLI; no volume migrate). */
+{ command: "env_managed_bind"; params: {
+	env_project_id: string,
+	project_id: string,
+	worktree_id: string | null,
+	canonical_root_path: string,
+	compose_project_name: string,
+	lease_namespace: string,
+} } | 
+/**
+ *  T15: remove environment association only (L1, UI+CLI; delete_volumes rejected).
+ *  When the managed runtime is still running, callers must pass either `require_stopped`
+ *  (refuse until stopped) or `retain_running` (keep containers; association-only).
+ */
+{ command: "env_managed_unbind"; params: {
+	env_project_id: string,
+	require_stopped: boolean,
+	/**  Allow association-only unbind while Compose/native services are still running. */
+	retain_running: boolean,
+	delete_volumes: boolean,
+} } | 
+/**  T04: list associated containers/servers/agents as an ID-stable read projection (L0, CLI-only). */
+{ command: "project_resources_list" } | { command: "diagnostics_export"; params: {
 	output_path: string,
 } } | { command: "registry_refresh"; params: {
 	url: string,
 	public_key_b64: string,
+} } | { command: "registry_sync_official"; params: {
+	api_base_url: string | null,
+	force: boolean,
+} } | { command: "mirror_preset_get" } | { command: "mirror_preset_set"; params: {
+	preset: string,
+} } | 
+/**  Read the profile default directory used for *new* projects (T07). */
+{ command: "settings_projects_dir_get" } | 
+/**  Persist a new default projects directory without relocating existing projects (T07 / A07). */
+{ command: "settings_projects_dir_set"; params: {
+	dir: string,
+} } | { command: "mirror_route_status"; params: {
+	probe: boolean,
+} } | { command: "mirror_resolve"; params: {
+	kind: string,
+	query: string,
+	version: string | null,
+	preset: string | null,
+	target_os: string | null,
+	target_arch: string | null,
+	cuda: string | null,
+} } | { command: "mirror_compat_check"; params: {
+	check_remote: boolean,
+	target_tool: string | null,
+	target_version: string | null,
+	preset: string | null,
 } } | { command: "hardware_serial_list" } | { command: "hardware_serial_read"; params: {
 	port: string,
 	max_lines: number | null,
@@ -629,15 +1231,57 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "cloud_templates_list"; params: {
 	api_base_url: string | null,
 	profile: string | null,
+	primary_category: string | null,
 	category: string | null,
 	source: string | null,
+	/**  PERF-02 forward: keyset page size (cloud-api clamps 1..=100; default 50). */
+	limit: number | null,
+	/**  PERF-02 forward: opaque keyset cursor from a prior `next_cursor`. */
+	cursor: string | null,
+} } | { command: "cloud_template_preview"; params: {
+	api_base_url: string | null,
+	template_id: string,
 } } | { command: "cloud_template_install"; params: {
 	api_base_url: string | null,
 	template_id: string,
 	dest_dir: string,
 	project_name: string,
 	overwrite: boolean,
-} } | { command: "cloud_shared_projects_list" } | { command: "p2p_net_push"; params: {
+	wizard_answers: { [key in string]: string },
+} } | { command: "template_cloud_publish"; params: {
+	api_base_url: string | null,
+	template_path: string,
+	validation_bundle_path: string | null,
+	target_template_id: string | null,
+	slug: string | null,
+	name: string | null,
+	version: string | null,
+	description: string | null,
+	primary_category: string | null,
+	category: string | null,
+	visibility: string | null,
+	changelog: string | null,
+	tags: string[],
+	license: string | null,
+	upstream_url: string | null,
+	/**  Required when visibility=`org`. */
+	org_id: string | null,
+} } | { command: "cloud_shared_projects_list" } | { command: "cloud_org_list" } | { command: "cloud_org_create"; params: {
+	name: string,
+	slug: string | null,
+} } | { command: "cloud_org_skill_catalog"; params: {
+	org_id: string,
+} } | { command: "cloud_org_skill_import"; params: {
+	org_id: string,
+	skill_id: string,
+	scope: string,
+	project_dir: string | null,
+} } | { command: "cloud_org_p2p_expose"; params: {
+	org_id: string,
+	shared_project_id: string,
+	service_name: string,
+	expires_in_hours: number | null,
+} } | { command: "p2p_net_push"; params: {
 	shared_project_id: string,
 	relay_url: string,
 	transfer_id: string | null,
@@ -690,16 +1334,191 @@ export type CommandRequest_Serialize = { command: "hw_doctor" } | { command: "mi
 } } | { command: "project_set_exec_trusted"; params: {
 	project_id: string,
 	trusted: boolean,
+	/**
+	 *  IMP-06-NARROW: when true (and trusting), restore quarantined auto-run hooks
+	 *  from `.wpmmcc-dev/quarantine/` back to their original paths.
+	 */
+	release_quarantine: boolean,
 } } | { command: "checkpoint_restore_preview"; params: {
 	checkpoint_id: string,
 } } | { command: "running_services_list" } | { command: "running_services_stop_all" } | { command: "adapter_preview"; params: {
 	agent_id: string,
 	scope: string,
 	uninstall: boolean,
-} } | { command: "release_export_manifest" } | { command: "schemas_export" };
+} } | { command: "release_export_manifest" } | { command: "schemas_export" } | { command: "hw_docker_assist"; params: {
+	execute: boolean,
+	action: string,
+	preset: string,
+	memory_mb: number | null,
+	cpus: number | null,
+} } | { command: "container_capabilities_list" } | { command: "container_rules_synthesize"; params: {
+	input: ContainerSynthesisInput_Serialize,
+} } | { command: "project_smart_init"; params: {
+	dir: string,
+	input: ContainerSynthesisInput_Serialize,
+	overwrite: boolean,
+} } | { command: "template_smart_configure"; params: {
+	input: ContainerSynthesisInput_Serialize,
+	overwrite: boolean,
+} } | { command: "hw_setup_check"; params: {
+	probe_mirrors: boolean,
+} } | 
+/**  Host Profile SSOT (hardware + running stacks + effective Fit policy). */
+{ command: "host_profile_get" } | 
+/**  Read Fit Recommended / Overrides / Effective. */
+{ command: "host_fit_policy_get" } | 
+/**  Patch Fit overrides or reset to Recommended (`reset_to_recommended`). */
+{ command: "host_fit_policy_set"; params: {
+	overrides: FitPolicyOverridesDto_Serialize,
+	reset_to_recommended: boolean,
+} } | 
+/**  Evaluate whether an intent may proceed on this host. */
+{ command: "host_fit_evaluate"; params: {
+	intent: FitIntent,
+	requirements: FitRequirementDto_Serialize,
+	force: boolean,
+} } | 
+/**  Official Skill catalog (vendor-only; no user publish). */
+{ command: "skill_catalog" } | 
+/**  Import an official skill into `user` or `project` scope. */
+{ command: "skill_import"; params: {
+	skill_id: string,
+	/**  `user` (default when no project) or `project`. */
+	scope: string,
+	project_dir: string | null,
+	force: boolean,
+} } | { command: "container_images_list" } | { command: "container_images_prune"; params: {
+	execute: boolean,
+} } | { command: "p2p_env_check" } | { command: "remote_target_list" } | { command: "remote_target_upsert"; params: {
+	target_id: string,
+	display_name: string,
+	env_tier: string,
+	connection_kind: string,
+	host: string,
+	mesh_ip: string | null,
+	port: number,
+	os: string | null,
+	arch: string | null,
+	ssh_username: string | null,
+	host_key_sha256: string | null,
+	ssh_privkey: string | null,
+	ssh_passphrase: string | null,
+	ssh_password: string | null,
+	panel_api_base: string | null,
+	panel_tls_insecure: boolean,
+	panel_endpoint_id: string | null,
+	panel_api_token: string | null,
+	capabilities: string[],
+	labels: string[],
+} } | { command: "remote_target_remove"; params: {
+	target_id: string,
+	purge_credentials: boolean,
+} } | { command: "remote_plan_get"; params: {
+	profile_name: string | null,
+} } | { command: "remote_plan_diff"; params: {
+	profile_name: string | null,
+	proposal_id: string | null,
+} } | { command: "remote_plan_propose"; params: {
+	expected_revision: number | null,
+	summary_plain: string,
+	plan_profile: RemotePlanProfileDto_Serialize,
+} } | { command: "remote_plan_apply"; params: {
+	proposal_id: string | null,
+	expected_revision: number | null,
+	plan_profile: RemotePlanProfileDto_Serialize | null,
+	activate_profile: string | null,
+} } | { command: "remote_probe"; params: {
+	profile_name: string | null,
+} } | { command: "remote_deploy"; params: {
+	profile_name: string | null,
+	version: string | null,
+} } | { command: "remote_rollback"; params: {
+	profile_name: string | null,
+	service_id: string | null,
+	to_release: string | null,
+} } | { command: "remote_logs"; params: {
+	profile_name: string | null,
+	service_id: string,
+	tail: number | null,
+} } | { command: "remote_staging_lease_grant"; params: {
+	profile_name: string,
+	ttl_minutes: number | null,
+} } | { command: "remote_staging_lease_revoke"; params: {
+	lease_id: string | null,
+} };
 
 /**  Client invocation surfaces supported by a command (`A-02`). */
 export type CommandSurface = "ui" | "cli" | "mcp";
+
+/**  Hardware/OS boundary advisory emitted during smart container rule synthesis. */
+export type ContainerRuleAdvisory = {
+	/**  `"info" | "warn" | "blocked_os"` */
+	severity: string,
+	code: string,
+	message: string,
+};
+
+/**  Inputs consumed by `SmartContainerRuleEngine::synthesize` for both new projects and templates. */
+export type ContainerSynthesisInput = ContainerSynthesisInput_Serialize | ContainerSynthesisInput_Deserialize;
+
+/**  Inputs consumed by `SmartContainerRuleEngine::synthesize` for both new projects and templates. */
+export type ContainerSynthesisInput_Deserialize = {
+	project_name: string,
+	profile: ProjectProfile,
+	archetype?: string | null,
+	capabilities?: string[],
+	scan_dir?: string | null,
+	runtime_preference?: string | null,
+	include_compose?: boolean | null,
+};
+
+/**  Inputs consumed by `SmartContainerRuleEngine::synthesize` for both new projects and templates. */
+export type ContainerSynthesisInput_Serialize = {
+	project_name: string,
+	profile: ProjectProfile,
+	archetype: string | null,
+	capabilities: string[],
+	scan_dir: string | null,
+	runtime_preference: string | null,
+	include_compose: boolean | null,
+};
+
+/**  Synthesized isolation- and residency-compliant workspace & Compose blueprint. */
+export type ContainerSynthesisPlan = ContainerSynthesisPlan_Serialize | ContainerSynthesisPlan_Deserialize;
+
+/**  Synthesized isolation- and residency-compliant workspace & Compose blueprint. */
+export type ContainerSynthesisPlan_Deserialize = {
+	profile: ProjectProfile,
+	archetype: string,
+	detected_frameworks?: string[],
+	selected_capabilities?: string[],
+	advisories?: ContainerRuleAdvisory[],
+	workspace_toml: string,
+	compose_yml?: string | null,
+	compose_file_rel?: string | null,
+	env_prod_example: string,
+	run_json: string,
+	estimated_memory_mb: number,
+	estimated_cpu_millis: number,
+	uses_containers: boolean,
+};
+
+/**  Synthesized isolation- and residency-compliant workspace & Compose blueprint. */
+export type ContainerSynthesisPlan_Serialize = {
+	profile: ProjectProfile,
+	archetype: string,
+	detected_frameworks: string[],
+	selected_capabilities: string[],
+	advisories: ContainerRuleAdvisory[],
+	workspace_toml: string,
+	compose_yml: string | null,
+	compose_file_rel: string | null,
+	env_prod_example: string,
+	run_json: string,
+	estimated_memory_mb: number,
+	estimated_cpu_millis: number,
+	uses_containers: boolean,
+};
 
 /**  Human-in-the-loop clarification or architecture choice option. */
 export type DecisionOption = DecisionOption_Serialize | DecisionOption_Deserialize;
@@ -753,6 +1572,127 @@ export type DiskSummary = {
 	low_space_warning: boolean,
 };
 
+/**  Guided / OSS-default Docker Engine installation, wake-up, or mirror configuration report (L3). */
+export type DockerAssistReport = DockerAssistReport_Serialize | DockerAssistReport_Deserialize;
+
+/**  Guided / OSS-default Docker Engine installation, wake-up, or mirror configuration report (L3). */
+export type DockerAssistReport_Deserialize = {
+	os: string,
+	action: string,
+	plan_id: string,
+	executed: boolean,
+	ok: boolean,
+	commands_to_run?: string[],
+	external_download_urls?: string[],
+	managed_tools_installed?: string[],
+	mirror_config_path?: string | null,
+	summary: string,
+};
+
+/**  Guided / OSS-default Docker Engine installation, wake-up, or mirror configuration report (L3). */
+export type DockerAssistReport_Serialize = {
+	os: string,
+	action: string,
+	plan_id: string,
+	executed: boolean,
+	ok: boolean,
+	commands_to_run: string[],
+	external_download_urls: string[],
+	managed_tools_installed: string[],
+	mirror_config_path: string | null,
+	summary: string,
+};
+
+/**  Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`). */
+export type DockerEngineStatus = DockerEngineStatus_Serialize | DockerEngineStatus_Deserialize;
+
+/**  Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`). */
+export type DockerEngineStatus_Deserialize = {
+	/**  `"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"` */
+	state: string,
+	cli_available: boolean,
+	cli_path?: string | null,
+	compose_available: boolean,
+	compose_path?: string | null,
+	compose_version?: string | null,
+	daemon_reachable: boolean,
+	active_context?: string | null,
+	endpoint?: string | null,
+	server_version?: string | null,
+	detected_providers?: string[],
+	recommended_oss_plan: string,
+	recommended_vm_memory_mb: number,
+	recommended_vm_cpus: number,
+	cn_registry_mirrors?: string[],
+	native_os_boundaries?: string[],
+	summary: string,
+};
+
+/**  Two-stage cross-platform Docker Engine CLI & Daemon readiness snapshot (`hw-advisor`). */
+export type DockerEngineStatus_Serialize = {
+	/**  `"ready" | "stopped_vm" | "missing_daemon" | "missing_cli"` */
+	state: string,
+	cli_available: boolean,
+	cli_path: string | null,
+	compose_available: boolean,
+	compose_path: string | null,
+	compose_version: string | null,
+	daemon_reachable: boolean,
+	active_context: string | null,
+	endpoint: string | null,
+	server_version: string | null,
+	detected_providers: string[],
+	recommended_oss_plan: string,
+	recommended_vm_memory_mb: number,
+	recommended_vm_cpus: number,
+	cn_registry_mirrors: string[],
+	native_os_boundaries: string[],
+	summary: string,
+};
+
+/**  Cached local Docker image summary entry (`W7`). */
+export type DockerImageInfo = {
+	repository: string,
+	tag: string,
+	image_id: string,
+	size_bytes: number | null,
+	size_human: string,
+	dangling: boolean,
+	created_since: string,
+};
+
+/**  Local Docker image cache inventory returned by `container.images.list` (`W7`). */
+export type DockerImagesListReport = DockerImagesListReport_Serialize | DockerImagesListReport_Deserialize;
+
+/**  Local Docker image cache inventory returned by `container.images.list` (`W7`). */
+export type DockerImagesListReport_Deserialize = {
+	engine_reachable: boolean,
+	total_size_bytes: number | null,
+	dangling_count: number,
+	dangling_size_bytes: number | null,
+	images?: DockerImageInfo[],
+	summary: string,
+};
+
+/**  Local Docker image cache inventory returned by `container.images.list` (`W7`). */
+export type DockerImagesListReport_Serialize = {
+	engine_reachable: boolean,
+	total_size_bytes: number | null,
+	dangling_count: number,
+	dangling_size_bytes: number | null,
+	images: DockerImageInfo[],
+	summary: string,
+};
+
+/**  Result of previewing or pruning dangling Docker image layers (`W7`, L3). */
+export type DockerImagesPruneReport = {
+	executed: boolean,
+	ok: boolean,
+	reclaimed_bytes: number | null,
+	deleted_count: number,
+	summary: string,
+};
+
 /**  Concrete non-generic envelope for `dispatch_command` so `tauri-specta` emits exact TS types. */
 export type DynamicCommandResponse = DynamicCommandResponse_Serialize | DynamicCommandResponse_Deserialize;
 
@@ -780,11 +1720,39 @@ export type DynamicCommandResponse_Serialize = {
 	meta: ResponseMeta_Serialize,
 };
 
+export type E2eLoopbackGetResult = {
+	status: number,
+	body: string,
+};
+
 /**  Environment provider action (`env.control`). */
 export type EnvAction = "status" | "prepare" | "up" | "down" | "exec" | "logs";
 
+/**  T14: one sanitized side for `env.contrast.build` (UI+CLI; no vault/keyring). */
+export type EnvContrastSideInput = EnvContrastSideInput_Serialize | EnvContrastSideInput_Deserialize;
+
+/**  T14: one sanitized side for `env.contrast.build` (UI+CLI; no vault/keyring). */
+export type EnvContrastSideInput_Deserialize = {
+	env_id: string,
+	label?: string,
+	status: string,
+	preview_url?: string | null,
+	image_refs?: string[],
+	notes_excerpt?: string | null,
+};
+
+/**  T14: one sanitized side for `env.contrast.build` (UI+CLI; no vault/keyring). */
+export type EnvContrastSideInput_Serialize = {
+	env_id: string,
+	label: string,
+	status: string,
+	preview_url?: string,
+	image_refs: string[],
+	notes_excerpt?: string,
+};
+
 /**  Standardized machine-readable error codes for frontend i18n and Agent self-healing. */
-export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED" | "UNTRUSTED_PROJECT" | "RECOVERY_REQUIRED" | "KEYRING_UNAVAILABLE";
+export type ErrorCode = "AUTH_SCOPE_VIOLATION" | "AUTH_HUMAN_APPROVAL_REQUIRED" | "GUARDRAIL_PATH_OUT_OF_SANDBOX" | "GUARDRAIL_READ_ONLY_ASSET" | "GUARDRAIL_SECRET_DETECTED" | "PROJECT_NOT_FOUND" | "INVALID_PARAMS" | "ENV_UNAVAILABLE" | "INTERNAL_ERROR" | "VERSION_CONFLICT" | "LEASE_CONFLICT" | "RESOURCE_BUSY" | "OWNER_UNAVAILABLE" | "UNSUPPORTED_PROTOCOL_VERSION" | "CORRUPT_TRUST_STORE" | "VALIDATION_FAILED" | "UNTRUSTED_PROJECT" | "RECOVERY_REQUIRED" | "KEYRING_UNAVAILABLE" | "REMOTE_HOST_KEY_MISMATCH" | "REMOTE_AUTH_FAILED" | "REMOTE_DOCKER_MISSING" | "PANEL_IP_WHITELIST_BLOCKED" | "TOPOLOGY_CYCLE_DETECTED";
 
 /**  Cursor-based event polling response returned by `GET /v1/events` and `/api/ui/events`. */
 export type EventsPollResponse = EventsPollResponse_Serialize | EventsPollResponse_Deserialize;
@@ -836,6 +1804,51 @@ export type ExecutionRecord_Serialize = {
 	exit_code: number | null,
 	started_at_ms: number | null,
 	ended_at_ms: number | null,
+};
+
+/**  Fit / capacity action being gated (`host.fit.evaluate`). */
+export type FitIntent = "env_up" | "demo_run" | "template_instantiate" | "skill_import" | "agent_install" | "browse";
+
+/**  User overrides; `None` means “use Recommended”. */
+export type FitPolicyOverridesDto = FitPolicyOverridesDto_Serialize | FitPolicyOverridesDto_Deserialize;
+
+/**  User overrides; `None` means “use Recommended”. */
+export type FitPolicyOverridesDto_Deserialize = {
+	max_concurrent_stacks?: number | null,
+	heavy_start_parallel?: number | null,
+	memory_reserve_mib?: number | null,
+	strict_mode?: boolean | null,
+	auto_hibernate_idle?: boolean | null,
+};
+
+/**  User overrides; `None` means “use Recommended”. */
+export type FitPolicyOverridesDto_Serialize = {
+	max_concurrent_stacks: number | null,
+	heavy_start_parallel: number | null,
+	memory_reserve_mib: number | null,
+	strict_mode: boolean | null,
+	auto_hibernate_idle: boolean | null,
+};
+
+/**  Declared requirements for a Fit evaluation (template / skill / agent / stack). */
+export type FitRequirementDto = FitRequirementDto_Serialize | FitRequirementDto_Deserialize;
+
+/**  Declared requirements for a Fit evaluation (template / skill / agent / stack). */
+export type FitRequirementDto_Deserialize = {
+	requires_docker?: boolean,
+	min_ram_mb?: number | null,
+	os?: string | null,
+	arch?: string | null,
+	requires_agents?: string[],
+};
+
+/**  Declared requirements for a Fit evaluation (template / skill / agent / stack). */
+export type FitRequirementDto_Serialize = {
+	requires_docker: boolean,
+	min_ram_mb: number | null,
+	os: string | null,
+	arch: string | null,
+	requires_agents: string[],
 };
 
 /**  Detected local GPU or unified-memory compute accelerator (`hw-advisor`). */
@@ -892,6 +1905,7 @@ export type HardwareReport_Deserialize = {
 	proxy: ProxySummary_Deserialize,
 	gpus?: GpuSummary[],
 	wsl2_status?: string | null,
+	docker_status?: DockerEngineStatus_Deserialize | null,
 	recommendations: string[],
 };
 
@@ -911,6 +1925,7 @@ export type HardwareReport_Serialize = {
 	proxy: ProxySummary_Serialize,
 	gpus: GpuSummary[],
 	wsl2_status: string | null,
+	docker_status: DockerEngineStatus_Serialize | null,
 	recommendations: string[],
 };
 
@@ -962,6 +1977,274 @@ export type L3PendingRequestDto_Serialize = {
 	created_at_ms: number,
 	expires_at_ms: number,
 	status: string,
+};
+
+/**  Detected version conflict or cross-mirror compatibility advisory (`mirror.compat.check`). */
+export type MirrorCompatIssueDto = MirrorCompatIssueDto_Serialize | MirrorCompatIssueDto_Deserialize;
+
+/**  Detected version conflict or cross-mirror compatibility advisory (`mirror.compat.check`). */
+export type MirrorCompatIssueDto_Deserialize = {
+	code: string,
+	severity: string,
+	ecosystem: string,
+	title: string,
+	detail: string,
+	conflicting_items?: string[],
+	recommended_fix?: string | null,
+};
+
+/**  Detected version conflict or cross-mirror compatibility advisory (`mirror.compat.check`). */
+export type MirrorCompatIssueDto_Serialize = {
+	code: string,
+	severity: string,
+	ecosystem: string,
+	title: string,
+	detail: string,
+	conflicting_items: string[],
+	recommended_fix: string | null,
+};
+
+/**  Cross-mirror & project runtime version compatibility diagnostics report (`mirror.compat.check`). */
+export type MirrorCompatReport = MirrorCompatReport_Serialize | MirrorCompatReport_Deserialize;
+
+/**  Cross-mirror & project runtime version compatibility diagnostics report (`mirror.compat.check`). */
+export type MirrorCompatReport_Deserialize = {
+	project_dir?: string | null,
+	effective_region: string,
+	host_os: string,
+	host_arch: string,
+	recommended_cuda_tag: string,
+	detected_runtimes?: { [key in string]: string },
+	issues?: MirrorCompatIssueDto_Deserialize[],
+	recommended_env_overrides?: { [key in string]: string },
+	remote_drift_checked?: boolean,
+	healthy: boolean,
+};
+
+/**  Cross-mirror & project runtime version compatibility diagnostics report (`mirror.compat.check`). */
+export type MirrorCompatReport_Serialize = {
+	project_dir: string | null,
+	effective_region: string,
+	host_os: string,
+	host_arch: string,
+	recommended_cuda_tag: string,
+	detected_runtimes: { [key in string]: string },
+	issues: MirrorCompatIssueDto_Serialize[],
+	recommended_env_overrides: { [key in string]: string },
+	remote_drift_checked: boolean,
+	healthy: boolean,
+};
+
+/**  Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`). */
+export type MirrorEndpointHealthDto = MirrorEndpointHealthDto_Serialize | MirrorEndpointHealthDto_Deserialize;
+
+/**  Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`). */
+export type MirrorEndpointHealthDto_Deserialize = {
+	url: string,
+	layer: string,
+	region: string,
+	status: string,
+	ewma_latency_ms?: number | null,
+	consecutive_failures: number,
+	cooldown_remaining_secs?: number | null,
+	last_error?: string | null,
+	updated_at?: string | null,
+};
+
+/**  Health & circuit-breaker telemetry for an individual mirror endpoint (`mirror.route.status`). */
+export type MirrorEndpointHealthDto_Serialize = {
+	url: string,
+	layer: string,
+	region: string,
+	status: string,
+	ewma_latency_ms: number | null,
+	consecutive_failures: number,
+	cooldown_remaining_secs: number | null,
+	last_error: string | null,
+	updated_at: string | null,
+};
+
+/**  Persisted mirror region preset and effective mainland status (`mirror.preset.get` / `mirror.preset.set`). */
+export type MirrorPresetState = MirrorPresetState_Serialize | MirrorPresetState_Deserialize;
+
+/**  Persisted mirror region preset and effective mainland status (`mirror.preset.get` / `mirror.preset.set`). */
+export type MirrorPresetState_Deserialize = {
+	preset: string,
+	effective_china_mainland: boolean,
+	effective_region?: string | null,
+};
+
+/**  Persisted mirror region preset and effective mainland status (`mirror.preset.get` / `mirror.preset.set`). */
+export type MirrorPresetState_Serialize = {
+	preset: string,
+	effective_china_mainland: boolean,
+	effective_region?: string,
+};
+
+/**  Probe result for a single mirror candidate (`runtime-mgr`). */
+export type MirrorProbe = MirrorProbe_Serialize | MirrorProbe_Deserialize;
+
+/**  Probe result for a single mirror candidate (`runtime-mgr`). */
+export type MirrorProbe_Deserialize = {
+	name: string,
+	url: string,
+	ok: boolean,
+	latency_ms: number,
+	error?: string | null,
+	layer?: string | null,
+};
+
+/**  Probe result for a single mirror candidate (`runtime-mgr`). */
+export type MirrorProbe_Serialize = {
+	name: string,
+	url: string,
+	ok: boolean,
+	latency_ms: number,
+	error: string | null,
+	layer?: string,
+};
+
+/**  Summary of a smart mirror provider hub (one provider serves many dynamic path/index templates). */
+export type MirrorProviderSummaryDto = MirrorProviderSummaryDto_Serialize | MirrorProviderSummaryDto_Deserialize;
+
+/**  Summary of a smart mirror provider hub (one provider serves many dynamic path/index templates). */
+export type MirrorProviderSummaryDto_Deserialize = {
+	provider_id: string,
+	display_name: string,
+	base_url: string,
+	regions?: string[],
+	ecosystems?: string[],
+	health_status: string,
+	ewma_latency_ms?: number | null,
+};
+
+/**  Summary of a smart mirror provider hub (one provider serves many dynamic path/index templates). */
+export type MirrorProviderSummaryDto_Serialize = {
+	provider_id: string,
+	display_name: string,
+	base_url: string,
+	regions: string[],
+	ecosystems: string[],
+	health_status: string,
+	ewma_latency_ms: number | null,
+};
+
+/**  Result of a concurrent mirror race (`runtime-mgr`). */
+export type MirrorRaceResult = MirrorRaceResult_Serialize | MirrorRaceResult_Deserialize;
+
+/**  Result of a concurrent mirror race (`runtime-mgr`). */
+export type MirrorRaceResult_Deserialize = {
+	preset: string,
+	winner_url?: string | null,
+	latency_ms: number,
+	tested: MirrorProbe_Deserialize[],
+	layer_summary?: { [key in string]: boolean },
+	effective_region?: string | null,
+};
+
+/**  Result of a concurrent mirror race (`runtime-mgr`). */
+export type MirrorRaceResult_Serialize = {
+	preset: string,
+	winner_url: string | null,
+	latency_ms: number,
+	tested: MirrorProbe_Serialize[],
+	layer_summary: { [key in string]: boolean },
+	effective_region?: string,
+};
+
+/**  Resolved candidate artifact returned by `mirror.resolve`. */
+export type MirrorResolveCandidateDto = MirrorResolveCandidateDto_Serialize | MirrorResolveCandidateDto_Deserialize;
+
+/**  Resolved candidate artifact returned by `mirror.resolve`. */
+export type MirrorResolveCandidateDto_Deserialize = {
+	version: string,
+	url: string,
+	provider_id: string,
+	sha256?: string | null,
+	latency_ms?: number | null,
+	verified: boolean,
+	os?: string | null,
+	arch?: string | null,
+	note?: string | null,
+};
+
+/**  Resolved candidate artifact returned by `mirror.resolve`. */
+export type MirrorResolveCandidateDto_Serialize = {
+	version: string,
+	url: string,
+	provider_id: string,
+	sha256: string | null,
+	latency_ms: number | null,
+	verified: boolean,
+	os: string | null,
+	arch: string | null,
+	note: string | null,
+};
+
+/**  Dynamic resource & version resolution report (`mirror.resolve`). */
+export type MirrorResolveReport = MirrorResolveReport_Serialize | MirrorResolveReport_Deserialize;
+
+/**  Dynamic resource & version resolution report (`mirror.resolve`). */
+export type MirrorResolveReport_Deserialize = {
+	kind: string,
+	query: string,
+	requested_version?: string | null,
+	effective_region: string,
+	resolved_version?: string | null,
+	resolved_url?: string | null,
+	sha256?: string | null,
+	provider_id?: string | null,
+	source_mode: string,
+	candidates?: MirrorResolveCandidateDto_Deserialize[],
+	warnings?: string[],
+};
+
+/**  Dynamic resource & version resolution report (`mirror.resolve`). */
+export type MirrorResolveReport_Serialize = {
+	kind: string,
+	query: string,
+	requested_version: string | null,
+	effective_region: string,
+	resolved_version: string | null,
+	resolved_url: string | null,
+	sha256: string | null,
+	provider_id: string | null,
+	source_mode: string,
+	candidates: MirrorResolveCandidateDto_Serialize[],
+	warnings: string[],
+};
+
+/**  Active global mirror routing matrix, selected endpoints, and circuit-breaker state (`mirror.route.status`). */
+export type MirrorRouteStatusReport = MirrorRouteStatusReport_Serialize | MirrorRouteStatusReport_Deserialize;
+
+/**  Active global mirror routing matrix, selected endpoints, and circuit-breaker state (`mirror.route.status`). */
+export type MirrorRouteStatusReport_Deserialize = {
+	preset: string,
+	effective_region: string,
+	detection_source: string,
+	effective_china_mainland: boolean,
+	active_endpoints: { [key in string]: string },
+	candidate_pools: { [key in string]: string[] },
+	endpoint_health: MirrorEndpointHealthDto_Deserialize[],
+	available_regions: string[],
+	providers?: MirrorProviderSummaryDto_Deserialize[],
+	probed?: boolean,
+	updated_at?: string | null,
+};
+
+/**  Active global mirror routing matrix, selected endpoints, and circuit-breaker state (`mirror.route.status`). */
+export type MirrorRouteStatusReport_Serialize = {
+	preset: string,
+	effective_region: string,
+	detection_source: string,
+	effective_china_mainland: boolean,
+	active_endpoints: { [key in string]: string },
+	candidate_pools: { [key in string]: string[] },
+	endpoint_health: MirrorEndpointHealthDto_Serialize[],
+	available_regions: string[],
+	providers: MirrorProviderSummaryDto_Serialize[],
+	probed: boolean,
+	updated_at: string | null,
 };
 
 /**  Persistent operation tracking record stored in `control.sqlite` (`A-01`). */
@@ -1034,6 +2317,35 @@ export type OwnerStatusDto_Serialize = {
 
 export type OwnerSupervisorPhase = "starting" | "recovering" | "ready" | "error" | "stopped";
 
+/**  Collaborator environment alignment & key-name readiness report (`W8`, zero plaintext secrets). */
+export type P2pEnvCheckReport = P2pEnvCheckReport_Serialize | P2pEnvCheckReport_Deserialize;
+
+/**  Collaborator environment alignment & key-name readiness report (`W8`, zero plaintext secrets). */
+export type P2pEnvCheckReport_Deserialize = {
+	project_id: string,
+	missing_secret_keys?: string[],
+	present_secret_keys?: string[],
+	required_compose_images?: string[],
+	missing_compose_images?: string[],
+	docker_ready: boolean,
+	ready_for_collab: boolean,
+	advisories?: string[],
+	summary: string,
+};
+
+/**  Collaborator environment alignment & key-name readiness report (`W8`, zero plaintext secrets). */
+export type P2pEnvCheckReport_Serialize = {
+	project_id: string,
+	missing_secret_keys: string[],
+	present_secret_keys: string[],
+	required_compose_images: string[],
+	missing_compose_images: string[],
+	docker_ready: boolean,
+	ready_for_collab: boolean,
+	advisories: string[],
+	summary: string,
+};
+
 /**  L0-L3 access control tier enforced uniformly by `CommandBus`. */
 export type PermissionLevel = 
 /**  Read-only query. Safe for UI, CLI, and MCP without interactive confirmation. */
@@ -1099,6 +2411,12 @@ export type ProfileRuntimeInfo_Deserialize = {
 	daemon_file: string,
 	app_version: string,
 	default_projects_dir?: string,
+	/**  Active membership / account key under `memberships/` (`local` when logged out). */
+	membership_key?: string,
+	/**  Absolute path to the active membership home directory. */
+	membership_dir?: string,
+	/**  Agent plugin staging directory scoped to the active membership. */
+	plugins_dir?: string,
 };
 
 /**  Resolved runtime profile & isolated path summary (`--profile <name>`). */
@@ -1112,6 +2430,12 @@ export type ProfileRuntimeInfo_Serialize = {
 	daemon_file: string,
 	app_version: string,
 	default_projects_dir: string,
+	/**  Active membership / account key under `memberships/` (`local` when logged out). */
+	membership_key: string,
+	/**  Absolute path to the active membership home directory. */
+	membership_dir: string,
+	/**  Agent plugin staging directory scoped to the active membership. */
+	plugins_dir: string,
 };
 
 /**  Supported project domain profiles (DOC-04 / DOC-07). */
@@ -1161,6 +2485,449 @@ export type ProxySummary_Serialize = {
 	http_proxy: string | null,
 	https_proxy: string | null,
 	no_proxy: string | null,
+};
+
+/**  Output of syncing official Track-B registry manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`). */
+export type RegistryOfficialSyncReport = {
+	api_base_url: string,
+	bundle_etag: string,
+	not_modified: boolean,
+	updated_assets: RegistryRefreshReport[],
+	skipped_assets: string[],
+	synced_at: string,
+	verified_ed25519: boolean,
+};
+
+/**  Output of verifying & hot-reloading an Ed25519-signed Track-B registry asset. */
+export type RegistryRefreshReport = {
+	asset_kind: string,
+	version: string,
+	installed_path: string,
+	sha256: string,
+	verified_ed25519: boolean,
+};
+
+/**  Multi-server consolidated cluster profile (`fanout_lb_pool`, `docker_swarm`, `panel_cluster`, `k3s_gitops`). */
+export type RemoteClusterSpecDto = RemoteClusterSpecDto_Serialize | RemoteClusterSpecDto_Deserialize;
+
+/**  Multi-server consolidated cluster profile (`fanout_lb_pool`, `docker_swarm`, `panel_cluster`, `k3s_gitops`). */
+export type RemoteClusterSpecDto_Deserialize = {
+	mode: string,
+	manager_target_id?: string | null,
+	worker_target_ids?: string[],
+	replicas?: number,
+	lb_gateway_target_id?: string | null,
+	overlay_cidr?: string | null,
+};
+
+/**  Multi-server consolidated cluster profile (`fanout_lb_pool`, `docker_swarm`, `panel_cluster`, `k3s_gitops`). */
+export type RemoteClusterSpecDto_Serialize = {
+	mode: string,
+	manager_target_id: string | null,
+	worker_target_ids: string[],
+	replicas: number,
+	lb_gateway_target_id: string | null,
+	overlay_cidr: string | null,
+};
+
+/**  Redacted summary surfaced to AI Agents inside `brief.get` (never carries hosts/IPs/secrets). */
+export type RemoteDeployBriefSummary = {
+	active_profile: string,
+	strategy: string,
+	env_tier: string,
+	target_count: number,
+	binding_count: number,
+	has_pending_proposal: boolean,
+	has_active_staging_lease: boolean,
+};
+
+/**  Summary report emitted after `remote.deploy` or `remote.rollback` (secret-redacted). */
+export type RemoteDeployReportDto = RemoteDeployReportDto_Serialize | RemoteDeployReportDto_Deserialize;
+
+/**  Summary report emitted after `remote.deploy` or `remote.rollback` (secret-redacted). */
+export type RemoteDeployReportDto_Deserialize = {
+	deploy_id: string,
+	profile_name: string,
+	env_tier: string,
+	strategy: string,
+	release_id: string,
+	dry_run: boolean,
+	ok: boolean,
+	rolled_back: boolean,
+	public_urls?: string[],
+	steps?: RemoteDeployStepDto_Deserialize[],
+	redacted_log_excerpt?: string[],
+	error_code?: string | null,
+	summary: string,
+};
+
+/**  Summary report emitted after `remote.deploy` or `remote.rollback` (secret-redacted). */
+export type RemoteDeployReportDto_Serialize = {
+	deploy_id: string,
+	profile_name: string,
+	env_tier: string,
+	strategy: string,
+	release_id: string,
+	dry_run: boolean,
+	ok: boolean,
+	rolled_back: boolean,
+	public_urls: string[],
+	steps: RemoteDeployStepDto_Serialize[],
+	redacted_log_excerpt: string[],
+	error_code: string | null,
+	summary: string,
+};
+
+/**  Execution telemetry for a single service deployment step in a wave. */
+export type RemoteDeployStepDto = RemoteDeployStepDto_Serialize | RemoteDeployStepDto_Deserialize;
+
+/**  Execution telemetry for a single service deployment step in a wave. */
+export type RemoteDeployStepDto_Deserialize = {
+	wave: number,
+	service_id: string,
+	target_id: string,
+	driver_used: string,
+	status: string,
+	release_id?: string | null,
+	endpoint_resolved?: string | null,
+	health_ok: boolean,
+	elapsed_ms: number,
+	message: string,
+};
+
+/**  Execution telemetry for a single service deployment step in a wave. */
+export type RemoteDeployStepDto_Serialize = {
+	wave: number,
+	service_id: string,
+	target_id: string,
+	driver_used: string,
+	status: string,
+	release_id: string | null,
+	endpoint_resolved: string | null,
+	health_ok: boolean,
+	elapsed_ms: number,
+	message: string,
+};
+
+/**  Redacted tail log response from a remote service/panel (`remote.logs`). */
+export type RemoteLogsReportDto = RemoteLogsReportDto_Serialize | RemoteLogsReportDto_Deserialize;
+
+/**  Redacted tail log response from a remote service/panel (`remote.logs`). */
+export type RemoteLogsReportDto_Deserialize = {
+	profile_name: string,
+	service_id: string,
+	target_id: string,
+	driver_used: string,
+	tail: number,
+	lines?: string[],
+};
+
+/**  Redacted tail log response from a remote service/panel (`remote.logs`). */
+export type RemoteLogsReportDto_Serialize = {
+	profile_name: string,
+	service_id: string,
+	target_id: string,
+	driver_used: string,
+	tail: number,
+	lines: string[],
+};
+
+/**  Read-only probe result for a single remote host or server panel (`remote.probe`). */
+export type RemoteNodeProbeDto = RemoteNodeProbeDto_Serialize | RemoteNodeProbeDto_Deserialize;
+
+/**  Read-only probe result for a single remote host or server panel (`remote.probe`). */
+export type RemoteNodeProbeDto_Deserialize = {
+	target_id: string,
+	host: string,
+	reachable: boolean,
+	host_key_sha256?: string | null,
+	host_key_trusted: boolean,
+	os?: string | null,
+	arch?: string | null,
+	distro?: string | null,
+	cpu_cores?: number | null,
+	mem_total_mb?: number | null,
+	disk_free_mb?: number | null,
+	docker_installed: boolean,
+	compose_v2: boolean,
+	systemd_available: boolean,
+	launchd_available: boolean,
+	caddy_installed: boolean,
+	tailscale_ip?: string | null,
+	wireguard_ifaces?: string[],
+	gpu_summary?: string | null,
+	panel_version?: string | null,
+	mirror_compat_warnings?: string[],
+	error_code?: string | null,
+	error_message?: string | null,
+};
+
+/**  Read-only probe result for a single remote host or server panel (`remote.probe`). */
+export type RemoteNodeProbeDto_Serialize = {
+	target_id: string,
+	host: string,
+	reachable: boolean,
+	host_key_sha256: string | null,
+	host_key_trusted: boolean,
+	os: string | null,
+	arch: string | null,
+	distro: string | null,
+	cpu_cores: number | null,
+	mem_total_mb: number | null,
+	disk_free_mb: number | null,
+	docker_installed: boolean,
+	compose_v2: boolean,
+	systemd_available: boolean,
+	launchd_available: boolean,
+	caddy_installed: boolean,
+	tailscale_ip: string | null,
+	wireguard_ifaces: string[],
+	gpu_summary: string | null,
+	panel_version: string | null,
+	mirror_compat_warnings: string[],
+	error_code: string | null,
+	error_message: string | null,
+};
+
+/**  Named deployment profile inside `<project>/.wpmmcc-dev/remote-plan.json`. */
+export type RemotePlanProfileDto = RemotePlanProfileDto_Serialize | RemotePlanProfileDto_Deserialize;
+
+/**  Named deployment profile inside `<project>/.wpmmcc-dev/remote-plan.json`. */
+export type RemotePlanProfileDto_Deserialize = {
+	profile_name: string,
+	env_tier: string,
+	strategy: string,
+	domain?: string | null,
+	tls_mode?: string,
+	preserve_volumes?: boolean,
+	preserve_remote_env?: boolean,
+	interconnect?: string,
+	mirror_preset_override?: string | null,
+	bindings?: RemoteServiceBindingDto_Deserialize[],
+	cluster_spec?: RemoteClusterSpecDto_Deserialize | null,
+};
+
+/**  Named deployment profile inside `<project>/.wpmmcc-dev/remote-plan.json`. */
+export type RemotePlanProfileDto_Serialize = {
+	profile_name: string,
+	env_tier: string,
+	strategy: string,
+	domain: string | null,
+	tls_mode: string,
+	preserve_volumes: boolean,
+	preserve_remote_env: boolean,
+	interconnect: string,
+	mirror_preset_override: string | null,
+	bindings: RemoteServiceBindingDto_Serialize[],
+	cluster_spec: RemoteClusterSpecDto_Serialize | null,
+};
+
+/**  Pending human-review proposal submitted by an external Agent or user CLI (`remote.plan.propose`). */
+export type RemotePlanProposalSummaryDto = RemotePlanProposalSummaryDto_Serialize | RemotePlanProposalSummaryDto_Deserialize;
+
+/**  Pending human-review proposal submitted by an external Agent or user CLI (`remote.plan.propose`). */
+export type RemotePlanProposalSummaryDto_Deserialize = {
+	proposal_id: string,
+	proposed_by: string,
+	created_at: string,
+	base_revision: number,
+	profile_name: string,
+	summary_plain: string,
+	diff_lines?: string[],
+	status: string,
+};
+
+/**  Pending human-review proposal submitted by an external Agent or user CLI (`remote.plan.propose`). */
+export type RemotePlanProposalSummaryDto_Serialize = {
+	proposal_id: string,
+	proposed_by: string,
+	created_at: string,
+	base_revision: number,
+	profile_name: string,
+	summary_plain: string,
+	diff_lines: string[],
+	status: string,
+};
+
+/**  Project deployment plan & approval status report (`remote.plan.get`). */
+export type RemotePlanReportDto = RemotePlanReportDto_Serialize | RemotePlanReportDto_Deserialize;
+
+/**  Project deployment plan & approval status report (`remote.plan.get`). */
+export type RemotePlanReportDto_Deserialize = {
+	project_id: string,
+	revision: number,
+	active_profile: string,
+	profiles?: RemotePlanProfileDto_Deserialize[],
+	pending_proposals?: RemotePlanProposalSummaryDto_Deserialize[],
+	active_staging_lease?: RemoteStagingLeaseDto_Deserialize | null,
+};
+
+/**  Project deployment plan & approval status report (`remote.plan.get`). */
+export type RemotePlanReportDto_Serialize = {
+	project_id: string,
+	revision: number,
+	active_profile: string,
+	profiles: RemotePlanProfileDto_Serialize[],
+	pending_proposals: RemotePlanProposalSummaryDto_Serialize[],
+	active_staging_lease: RemoteStagingLeaseDto_Serialize | null,
+};
+
+/**  Aggregate multi-node & DAG readiness probe report (`remote.probe` / `remote.plan.diff`). */
+export type RemoteProbeReportDto = RemoteProbeReportDto_Serialize | RemoteProbeReportDto_Deserialize;
+
+/**  Aggregate multi-node & DAG readiness probe report (`remote.probe` / `remote.plan.diff`). */
+export type RemoteProbeReportDto_Deserialize = {
+	profile_name: string,
+	nodes?: RemoteNodeProbeDto_Deserialize[],
+	dag_waves?: string[][],
+	topology_warnings?: string[],
+	cross_arch_warnings?: string[],
+	healthy: boolean,
+};
+
+/**  Aggregate multi-node & DAG readiness probe report (`remote.probe` / `remote.plan.diff`). */
+export type RemoteProbeReportDto_Serialize = {
+	profile_name: string,
+	nodes: RemoteNodeProbeDto_Serialize[],
+	dag_waves: string[][],
+	topology_warnings: string[],
+	cross_arch_warnings: string[],
+	healthy: boolean,
+};
+
+/**  Service-to-node topology binding inside a project deployment plan (`remote-plan.json`). */
+export type RemoteServiceBindingDto = RemoteServiceBindingDto_Serialize | RemoteServiceBindingDto_Deserialize;
+
+/**  Service-to-node topology binding inside a project deployment plan (`remote-plan.json`). */
+export type RemoteServiceBindingDto_Deserialize = {
+	service_id: string,
+	target_id: string,
+	runtime_mode: string,
+	panel_driver?: string | null,
+	domain?: string | null,
+	public_route?: string | null,
+	tls_mode?: string | null,
+	expose_policy?: string,
+	depends_on?: string[],
+	cross_node_env_map?: { [key in string]: string },
+};
+
+/**  Service-to-node topology binding inside a project deployment plan (`remote-plan.json`). */
+export type RemoteServiceBindingDto_Serialize = {
+	service_id: string,
+	target_id: string,
+	runtime_mode: string,
+	panel_driver: string | null,
+	domain: string | null,
+	public_route: string | null,
+	tls_mode: string | null,
+	expose_policy: string,
+	depends_on: string[],
+	cross_node_env_map: { [key in string]: string },
+};
+
+/**  Active time-boxed staging lease granted exclusively via Human UI (`remote.lease.grant`). */
+export type RemoteStagingLeaseDto = RemoteStagingLeaseDto_Serialize | RemoteStagingLeaseDto_Deserialize;
+
+/**  Active time-boxed staging lease granted exclusively via Human UI (`remote.lease.grant`). */
+export type RemoteStagingLeaseDto_Deserialize = {
+	lease_id: string,
+	project_id: string,
+	target_profile: string,
+	target_ids?: string[],
+	allowed_commands?: string[],
+	remaining_secs: number,
+	expires_at: string,
+};
+
+/**  Active time-boxed staging lease granted exclusively via Human UI (`remote.lease.grant`). */
+export type RemoteStagingLeaseDto_Serialize = {
+	lease_id: string,
+	project_id: string,
+	target_profile: string,
+	target_ids: string[],
+	allowed_commands: string[],
+	remaining_secs: number,
+	expires_at: string,
+};
+
+/**  Redacted panel connector metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetPanelSummary = RemoteTargetPanelSummary_Serialize | RemoteTargetPanelSummary_Deserialize;
+
+/**  Redacted panel connector metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetPanelSummary_Deserialize = {
+	api_base: string,
+	tls_insecure: boolean,
+	endpoint_id?: string | null,
+	has_api_token: boolean,
+};
+
+/**  Redacted panel connector metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetPanelSummary_Serialize = {
+	api_base: string,
+	tls_insecure: boolean,
+	endpoint_id: string | null,
+	has_api_token: boolean,
+};
+
+/**  Redacted SSH credential readiness metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetSshSummary = RemoteTargetSshSummary_Serialize | RemoteTargetSshSummary_Deserialize;
+
+/**  Redacted SSH credential readiness metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetSshSummary_Deserialize = {
+	port: number,
+	username: string,
+	host_key_sha256?: string | null,
+	has_privkey: boolean,
+	has_passphrase: boolean,
+	has_password: boolean,
+};
+
+/**  Redacted SSH credential readiness metadata for a registered remote target (`ARCH-18` · zero secrets). */
+export type RemoteTargetSshSummary_Serialize = {
+	port: number,
+	username: string,
+	host_key_sha256: string | null,
+	has_privkey: boolean,
+	has_passphrase: boolean,
+	has_password: boolean,
+};
+
+/**  Registered remote deployment node or server panel target (never embeds raw credentials). */
+export type RemoteTargetSummaryDto = RemoteTargetSummaryDto_Serialize | RemoteTargetSummaryDto_Deserialize;
+
+/**  Registered remote deployment node or server panel target (never embeds raw credentials). */
+export type RemoteTargetSummaryDto_Deserialize = {
+	target_id: string,
+	display_name: string,
+	env_tier: string,
+	connection_kind: string,
+	host: string,
+	mesh_ip?: string | null,
+	port: number,
+	os?: string | null,
+	arch?: string | null,
+	capabilities?: string[],
+	labels?: string[],
+	ssh?: RemoteTargetSshSummary_Deserialize | null,
+	panel?: RemoteTargetPanelSummary_Deserialize | null,
+};
+
+/**  Registered remote deployment node or server panel target (never embeds raw credentials). */
+export type RemoteTargetSummaryDto_Serialize = {
+	target_id: string,
+	display_name: string,
+	env_tier: string,
+	connection_kind: string,
+	host: string,
+	mesh_ip: string | null,
+	port: number,
+	os: string | null,
+	arch: string | null,
+	capabilities: string[],
+	labels: string[],
+	ssh: RemoteTargetSshSummary_Serialize | null,
+	panel: RemoteTargetPanelSummary_Serialize | null,
 };
 
 /**  Execution metadata attached to every response envelope. */
@@ -1235,6 +3002,101 @@ export type RunTargetInputDef_Serialize = {
 	options: string[],
 };
 
+/**  Single verification row inside post-install / first-launch `hw.setup_check` report (`W6`). */
+export type SetupCheckItem = SetupCheckItem_Serialize | SetupCheckItem_Deserialize;
+
+/**  Single verification row inside post-install / first-launch `hw.setup_check` report (`W6`). */
+export type SetupCheckItem_Deserialize = {
+	id: string,
+	label: string,
+	/**  `"pass" | "warn" | "fail"` */
+	status: string,
+	summary: string,
+	target_action?: string | null,
+};
+
+/**  Single verification row inside post-install / first-launch `hw.setup_check` report (`W6`). */
+export type SetupCheckItem_Serialize = {
+	id: string,
+	label: string,
+	/**  `"pass" | "warn" | "fail"` */
+	status: string,
+	summary: string,
+	target_action: string | null,
+};
+
+/**  Aggregated non-blocking first-launch & post-install readiness report (`W6`). */
+export type SetupCheckReport = SetupCheckReport_Serialize | SetupCheckReport_Deserialize;
+
+/**  Aggregated non-blocking first-launch & post-install readiness report (`W6`). */
+export type SetupCheckReport_Deserialize = {
+	/**  `"ready" | "needs_attention"` */
+	overall_status: string,
+	runtimes_dir: string,
+	runtimes_disk_free_mb: number | null,
+	disk_low_warning: boolean,
+	storage_override_configured: boolean,
+	wsl2_status?: string | null,
+	docker_status: DockerEngineStatus_Deserialize,
+	daemon_mirrors_configured: boolean,
+	daemon_mirrors_path?: string | null,
+	mirror_probe_checked: boolean,
+	mirror_reachable?: boolean | null,
+	mirror_best_url?: string | null,
+	installed_agents?: string[],
+	checks?: SetupCheckItem_Deserialize[],
+};
+
+/**  Aggregated non-blocking first-launch & post-install readiness report (`W6`). */
+export type SetupCheckReport_Serialize = {
+	/**  `"ready" | "needs_attention"` */
+	overall_status: string,
+	runtimes_dir: string,
+	runtimes_disk_free_mb: number | null,
+	disk_low_warning: boolean,
+	storage_override_configured: boolean,
+	wsl2_status: string | null,
+	docker_status: DockerEngineStatus_Serialize,
+	daemon_mirrors_configured: boolean,
+	daemon_mirrors_path: string | null,
+	mirror_probe_checked: boolean,
+	mirror_reachable: boolean | null,
+	mirror_best_url: string | null,
+	installed_agents: string[],
+	checks: SetupCheckItem_Serialize[],
+};
+
+/**  Summary of the workspace `.template-lock.json` provenance & managed-file binding. */
+export type TemplateLockSummary = TemplateLockSummary_Serialize | TemplateLockSummary_Deserialize;
+
+/**  Summary of the workspace `.template-lock.json` provenance & managed-file binding. */
+export type TemplateLockSummary_Deserialize = {
+	template_id: string,
+	template_version: string,
+	primary_category?: string | null,
+	category?: string | null,
+	origin_kind?: string | null,
+	logical_source?: string | null,
+	source_path: string,
+	managed_files_count: number,
+	signer_public_key_b64?: string | null,
+	pending_target_version?: string | null,
+};
+
+/**  Summary of the workspace `.template-lock.json` provenance & managed-file binding. */
+export type TemplateLockSummary_Serialize = {
+	template_id: string,
+	template_version: string,
+	primary_category?: string,
+	category?: string,
+	origin_kind?: string,
+	logical_source?: string,
+	source_path: string,
+	managed_files_count: number,
+	signer_public_key_b64?: string,
+	pending_target_version?: string,
+};
+
 /**  Optional declarative migration rules stored inside `.tplpkg` (`template.json`). */
 export type TemplateMigrations = TemplateMigrations_Serialize | TemplateMigrations_Deserialize;
 
@@ -1252,6 +3114,41 @@ export type TemplateMigrations_Serialize = {
 export type TemplateRenameRule = {
 	from: string,
 	to: string,
+};
+
+/**  Parameter definition extracted from a template's `wizard.schema.json`. */
+export type TemplateWizardField = TemplateWizardField_Serialize | TemplateWizardField_Deserialize;
+
+/**  Parameter definition extracted from a template's `wizard.schema.json`. */
+export type TemplateWizardField_Deserialize = {
+	key: string,
+	title: string,
+	field_type?: string,
+	default_value?: string | null,
+	options?: string[],
+	required?: boolean,
+	pattern?: string | null,
+	min_length?: number | null,
+	max_length?: number | null,
+	minimum?: number | null,
+	maximum?: number | null,
+	visible_when?: WizardVisibleWhen | null,
+};
+
+/**  Parameter definition extracted from a template's `wizard.schema.json`. */
+export type TemplateWizardField_Serialize = {
+	key: string,
+	title: string,
+	field_type: string,
+	default_value: string | null,
+	options: string[],
+	required: boolean,
+	pattern: string | null,
+	min_length: number | null,
+	max_length: number | null,
+	minimum: number | null,
+	maximum: number | null,
+	visible_when: WizardVisibleWhen | null,
 };
 
 /**  Presence probe result for a host tool or container runtime. */
@@ -1304,6 +3201,12 @@ export type UpdateInstallDto_Serialize = {
 };
 
 export type Value = unknown;
+
+/**  Equality condition controlling whether a wizard field is shown and validated. */
+export type WizardVisibleWhen = {
+	key: string,
+	equals: string,
+};
 
 export type WorkspaceServiceBrief = WorkspaceServiceBrief_Serialize | WorkspaceServiceBrief_Deserialize;
 

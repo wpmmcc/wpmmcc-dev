@@ -18,6 +18,9 @@ jobs:
           - windows-latest
           - windows-11-arm
     runs-on: ${{ matrix.os }}
+    # Bound hung PLAT/L5 steps (e.g. blocking UI-bridge banner reads) so a single
+    # matrix cell cannot burn the default 6h Actions job budget.
+    timeout-minutes: 180
     env:
       PYTHONUTF8: "1"
     steps:
@@ -50,15 +53,30 @@ jobs:
         if: runner.os == 'macOS'
         run: command -v zstd >/dev/null 2>&1 || brew install zstd
 
-      - name: Build frontend bundles & binaries
+      - name: Build & test frontend bundles and binaries
         run: |
           pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal test
           pnpm --filter wpmmcc-web-portal build
           cargo build --bins
 
+      - name: Track-B Registry SSOT & Live Official Mirror Probe
+        run: python3 scripts/check-registry-and-images.py --probe-mirrors
+
       - name: 6-Platform Cross-OS Live Verification Runner (PLAT-01..PLAT-07)
+        timeout-minutes: 35
+        env:
+          PYTHONUNBUFFERED: "1"
+          WPMMCC_PLAT_WALL_TIMEOUT_SECS: "1500"
         run: python scripts/verify-6platform-runner.py --bin-dir target/debug
+
+      - name: Q04 OS Keyring smoke (soft-skip when keyring unavailable; never plaintext fallback)
+        env:
+          # Soft-skip on runners without a usable keyring; set REQUIRE=1 only when deps proven.
+          WPMMCC_Q04_REQUIRE_KEYRING: "0"
+        run: python scripts/verify-q04-keyring-smoke.py
 
       - name: Beginner Workflow & Hardening E2E Suite (T1..T8, P1..P9, F1..F9, D1..D10, A1..A4, S1..S3)
         run: python scripts/verify-beginner-workflow-e2e.py --bin-dir target/debug
@@ -83,9 +101,11 @@ jobs:
               shutil.rmtree(tmp, ignore_errors=True)
           PY
 
-      - name: L5 — Cross-OS Hardware, Providers, Worktree, P2P, Relay & Cloud Suite
+      - name: L5 — Cross-OS Protocol, Hardware, CoreBus, CLI/MCP, Providers, P2P, Relay & Cloud Suite
+        # Bound hung tests (e.g. low-CPU global semaphore deadlocks) without starving cold compiles.
+        timeout-minutes: 60
         run: |
-          cargo test -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
+          cargo test --no-fail-fast -p wpmmcc-protocol -p wpmmcc-runtime-mgr -p wpmmcc-hw-advisor -p wpmmcc-env-providers -p wpmmcc-pm-engine -p wpmmcc-p2p-sync -p wpmmcc-core-bus -p wpmmcc-app-cli -p wpmmcc-app-mcp -p wpmmcc-relay-server -p wpmmcc-cloud-api -- --nocapture
 
       - name: L6 — Isolated Profile CLI, MCP 11-Tool Guard & Desktop Smoke with User File Preservation
         shell: bash
@@ -116,12 +136,12 @@ jobs:
               shutil.rmtree(prof, ignore_errors=True)
           PY
 
-      - name: Cross-OS (POSIX) — Local mock commercial E2E suite (Desktop UI Bridge L3)
-        if: runner.os != 'Windows'
+      - name: Linux (x64 & ARM64) — Local mock commercial E2E suite (Desktop UI Bridge L3 + Docker L-C)
+        if: runner.os == 'Linux'
         run: python3 scripts/run-local-mock-e2e.py --skip-build
 
-      - name: Cross-OS (POSIX) — 8-provider external API protocol mock E2E suite
-        if: runner.os != 'Windows'
+      - name: Linux (x64 & ARM64) — 8-provider external API protocol mock E2E suite (Docker L-C)
+        if: runner.os == 'Linux'
         run: python3 scripts/run-external-api-mock-e2e.py
 
       - name: Cross-OS (POSIX) — Full MCP JSON-RPC 2.0 E2E suite
@@ -188,12 +208,17 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf pkg-config libdbus-1-dev zstd postgresql-client
 
-      - name: Build frontend bundles & binaries
+      - name: Build & test frontend bundles and binaries
         run: |
           pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal test
           pnpm --filter wpmmcc-web-portal build
           cargo build --bins
+
+      - name: Track-B Registry SSOT & Live Official Mirror Probe
+        run: python3 scripts/check-registry-and-images.py --probe-mirrors
 
       - name: Adversarial Review Suite R-01..R-17 + S-01..S-05 + ISS-09-CONCURRENT + P3 (SQLite + PostgreSQL 16)
         run: python3 scripts/verify-fix-review-r01-17.py

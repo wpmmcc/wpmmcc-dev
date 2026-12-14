@@ -1,0 +1,108 @@
+# Lean lab stack for ~2GiB VPS (prebuilt linux images).
+# Portal: HTTP :8080 and HTTPS :8443 (self-signed under host tls/; do not commit keys).
+# Prefer SSH local-forward to 127.0.0.1 for operator access; do not bind AdsOS HA ports.
+# Usage on server: docker compose -f docker-compose.lab.yml --env-file .env.lab up -d
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-wpmmcc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?required}
+      POSTGRES_DB: ${POSTGRES_DB:-wpmmcc_cloud}
+    volumes:
+      - lab_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wpmmcc} -d ${POSTGRES_DB:-wpmmcc_cloud}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [lab]
+
+  cloud-api:
+    image: ${CLOUD_API_IMAGE:-wpmmcc-cloud-api:lab}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      WPMMCC_ENV: production
+      WPMMCC_EXPOSE_DEV_TOKENS: "0"
+      WPMMCC_CLOUD_LISTEN: 0.0.0.0:8787
+      WPMMCC_CLOUD_DATA_DIR: /var/lib/wpmmcc-cloud
+      WPMMCC_PUBLIC_API_URL: ${WPMMCC_PUBLIC_API_URL:-http://127.0.0.1:8787}
+      WPMMCC_DATABASE_URL: postgres://${POSTGRES_USER:-wpmmcc}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-wpmmcc_cloud}?sslmode=disable
+      WPMMCC_BILLING_HMAC_SECRET: ${WPMMCC_BILLING_HMAC_SECRET:?required}
+      WPMMCC_GRANT_WEBHOOK_HMAC_SECRET: ${WPMMCC_GRANT_WEBHOOK_HMAC_SECRET:?required}
+      WPMMCC_INTERNAL_HMAC_SECRET: ${WPMMCC_INTERNAL_HMAC_SECRET:?required}
+      WPMMCC_CDN_HMAC_SECRET: ${WPMMCC_CDN_HMAC_SECRET:?required}
+      WPMMCC_ADMIN_SECRET: ${WPMMCC_ADMIN_SECRET:?required}
+      # Lab default: localhost portal only. Override via .env.lab (never leave * on shared lab).
+      WPMMCC_CORS_ORIGINS: ${WPMMCC_CORS_ORIGINS:-http://127.0.0.1:8080,https://127.0.0.1:8443}
+      WPMMCC_RATE_LIMIT_PER_MIN: ${WPMMCC_RATE_LIMIT_PER_MIN:-120}
+      WPMMCC_TRUST_PROXY_HEADERS: "0"
+      WPMMCC_STRIPE_SECRET_KEY: ${WPMMCC_STRIPE_SECRET_KEY:-}
+      WPMMCC_STRIPE_WEBHOOK_SECRET: ${WPMMCC_STRIPE_WEBHOOK_SECRET:-}
+      WPMMCC_STRIPE_API_BASE: ${WPMMCC_STRIPE_API_BASE:-}
+      WPMMCC_ALIPAY_GATEWAY_URL: ${WPMMCC_ALIPAY_GATEWAY_URL:-}
+      WPMMCC_WECHAT_API_BASE: ${WPMMCC_WECHAT_API_BASE:-}
+      WPMMCC_MAIL_API_URL: ${WPMMCC_MAIL_API_URL:-}
+      WPMMCC_S3_ENDPOINT: ${CLOUD_S3_ENDPOINT:-}
+      WPMMCC_S3_BUCKET: ${CLOUD_S3_BUCKET:-}
+      WPMMCC_S3_ACCESS_KEY: ${CLOUD_S3_ACCESS_KEY:-}
+      WPMMCC_S3_SECRET_KEY: ${CLOUD_S3_SECRET_KEY:-}
+    volumes:
+      - lab_cloud:/var/lib/wpmmcc-cloud
+    ports:
+      - "8787:8787"
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8787 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks: [lab]
+
+  portal:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      cloud-api:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+      # Alternate HTTPS only — host :443 is owned by the separate hub Caddy; do not steal it.
+      - "8443:443"
+    volumes:
+      - ./Caddyfile.lab:/etc/caddy/Caddyfile:ro
+      - ./portal_dist:/srv/www/portal:ro
+      # Host-generated lab certs (copy from ~/.cache/wpmmcc-lab-tls via gen-lab-tls.sh); never commit PEMs.
+      - ./tls:/etc/caddy/tls:ro
+    networks: [lab]
+
+  relay-server:
+    image: ${RELAY_IMAGE:-wpmmcc-relay-server:lab}
+    restart: unless-stopped
+    profiles: ["relay"]
+    environment:
+      WPMMCC_ENV: production
+      WPMMCC_RELAY_LISTEN: 0.0.0.0:8788
+      WPMMCC_RELAY_ID: ${WPMMCC_RELAY_ID:-lab-relay-b}
+      WPMMCC_RELAY_DATA_DIR: /var/lib/wpmmcc-relay
+      WPMMCC_CLOUD_API_URL: ${WPMMCC_CLOUD_API_URL:?required}
+      WPMMCC_INTERNAL_HMAC_SECRET: ${WPMMCC_INTERNAL_HMAC_SECRET:?required}
+      WPMMCC_RELAY_OPS_TOKEN: ${WPMMCC_RELAY_OPS_TOKEN:-}
+    volumes:
+      - lab_relay:/var/lib/wpmmcc-relay
+    ports:
+      - "8788:8788"
+    networks: [lab]
+
+networks:
+  lab:
+    driver: bridge
+
+volumes:
+  lab_pg:
+  lab_cloud:
+  lab_relay:

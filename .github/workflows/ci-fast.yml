@@ -31,6 +31,15 @@ jobs:
         with:
           components: clippy
 
+      - name: Cache Rust workspace artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-fast-ubuntu
+          workspaces: ". -> target"
+          cache-targets: "true"
+          # Save even when a later E2E step fails so the next dispatch reuses compile work.
+          cache-on-failure: "true"
+
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -56,11 +65,16 @@ jobs:
           node-version: "22"
           cache: pnpm
 
-      - name: Install frontend dependencies & build
+      - name: Install frontend dependencies, test & build
         run: |
           pnpm install --frozen-lockfile
+          pnpm --filter wpmmcc-desktop test
           pnpm --filter wpmmcc-desktop build
+          pnpm --filter wpmmcc-web-portal test
           pnpm --filter wpmmcc-web-portal build
+
+      - name: Verify Track-B Registry & Official Template SSOT parity
+        run: python3 scripts/check-registry-and-images.py
 
       - name: Verify ZH/EN i18n dictionary parity
         shell: bash
@@ -91,8 +105,11 @@ jobs:
       - name: Build workspace binaries for fast containerless E2E gates
         run: cargo build --bins
 
-      - name: Run Web Portal API unit tests
-        run: node --test apps/web-portal/tests/api.test.mjs
+      - name: Run Web Portal API + download honesty unit tests
+        run: node --test apps/web-portal/tests/api.test.mjs apps/web-portal/tests/desktop-download.test.mjs
+
+      - name: Run desktop recovery CTA + SSH first-trust unit tests
+        run: node --test apps/desktop/tests/recoveryCta.test.mjs apps/desktop/tests/t11RemoteRegistration.test.mjs
 
       - name: Verify THIRD_PARTY_LICENSES.md parity & zero-OpenSSL/GPL compliance
         run: python3 scripts/generate-third-party-licenses.py --check
@@ -105,6 +122,9 @@ jobs:
 
       - name: Run Public Beta Go/No-Go gate checks
         run: python3 scripts/public-beta-go-nogo.py
+
+      - name: Run public-release non-signing gate suite (R01–R03/R05–R07/R09/R11/F01–F06)
+        run: python3 scripts/verify-release-gates-nonsign.py
 
       - name: Run 6-platform cross-OS verification runner (Linux x64)
         run: python3 scripts/verify-6platform-runner.py --bin-dir target/debug
@@ -123,8 +143,52 @@ jobs:
       - name: Run full MCP JSON-RPC 2.0 E2E suite
         run: python3 scripts/run-mcp-full-e2e.py
 
+      - name: Run remote Secret-Broker mock E2E (1Panel/宝塔 + staging lease)
+        run: python3 scripts/run-remote-agent-broker-e2e.py --target-dir target/debug
+
+      - name: Q02 Mock fault-mode smoke (helper + loopback Handler WPMMCC_MOCK_FAULT)
+        run: python3 scripts/verify-q02-mock-fault-smoke.py
+
+      - name: Q03 local host-key trust gates (russh in-process library; not system sshd)
+        run: python3 scripts/verify-q03-local-sshd.py
+
+      - name: Deep Docker E2E (git-import / residency / compose resources / template restore)
+        run: |
+          set -euo pipefail
+          SOCK=/var/run/docker.sock
+          test -S "$SOCK"
+          python3 scripts/verify-git-import-e2e.py --cli target/debug/wpmmcc-dev
+          python3 scripts/verify-docker-residency-e2e.py --cli target/debug/wpmmcc-dev --docker-socket "$SOCK"
+          python3 scripts/verify-compose-resources-e2e.py --cli target/debug/wpmmcc-dev --docker-socket "$SOCK"
+          python3 scripts/verify-template-object-restore-e2e.py --bin-dir target/debug
+
       - name: Run Beginner Workflow & Hardening E2E suite (containerless)
         run: python3 scripts/verify-beginner-workflow-e2e.py --bin-dir target/debug --no-containers
+
+      - name: Official Skills quality gate
+        run: python3 scripts/verify-official-skills-quality.py
+
+      - name: Product QA flow ci-smoke (PGaps Fit/Skills/demo/recovery) with pipefail
+        run: bash scripts/run-product-qa-flow-ci.sh target/debug
+
+      - name: Run Chrome Headless CDP Web Portal + Full-Stack Template & Project Lifecycle Browser E2E
+        run: |
+          google-chrome --version || chromium --version || chromium-browser --version
+          python3 scripts/run-web-portal-browser-e2e.py
+
+  live-compose-inventory:
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --locked -p wpmmcc-app-cli
+      - name: Verify two live PostgreSQL projects and stop-all
+        run: python3 scripts/verify-compose-running-services.py --cli target/debug/wpmmcc-dev
 
   docs-cross-ref-check:
     runs-on: ubuntu-22.04

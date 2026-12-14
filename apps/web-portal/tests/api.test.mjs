@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   acceptSharedProjectInvitation,
   adminRefundOrder,
+  adminReloadRegistry,
   adminUnsuspendTemplate,
   adminUploadOfficialTemplate,
   apiRequest,
@@ -18,6 +19,8 @@ import {
   extractRevenueByCurrency,
   fetchMyInvitations,
   fetchProjectInvitations,
+  fetchRegistryBundle,
+  fetchRegistryPublicKey,
   fetchSharedProjectMembers,
   formatBytes,
   formatCurrencyCents,
@@ -28,6 +31,7 @@ import {
   normalizeTemplateTags,
   parseDesktopConnectParams,
   publishTemplateVersion,
+  readTemplateValidationBundle,
   removeSharedProjectMember,
   requestDesktopCode,
   resolveDownloadUrl,
@@ -35,6 +39,48 @@ import {
   uploadBinaryTemplate,
   validateDesktopLoopbackCallback,
 } from "../src/api.ts";
+import {
+  formatCategoryDisplay,
+  getPrimaryGroup,
+  inferPrimaryCategory,
+  TEMPLATE_CATEGORY_TAXONOMY,
+} from "../src/templateTaxonomy.ts";
+
+test("CLI evidence is version- and level-checked and sent on each binary upload path", async () => {
+  const bundle = {
+    version: "2.0.0", level: "instantiate", package_sha256: "a".repeat(64), recipe_valid: true,
+    warnings: ["模型进度 10%"],
+  };
+  const evidence = new Blob([JSON.stringify(bundle)]);
+  assert.deepEqual(await readTemplateValidationBundle(evidence, "2.0.0", "instantiate"), bundle);
+  await assert.rejects(readTemplateValidationBundle(null, "2.0.0", "instantiate"), /请选择/);
+  await assert.rejects(readTemplateValidationBundle(evidence, "2.0.1", "instantiate"), /版本不一致/);
+  await assert.rejects(readTemplateValidationBundle(evidence, "2.0.0", "env_live"), /L-C/);
+  await assert.rejects(readTemplateValidationBundle(new Blob(["{}{" ]), "2.0.0", "instantiate"), /无法读取/);
+  const metadata = { slug: "fixture", name: "Fixture", profile: "web", version: "2.0.0",
+    validationBundle: bundle, data: new Uint8Array([1, 2, 3]) };
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({ ok: true });
+  };
+  try {
+    const base = "http://127.0.0.1:8787";
+    await uploadBinaryTemplate(base, "creator", { ...metadata, visibility: "free_public" });
+    await publishTemplateVersion(base, "creator", "tpl_1", metadata);
+    await adminUploadOfficialTemplate(base, "admin-session", metadata);
+    await adminUploadOfficialTemplate(base, { secret: "bootstrap" }, metadata);
+    assert.equal(calls[2].init.headers.Authorization, "Bearer admin-session");
+    assert.equal(calls[3].init.headers["X-Admin-Secret"], "bootstrap");
+    for (const { init } of calls) {
+      assert.deepEqual(JSON.parse(decodeURIComponent(init.headers["X-Validation-Bundle"])), bundle);
+      assert.deepEqual(new Uint8Array(init.body), metadata.data);
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
 
 test("resolveDownloadUrl handles S3 presigned URLs and relative CDN paths", () => {
   const s3Url =
@@ -1281,4 +1327,106 @@ test("K28/K29/K30 UI contract checks for apiBase token isolation, logout revocat
   assert.match(sharedSrc, /我的协作邀请/);
   assert.match(sharedSrc, /acceptSharedProjectInvitation/);
   assert.match(sharedSrc, /declineSharedProjectInvitation/);
+});
+
+test("Two-tier template taxonomy and X-Template-Primary-Category / X-Template-Category headers", async () => {
+  assert.equal(TEMPLATE_CATEGORY_TAXONOMY.length, 8);
+  const totalSubs = TEMPLATE_CATEGORY_TAXONOMY.reduce(
+    (sum, group) => sum + group.subcategories.length,
+    0
+  );
+  assert.equal(totalSubs, 33);
+  assert.equal(inferPrimaryCategory("mcp-agent"), "ai-agents");
+  assert.equal(inferPrimaryCategory("embedded-esp32"), "hardware-iot");
+  assert.equal(getPrimaryGroup("ai-agents").subcategories[0].id, "rag");
+  assert.equal(formatCategoryDisplay("ai-agents", "mcp-agent").primaryId, "ai-agents");
+
+  const bundle = {
+    version: "1.0.0",
+    level: "env_live",
+    package_sha256: "b".repeat(64),
+    recipe_valid: true,
+    warnings: [],
+  };
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({ ok: true, template_id: "tpl_cat", latest_version: "1.0.0" });
+  };
+  try {
+    await uploadBinaryTemplate("http://127.0.0.1:8787", "tok_u", {
+      slug: "cat-demo",
+      name: "Cat Demo",
+      profile: "web",
+      visibility: "free_public",
+      version: "1.0.0",
+      primary_category: "ai-agents",
+      category: "mcp-agent",
+      validationBundle: bundle,
+      data: new Uint8Array([1, 2, 3]),
+    });
+    await adminUploadOfficialTemplate("http://127.0.0.1:8787", "admin_tok", {
+      slug: "off-cat",
+      name: "Official Cat",
+      profile: "web",
+      version: "1.0.0",
+      primary_category: "data-bi",
+      category: "data-etl",
+      validationBundle: bundle,
+      data: new Uint8Array([4, 5]),
+    });
+    assert.equal(decodeURIComponent(calls[0].init.headers["X-Template-Primary-Category"]), "ai-agents");
+    assert.equal(decodeURIComponent(calls[0].init.headers["X-Template-Category"]), "mcp-agent");
+    assert.equal(decodeURIComponent(calls[1].init.headers["X-Template-Primary-Category"]), "data-bi");
+    assert.equal(decodeURIComponent(calls[1].init.headers["X-Template-Category"]), "data-etl");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const marketSrc = readFileSync(new URL("../src/components/TemplateMarketPanel.tsx", import.meta.url), "utf8");
+  const adminSrc = readFileSync(new URL("../src/components/AdminConsolePanel.tsx", import.meta.url), "utf8");
+  assert.match(marketSrc, /TEMPLATE_CATEGORY_TAXONOMY\.flatMap/);
+  assert.doesNotMatch(marketSrc, /TEMPLATE_CATEGORIES\.map/);
+  assert.match(marketSrc, /primaryCategoryFilter/);
+  assert.match(adminSrc, /TEMPLATE_CATEGORY_TAXONOMY/);
+  assert.match(adminSrc, /officialPrimaryCategory/);
+});
+
+test("ecosystem Track-B registry bundle, public-key, and admin reload helpers call official endpoints", async () => {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    return Response.json({
+      ok: true,
+      schema_version: "1.0",
+      algorithm: "ed25519",
+      etag: '"abc"',
+      generated_at: "2026-12-06T12:00:00Z",
+      key_id: "kid_1",
+      public_key_b64: "pub_b64",
+      summaries: {},
+      envelopes: {},
+    });
+  };
+  try {
+    await fetchRegistryBundle("https://api.wpmmcc.dev/");
+    await fetchRegistryPublicKey("https://api.wpmmcc.dev/");
+    await adminReloadRegistry("https://api.wpmmcc.dev/", "admin_tok");
+    assert.equal(calls[0].url, "https://api.wpmmcc.dev/v1/meta/registry/bundle");
+    assert.equal(calls[1].url, "https://api.wpmmcc.dev/v1/meta/registry-public-key");
+    assert.equal(calls[2].url, "https://api.wpmmcc.dev/v1/admin/registry/reload");
+    assert.equal(calls[2].init.method, "POST");
+    assert.equal(calls[2].init.headers.Authorization, "Bearer admin_tok");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const ecoSrc = readFileSync(
+    new URL("../src/components/EcosystemCatalogPanel.tsx", import.meta.url),
+    "utf8"
+  );
+  assert.match(ecoSrc, /ecosystem-catalog-panel/);
+  assert.match(ecoSrc, /ecosystem-pubkey-b64/);
 });

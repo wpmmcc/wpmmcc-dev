@@ -28,6 +28,7 @@ Exercises:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.server
 import json
 import os
@@ -1111,15 +1112,17 @@ class McpFullE2eRunner:
                 }
             ],
         }
-        rm_env = self.mcp.call_tool(
-            "sync_project_assets",
-            {
-                "asset_type": "run_manifest",
-                "id": "run",
-                "title": "Run Manifest",
-                "content": json.dumps(run_manifest, indent=2) + "\n",
-            },
-        )
+        # Official templates ship run.json; asset.upsert requires expected_sha256 to overwrite.
+        run_json_path = self.project_dir / "run.json"
+        run_upsert: dict[str, Any] = {
+            "asset_type": "run_manifest",
+            "id": "run",
+            "title": "Run Manifest",
+            "content": json.dumps(run_manifest, indent=2) + "\n",
+        }
+        if run_json_path.is_file():
+            run_upsert["expected_sha256"] = hashlib.sha256(run_json_path.read_bytes()).hexdigest()
+        rm_env = self.mcp.call_tool("sync_project_assets", run_upsert)
         self.assert_true(
             rm_env.get("ok") is True and rm_env["data"]["path"] == "run.json",
             f"sync_project_assets(run_manifest) failed: {rm_env}",

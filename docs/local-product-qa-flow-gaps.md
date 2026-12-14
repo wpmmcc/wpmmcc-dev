@@ -16,7 +16,7 @@
 |---|---|---|---|---|
 | GAP-FLOW-01 | P0 | P2 | 首轮 `nohup &` 后台栈/flow 被会话回收，P0 误报 DOWN | 已改用持久 terminal 托管 API/Portal 后重跑通过 |
 | ~~GAP-FLOW-02~~ | ~~P1~~ | ~~P1~~ | ~~`wpmmcc-desktop --ui-e2e` 挂起~~ | **已关闭**：根因是 **release 未开 `--features ui-e2e`**，`--ui-e2e` 被静默忽略后进普通 GUI。已：① `main.rs` 无 feature 时 `--ui-e2e` **exit 2**；② 重建 `cargo build -p wpmmcc-desktop --release --features ui-e2e`；③ harness 用 `strings` 预检 `finish_ui_e2e`。回归 native e2e **全 PASS**（8 tabs / ~10s） |
-| GAP-FLOW-03 | 编排 | P3 | `python … \| tee` 未开 `pipefail` 时，流程 `ok=False` 仍可能 shell exit 0 | 以 JSON 报告 `ok` 字段为准 |
+| ~~GAP-FLOW-03~~ | ~~编排~~ | ~~P3~~ | ~~`python … \| tee` 未开 `pipefail` 时，流程 `ok=False` 仍可能 shell exit 0~~ | **已关闭（CI）**：`scripts/run-product-qa-flow-ci.sh` 使用 `set -o pipefail` + 二次校验 JSON `ok`；本地仍建议以报告为准 |
 
 ## 阶段结果快照
 

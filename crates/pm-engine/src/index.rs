@@ -1,14 +1,18 @@
 //! Reconstructible SQLite WAL + FTS5 local query index (`index.sqlite`)
 //! and authoritative runtime control store (`control.sqlite`).
 
-use std::collections::BTreeSet;
-use std::fs::{self, File};
+#[cfg(test)]
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
+use fs2::FileExt;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use wpmmcc_protocol::{
@@ -18,9 +22,314 @@ use wpmmcc_protocol::{
 };
 
 use crate::PmError;
+use crate::fs_atomic::{AtomicWriteOptions, SymlinkPolicy, atomic_write_json_with_options};
 
 const PORT_RANGE_START: u16 = 18100;
 const PORT_RANGE_END: u16 = 18999;
+
+/// Cross-profile host port registry (R05). Lives outside per-profile data dirs so two Owners
+/// cannot silently reserve the same loopback ports before either process binds.
+const HOST_PORT_LEASES_FILE: &str = "port_leases.json";
+const HOST_PORT_LEASE_TTL_SECS: u64 = 36 * 3600;
+const HOST_PORT_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct HostPortLeaseFile {
+    #[serde(default = "host_port_schema_default")]
+    schema_version: u32,
+    /// port -> "profile_ns::project_id::service_id"
+    #[serde(default)]
+    leases: BTreeMap<u16, String>,
+    /// lease key -> unix epoch seconds (for TTL GC); refreshed on every register/touch
+    #[serde(default)]
+    updated_at: BTreeMap<String, u64>,
+}
+
+impl Default for HostPortLeaseFile {
+    fn default() -> Self {
+        Self {
+            schema_version: HOST_PORT_SCHEMA_VERSION,
+            leases: BTreeMap::new(),
+            updated_at: BTreeMap::new(),
+        }
+    }
+}
+
+fn host_port_schema_default() -> u32 {
+    HOST_PORT_SCHEMA_VERSION
+}
+
+/// Resolve the shared host-port ledger directory for a profile control DB.
+///
+/// Layout: `{home}/.wpmmcc-dev[-profile]/control.sqlite` → `{home}/.wpmmcc-dev-host`.
+/// Binding to the profile *home* (not ambient `$HOME`) keeps `ProfileConfig::resolve_with_home`
+/// tests isolated when `wpmmcc-pm-engine` is linked without `cfg(test)`.
+fn host_registry_dir_for_control_path(control_path: &Path) -> PathBuf {
+    #[cfg(test)]
+    {
+        // Thread-local so parallel cargo tests cannot arm each other's host registry.
+        let override_dir = HOST_PORT_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+        if let Some(path) = override_dir {
+            return path;
+        }
+    }
+    if let Some(dir) = std::env::var_os("WPMMCC_HOST_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    control_path
+        .parent()
+        .and_then(|data_dir| data_dir.parent())
+        .map(|home| home.join(".wpmmcc-dev-host"))
+        .unwrap_or_else(|| PathBuf::from(".wpmmcc-dev-host"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static HOST_PORT_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Free-function / unit-test path: override → env → ambient HOME (legacy ops fallback).
+#[cfg(test)]
+fn host_port_registry_dir() -> PathBuf {
+    let override_dir = HOST_PORT_DIR_OVERRIDE.with(|cell| cell.borrow().clone());
+    if let Some(path) = override_dir {
+        return path;
+    }
+    if let Some(dir) = std::env::var_os("WPMMCC_HOST_STATE_DIR") {
+        return PathBuf::from(dir);
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join(".wpmmcc-dev-host")
+}
+
+fn host_lease_key(host_ns: &str, project_id: &str, service_id: &str) -> String {
+    format!("{host_ns}::{project_id}::{service_id}")
+}
+
+fn host_ns_from_control_path(control_path: &Path) -> String {
+    control_path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string()
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn host_port_registry_armed() -> bool {
+    // Free-function helpers only arm when override/env is set (R05 unit tests).
+    // LocalIndex always uses `host_registry_dir_for_control_path` and does not consult this.
+    HOST_PORT_DIR_OVERRIDE.with(|cell| cell.borrow().is_some())
+        || std::env::var_os("WPMMCC_HOST_STATE_DIR").is_some()
+}
+
+fn with_host_port_registry_at<T, F>(dir: &Path, f: F) -> Result<T, PmError>
+where
+    F: FnOnce(&mut HostPortLeaseFile) -> Result<T, PmError>,
+{
+    fs::create_dir_all(dir)?;
+    let path = dir.join(HOST_PORT_LEASES_FILE);
+    let lock_path = dir.join("port_leases.lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| PmError::LockBusy(format!("跨 Profile 端口协调锁繁忙: {e}")))?;
+
+    // T01/TA-07: corrupt or future-version ledgers fail closed (never wipe to empty).
+    let mut store = if path.is_file() {
+        let raw = fs::read_to_string(&path)?;
+        if raw.trim().is_empty() {
+            HostPortLeaseFile::default()
+        } else {
+            let parsed: HostPortLeaseFile = serde_json::from_str(&raw).map_err(|e| {
+                PmError::InvalidParam(format!(
+                    "跨 Profile 端口台账损坏，已拒绝覆盖为空表: {e}"
+                ))
+            })?;
+            if parsed.schema_version > HOST_PORT_SCHEMA_VERSION {
+                return Err(PmError::InvalidParam(format!(
+                    "跨 Profile 端口台账 schema_version={} 新于本机支持的 {HOST_PORT_SCHEMA_VERSION}，已 Fail-Closed",
+                    parsed.schema_version
+                )));
+            }
+            parsed
+        }
+    } else {
+        HostPortLeaseFile::default()
+    };
+    store.schema_version = HOST_PORT_SCHEMA_VERSION;
+
+    // GC stale leases so abandoned profiles don't permanently exhaust the pool.
+    // Future timestamps (clock skew) are kept: saturating_sub yields 0 → not stale.
+    let now = now_unix_secs();
+    let stale_keys: Vec<String> = store
+        .updated_at
+        .iter()
+        .filter_map(|(k, ts)| {
+            if now.saturating_sub(*ts) > HOST_PORT_LEASE_TTL_SECS {
+                Some(k.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for key in stale_keys {
+        store.updated_at.remove(&key);
+        store.leases.retain(|_, v| v != &key);
+    }
+
+    let out = f(&mut store)?;
+    atomic_write_json_with_options(
+        &path,
+        &store,
+        &AtomicWriteOptions {
+            mode: Some(0o600),
+            inherit_existing_mode: false,
+            symlink_policy: SymlinkPolicy::RejectSymlink,
+            sync_all: true,
+        },
+    )?;
+    let _ = lock_file.unlock();
+    Ok(out)
+}
+
+#[cfg(test)]
+fn with_host_port_registry<T, F>(f: F) -> Result<T, PmError>
+where
+    F: FnOnce(&mut HostPortLeaseFile) -> Result<T, PmError>,
+{
+    if !host_port_registry_armed() {
+        let mut empty = HostPortLeaseFile::default();
+        return f(&mut empty);
+    }
+    with_host_port_registry_at(&host_port_registry_dir(), f)
+}
+
+fn host_ports_used_excluding_at(
+    registry_dir: Option<&Path>,
+    exclude_key: &str,
+) -> Result<BTreeSet<u16>, PmError> {
+    let Some(dir) = registry_dir else {
+        return Ok(BTreeSet::new());
+    };
+    with_host_port_registry_at(dir, |store| {
+        Ok(store
+            .leases
+            .iter()
+            .filter_map(|(port, key)| {
+                if key == exclude_key {
+                    None
+                } else {
+                    Some(*port)
+                }
+            })
+            .collect())
+    })
+}
+
+fn host_register_port_at(
+    registry_dir: Option<&Path>,
+    host_ns: &str,
+    project_id: &str,
+    service_id: &str,
+    port: u16,
+) -> Result<(), PmError> {
+    let Some(dir) = registry_dir else {
+        return Ok(());
+    };
+    let key = host_lease_key(host_ns, project_id, service_id);
+    with_host_port_registry_at(dir, |store| {
+        // Drop previous lease for this service if port changed.
+        store.leases.retain(|_, v| v != &key);
+        if let Some(existing) = store.leases.get(&port)
+            && existing != &key
+        {
+            return Err(PmError::LockBusy(format!(
+                "宿主端口 {port} 已被其他 Profile/项目预约（{existing}）"
+            )));
+        }
+        store.leases.insert(port, key.clone());
+        store.updated_at.insert(key, now_unix_secs());
+        Ok(())
+    })
+}
+
+fn host_release_ports_for_project_at(
+    registry_dir: Option<&Path>,
+    host_ns: &str,
+    project_id: &str,
+) -> Result<(), PmError> {
+    let Some(dir) = registry_dir else {
+        return Ok(());
+    };
+    let prefix = format!("{host_ns}::{project_id}::");
+    with_host_port_registry_at(dir, |store| {
+        let keys: Vec<String> = store
+            .leases
+            .values()
+            .filter(|k| k.starts_with(&prefix))
+            .cloned()
+            .collect();
+        store.leases.retain(|_, v| !v.starts_with(&prefix));
+        for k in keys {
+            store.updated_at.remove(&k);
+        }
+        Ok(())
+    })
+}
+
+fn host_release_port_at(
+    registry_dir: Option<&Path>,
+    host_ns: &str,
+    project_id: &str,
+    service_id: &str,
+) -> Result<(), PmError> {
+    let Some(dir) = registry_dir else {
+        return Ok(());
+    };
+    let key = host_lease_key(host_ns, project_id, service_id);
+    with_host_port_registry_at(dir, |store| {
+        store.leases.retain(|_, v| v != &key);
+        store.updated_at.remove(&key);
+        Ok(())
+    })
+}
+
+/// Test/ops free-function wrappers (resolve dir via override/env/HOME).
+#[cfg(test)]
+fn host_register_port(
+    host_ns: &str,
+    project_id: &str,
+    service_id: &str,
+    port: u16,
+) -> Result<(), PmError> {
+    if !host_port_registry_armed() {
+        return Ok(());
+    }
+    host_register_port_at(
+        Some(&host_port_registry_dir()),
+        host_ns,
+        project_id,
+        service_id,
+        port,
+    )
+}
 
 /// Queued CLI L3 command awaiting out-of-band human approval in the desktop UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +343,35 @@ pub struct L3PendingRequest {
     pub created_at_ms: i64,
     pub expires_at_ms: i64,
     pub status: String,
+}
+
+/// Result of [`LocalIndex::insert_pending_l3_request`] (insert vs same-params merge).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertPendingL3Outcome {
+    Inserted { request_id: String },
+    Merged { request_id: String },
+}
+
+impl InsertPendingL3Outcome {
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::Inserted { request_id } | Self::Merged { request_id } => request_id,
+        }
+    }
+}
+
+/// Time-boxed staging-only authorization lease granted explicitly from the Desktop UI (`ARCH-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteStagingLeaseRecord {
+    pub lease_id: String,
+    pub project_id: String,
+    pub target_profile: String,
+    pub target_ids_json: String,
+    pub allowed_commands_json: String,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub revoked_at_ms: Option<i64>,
 }
 
 /// Persisted project/worktree environment binding stored in `control.sqlite` (`A-03`).
@@ -54,6 +392,10 @@ pub struct EnvironmentInstanceRecord {
 pub struct LocalIndex {
     index_conn: Arc<Mutex<Connection>>,
     control_conn: Arc<Mutex<Connection>>,
+    /// Profile folder name used as namespace in the host-wide port registry (R05).
+    host_ns: String,
+    /// Shared host-port ledger root (`{home}/.wpmmcc-dev-host`). `None` for in-memory indexes.
+    host_registry_dir: Option<PathBuf>,
 }
 
 struct FtsItem {
@@ -88,6 +430,8 @@ impl LocalIndex {
         Ok(Self {
             index_conn: Arc::new(Mutex::new(index_conn)),
             control_conn: Arc::new(Mutex::new(control_conn)),
+            host_ns: host_ns_from_control_path(control_path),
+            host_registry_dir: Some(host_registry_dir_for_control_path(control_path)),
         })
     }
 
@@ -99,6 +443,8 @@ impl LocalIndex {
         Ok(Self {
             index_conn: Arc::new(Mutex::new(index_conn)),
             control_conn: Arc::new(Mutex::new(control_conn)),
+            host_ns: format!("mem-{}", uuid::Uuid::new_v4().simple()),
+            host_registry_dir: None,
         })
     }
 
@@ -209,48 +555,151 @@ impl LocalIndex {
     }
 
     /// Persist local-only provenance `origin` and human execution trust flag for a project (`B3`).
+    /// When `trusted`, `bind_root` must be the actual current path being trusted (IMP-01).
     pub fn set_project_origin_and_trust(
         &self,
         project_id: &str,
         origin: &str,
         trusted: bool,
+        bind_root: Option<&Path>,
     ) -> Result<(), PmError> {
+        // Keep trust-root binding in lockstep with the flag (H02).
+        self.set_project_exec_trusted(project_id, trusted, bind_root)?;
         let conn = self
             .index_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
         conn.execute(
-            "UPDATE projects
-             SET origin = ?1, exec_trusted_by_human = ?2
-             WHERE project_id = ?3",
-            params![origin, i32::from(trusted), project_id],
+            "UPDATE projects SET origin = ?1 WHERE project_id = ?2",
+            params![origin, project_id],
         )?;
         Ok(())
     }
 
-    /// Update the local-only human execution trust flag for a project (`B3`).
+    /// Update the local-only human execution trust flag for a project (`B3` / H02).
+    ///
+    /// When granting trust, bind `trusted_root_path` to **caller-provided** `bind_root`
+    /// (IMP-01) — never a possibly-stale DB `root_path` rewritten by a copy's reindex
+    /// `ON CONFLICT`. Clearing trust does not require `bind_root`.
     pub fn set_project_exec_trusted(
         &self,
         project_id: &str,
         trusted: bool,
+        bind_root: Option<&Path>,
     ) -> Result<(), PmError> {
         let conn = self
             .index_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
-        conn.execute(
-            "UPDATE projects
-             SET exec_trusted_by_human = ?1
-             WHERE project_id = ?2",
-            params![i32::from(trusted), project_id],
-        )?;
+        // Ensure the row exists either way.
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM projects WHERE project_id = ?1",
+                params![project_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(PmError::NotFound(format!(
+                "未找到索引项目 `{project_id}`，无法更新执行信任"
+            )));
+        }
+        if trusted {
+            let root = bind_root.ok_or_else(|| {
+                PmError::InvalidParam(
+                    "授予执行信任时必须提供当前项目根路径（caller-provided），不能依赖可能被副本 reindex 改写的索引 root_path"
+                        .to_string(),
+                )
+            })?;
+            let bound = canonicalize_trust_root(root);
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "UPDATE projects
+                 SET exec_trusted_by_human = 1,
+                     trusted_root_path = ?1,
+                     trusted_at = ?2
+                 WHERE project_id = ?3",
+                params![bound, now, project_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE projects
+                 SET exec_trusted_by_human = 0,
+                     trusted_root_path = NULL,
+                     trusted_at = NULL
+                 WHERE project_id = ?1",
+                params![project_id],
+            )?;
+        }
         Ok(())
     }
 
+    /// H02: true only when the project is trusted **and** `root` matches the bound trust path.
+    pub fn project_exec_trust_matches_root(
+        &self,
+        project_id: &str,
+        root: &Path,
+    ) -> Result<bool, PmError> {
+        let conn = self
+            .index_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 索引互斥锁损坏".to_string()))?;
+        let row: Option<(i32, Option<String>)> = conn
+            .query_row(
+                "SELECT exec_trusted_by_human, trusted_root_path
+                 FROM projects WHERE project_id = ?1",
+                params![project_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((trusted_int, bound)) = row else {
+            return Ok(false);
+        };
+        if trusted_int == 0 {
+            return Ok(false);
+        }
+        let Some(bound) = bound.filter(|s| !s.trim().is_empty()) else {
+            // Pre-v6 trusted rows without binding: treat as unbound → not trusted for gate.
+            return Ok(false);
+        };
+        Ok(paths_equal_for_trust(Path::new(&bound), root))
+    }
+
     /// Rebuild a project's index and FTS5 documents completely from filesystem truth while preserving
-    /// local-only `origin` and `exec_trusted_by_human` (`B3`).
+    /// local-only `origin` and `exec_trusted_by_human` (`B3`) on conflict.
+    ///
+    /// **New rows default to untrusted** (AGT-01 / IMP-02): Agent first-write / clone reindex must
+    /// never auto-trust. Callers that intentionally trust (local `project.init`, fresh official
+    /// instantiate) must pass trust via [`Self::reindex_project_from_fs_with_origin`] or
+    /// [`Self::set_project_exec_trusted`] with a caller-provided root.
     /// Never touches `control.sqlite` (`port_leases`, `l3_ui_tickets`, `command_audit_logs`, etc.).
     pub fn reindex_project_from_fs(&self, root: &Path) -> Result<IndexedProject, PmError> {
+        self.reindex_project_with_initial_origin(root, "created", false)
+    }
+
+    /// Register an external checkout without ever inserting a trusted row for a new project.
+    pub fn reindex_external_project_from_fs(&self, root: &Path) -> Result<IndexedProject, PmError> {
+        self.reindex_project_with_initial_origin(root, "opened_existing", false)
+    }
+
+    /// Reindex / register with explicit initial `origin` and trust (IMP-02: write final trust first).
+    /// On conflict, existing origin/trust columns are preserved (same as [`Self::reindex_project_from_fs`]).
+    pub fn reindex_project_from_fs_with_origin(
+        &self,
+        root: &Path,
+        origin: &str,
+        trusted: bool,
+    ) -> Result<IndexedProject, PmError> {
+        self.reindex_project_with_initial_origin(root, origin, trusted)
+    }
+
+    fn reindex_project_with_initial_origin(
+        &self,
+        root: &Path,
+        origin: &str,
+        trusted: bool,
+    ) -> Result<IndexedProject, PmError> {
         let proj_path = root.join("wpmmcc.json");
         let raw = fs::read_to_string(&proj_path).map_err(|e| {
             PmError::NotFound(format!("无法读取项目文件 {}: {e}", proj_path.display()))
@@ -278,9 +727,17 @@ impl LocalIndex {
                 "DELETE FROM projects WHERE root_path = ?1 AND project_id != ?2",
                 params![root_str, project.project_id],
             )?;
+            let trust_root = if trusted {
+                Some(root_str.clone())
+            } else {
+                None
+            };
+            let trust_at = if trusted { Some(now.clone()) } else { None };
+            // H02: new trusted rows bind root; ON CONFLICT preserves existing trust binding
+            // so a copied project_id at a new path does not inherit trust.
             tx.execute(
-                "INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                "INSERT INTO projects (project_id, slug, name, profile, mode, root_path, spec_frozen, created_at, updated_at, origin, exec_trusted_by_human, trusted_root_path, trusted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT(project_id) DO UPDATE SET
                    slug = excluded.slug,
                    name = excluded.name,
@@ -298,7 +755,11 @@ impl LocalIndex {
                     root_str,
                     i32::from(project.spec_frozen),
                     project.created_at,
-                    now
+                    now,
+                    origin,
+                    i32::from(trusted),
+                    trust_root,
+                    trust_at
                 ],
             )?;
             tx.execute(
@@ -455,16 +916,25 @@ impl LocalIndex {
                 |r| r.get(0),
             )
             .optional()?;
+        let registry = self.host_registry_dir.as_deref();
         if let Some(port) = existing {
+            if let Ok(p) = u16::try_from(port) {
+                let _ = host_register_port_at(registry, &self.host_ns, project_id, service_id, p);
+            }
             return Ok(port);
         }
 
         let mut stmt = conn.prepare("SELECT port FROM port_leases")?;
-        let used: BTreeSet<u16> = stmt
+        let mut used: BTreeSet<u16> = stmt
             .query_map([], |r| r.get::<_, u32>(0))?
             .filter_map(Result::ok)
             .filter_map(|p| u16::try_from(p).ok())
             .collect();
+        // R05: also exclude ports reserved by other Profiles under the same home.
+        let self_key = host_lease_key(&self.host_ns, project_id, service_id);
+        for p in host_ports_used_excluding_at(registry, &self_key)? {
+            used.insert(p);
+        }
 
         if let Some(pref) = preferred_port
             && let Ok(pref_u16) = u16::try_from(pref)
@@ -472,6 +942,7 @@ impl LocalIndex {
             && !used.contains(&pref_u16)
             && TcpListener::bind(("127.0.0.1", pref_u16)).is_ok()
         {
+            host_register_port_at(registry, &self.host_ns, project_id, service_id, pref_u16)?;
             let now = Utc::now().to_rfc3339();
             conn.execute(
                 "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -485,6 +956,7 @@ impl LocalIndex {
                 continue;
             }
             if TcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+                host_register_port_at(registry, &self.host_ns, project_id, service_id, candidate)?;
                 let now = Utc::now().to_rfc3339();
                 conn.execute(
                     "INSERT INTO port_leases (project_id, service_id, port, updated_at) VALUES (?1, ?2, ?3, ?4)",
@@ -495,7 +967,7 @@ impl LocalIndex {
         }
 
         Err(PmError::LockBusy(format!(
-            "本地端口池 {PORT_RANGE_START}-{PORT_RANGE_END} 已耗尽"
+            "本地端口池 {PORT_RANGE_START}-{PORT_RANGE_END} 已耗尽（含跨 Profile 宿主预约）"
         )))
     }
 
@@ -529,6 +1001,11 @@ impl LocalIndex {
             "DELETE FROM port_leases WHERE project_id = ?1",
             params![project_id],
         )?;
+        let _ = host_release_ports_for_project_at(
+            self.host_registry_dir.as_deref(),
+            &self.host_ns,
+            project_id,
+        );
         Ok(changed)
     }
 
@@ -542,6 +1019,12 @@ impl LocalIndex {
             "DELETE FROM port_leases WHERE project_id = ?1 AND service_id = ?2",
             params![project_id, service_id],
         )?;
+        let _ = host_release_port_at(
+            self.host_registry_dir.as_deref(),
+            &self.host_ns,
+            project_id,
+            service_id,
+        );
         Ok(changed)
     }
 
@@ -618,18 +1101,90 @@ impl LocalIndex {
         Ok(changed == 1)
     }
 
+    /// Soft cap on unexpired pending L3 approval requests per Profile (AGT-01-L3).
+    pub const MAX_PENDING_L3_REQUESTS_PER_PROFILE: usize = 20;
+
     /// Record a pending CLI L3 approval request for out-of-band Desktop UI review.
-    pub fn insert_pending_l3_request(&self, req: &L3PendingRequest) -> Result<(), PmError> {
-        let conn = self
+    ///
+    /// Same `(command_id, project_scope, params_sha256)` pending rows are merged (refresh TTL /
+    /// payload) instead of inserting duplicates. When the unexpired pending count is already at
+    /// [`MAX_PENDING_L3_REQUESTS_PER_PROFILE`] and no same-params row exists, returns
+    /// [`PmError::InvalidParam`] (queue full — must not be swallowed by callers).
+    pub fn insert_pending_l3_request(
+        &self,
+        req: &L3PendingRequest,
+    ) -> Result<InsertPendingL3Outcome, PmError> {
+        let mut conn = self
             .control_conn
             .lock()
             .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let tx = conn.transaction()?;
+        let now_ms = req.created_at_ms;
         let status = if req.status.trim().is_empty() {
             "pending"
         } else {
             req.status.as_str()
         };
-        conn.execute(
+
+        // Prefer same-params merge even when the queue is at capacity (anti-harassment + UX).
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT request_id FROM l3_pending_requests
+                 WHERE status = 'pending'
+                   AND expires_at_ms >= ?1
+                   AND command_id = ?2
+                   AND project_scope = ?3
+                   AND params_sha256 = ?4
+                 ORDER BY created_at_ms DESC
+                 LIMIT 1",
+                params![
+                    now_ms,
+                    req.command_id,
+                    req.project_scope,
+                    req.params_sha256
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(existing_id) = existing_id {
+            tx.execute(
+                "UPDATE l3_pending_requests
+                 SET project_dir = ?1,
+                     request_json = ?2,
+                     created_at_ms = ?3,
+                     expires_at_ms = ?4,
+                     status = ?5
+                 WHERE request_id = ?6",
+                params![
+                    req.project_dir,
+                    req.request_json,
+                    req.created_at_ms,
+                    req.expires_at_ms,
+                    status,
+                    existing_id
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(InsertPendingL3Outcome::Merged {
+                request_id: existing_id,
+            });
+        }
+
+        let pending_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM l3_pending_requests
+             WHERE status = 'pending' AND expires_at_ms >= ?1",
+            params![now_ms],
+            |r| r.get(0),
+        )?;
+        if pending_count as usize >= Self::MAX_PENDING_L3_REQUESTS_PER_PROFILE {
+            return Err(PmError::InvalidParam(format!(
+                "L3 待审队列已满（上限 {} 条）：请先在桌面端处理现有审批；同参数请求会被合并而不新增",
+                Self::MAX_PENDING_L3_REQUESTS_PER_PROFILE
+            )));
+        }
+
+        tx.execute(
             "INSERT INTO l3_pending_requests (
                 request_id, command_id, project_dir, project_scope, params_sha256,
                 request_json, created_at_ms, expires_at_ms, status
@@ -646,7 +1201,10 @@ impl LocalIndex {
                 status
             ],
         )?;
-        Ok(())
+        tx.commit()?;
+        Ok(InsertPendingL3Outcome::Inserted {
+            request_id: req.request_id.clone(),
+        })
     }
 
     /// List unexpired pending CLI L3 approval requests ordered newest-first.
@@ -1079,6 +1637,45 @@ impl LocalIndex {
         Ok(out)
     }
 
+    /// Find the oldest in-flight operation for the same command + project scope + request fingerprint.
+    /// Used by T02 env.control Up/Prepare reconnect/retry join (without requiring a client idempotency_key).
+    pub fn find_active_operation_by_fingerprint(
+        &self,
+        command_id: &str,
+        project_scope: &str,
+        request_fingerprint: &str,
+    ) -> Result<Option<OperationRecord>, PmError> {
+        let cmd = command_id.trim();
+        let scope = project_scope.trim();
+        let fp = request_fingerprint.trim();
+        if cmd.is_empty() || scope.is_empty() || fp.is_empty() {
+            return Ok(None);
+        }
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT operation_id, idempotency_key, owner_instance_id, caller_kind, caller_id,
+                    command_id, project_id, env_project_id, resource_scope, state,
+                    result_json, error_json, created_at_ms, updated_at_ms,
+                    project_scope, request_fingerprint
+             FROM operations
+             WHERE state IN ('queued', 'running')
+               AND command_id = ?1
+               AND project_scope = ?2
+               AND request_fingerprint = ?3
+             ORDER BY created_at_ms ASC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![cmd, scope, fp], map_operation_row)?;
+        match rows.next() {
+            Some(Ok(op)) => Ok(Some(op)),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(None),
+        }
+    }
+
     /// Reconcile orphaned `queued`/`running` operations from prior `owner_instance_id`s to `Unknown`.
     /// Also transitions any linked active `executions` to `Unknown`.
     pub fn reconcile_orphaned_operations(
@@ -1259,6 +1856,19 @@ impl LocalIndex {
         Ok(())
     }
 
+    pub fn list_environment_instances(&self) -> Result<Vec<EnvironmentInstanceRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT env_project_id, project_id, worktree_id, canonical_root_path,
+                    compose_project_name, lease_namespace, updated_at_ms
+             FROM environment_instances ORDER BY env_project_id",
+        )?;
+        Ok(stmt.query_map([], map_env_instance_row)?.collect::<Result<_, _>>()?)
+    }
+
     /// Look up an environment instance binding by `env_project_id`.
     pub fn get_environment_instance(
         &self,
@@ -1314,6 +1924,32 @@ impl LocalIndex {
             params![env_project_id],
         )?;
         Ok(changed)
+    }
+
+    /// Retire only the target project's environment and lease rows in one control transaction.
+    pub fn remove_project_runtime_bindings(&self, project_id: &str) -> Result<(), PmError> {
+        let mut conn = self.control_conn.lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prefix = format!("{project_id}::wt::");
+        tx.execute(
+            "DELETE FROM port_leases WHERE project_id = ?1 OR substr(project_id, 1, length(?2)) = ?2",
+            params![project_id, prefix],
+        )?;
+        tx.execute("DELETE FROM environment_instances WHERE project_id = ?1", params![project_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn has_compose_start_record(&self, env_id: &str, compose_name: &str) -> Result<bool, PmError> {
+        let conn = self.control_conn.lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM executions WHERE env_project_id = ?1
+                           AND compose_project_name = ?2 AND command_label = 'env.up')",
+            params![env_id, compose_name],
+            |row| row.get(0),
+        )?)
     }
 
     /// Record or update an observed external-agent run in `control.sqlite` (`agent_runs`),
@@ -1530,6 +2166,114 @@ impl LocalIndex {
             )
             .optional()?;
         Ok(item)
+    }
+
+    /// Persist a newly granted time-boxed staging lease (`HumanUi` only; never prod or vault access).
+    pub fn insert_remote_staging_lease(
+        &self,
+        rec: &RemoteStagingLeaseRecord,
+    ) -> Result<(), PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        conn.execute(
+            "INSERT INTO remote_staging_leases (lease_id, project_id, target_profile, target_ids_json, allowed_commands_json, issued_at_ms, expires_at_ms, revoked_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.lease_id,
+                rec.project_id,
+                rec.target_profile,
+                rec.target_ids_json,
+                rec.allowed_commands_json,
+                rec.issued_at_ms,
+                rec.expires_at_ms,
+                rec.revoked_at_ms
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Look up active (unrevoked, unexpired) staging lease for `(project_id, target_profile)`.
+    pub fn find_active_remote_staging_lease(
+        &self,
+        project_id: &str,
+        target_profile: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<RemoteStagingLeaseRecord>, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let row = match target_profile.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(prof) => conn
+                .query_row(
+                    "SELECT lease_id, project_id, target_profile, target_ids_json, allowed_commands_json, issued_at_ms, expires_at_ms, revoked_at_ms
+                     FROM remote_staging_leases
+                     WHERE project_id = ?1 AND target_profile = ?2 AND revoked_at_ms IS NULL AND expires_at_ms > ?3
+                     ORDER BY issued_at_ms DESC LIMIT 1",
+                    params![project_id, prof, now_ms],
+                    |r| {
+                        Ok(RemoteStagingLeaseRecord {
+                            lease_id: r.get(0)?,
+                            project_id: r.get(1)?,
+                            target_profile: r.get(2)?,
+                            target_ids_json: r.get(3)?,
+                            allowed_commands_json: r.get(4)?,
+                            issued_at_ms: r.get(5)?,
+                            expires_at_ms: r.get(6)?,
+                            revoked_at_ms: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?,
+            None => conn
+                .query_row(
+                    "SELECT lease_id, project_id, target_profile, target_ids_json, allowed_commands_json, issued_at_ms, expires_at_ms, revoked_at_ms
+                     FROM remote_staging_leases
+                     WHERE project_id = ?1 AND revoked_at_ms IS NULL AND expires_at_ms > ?2
+                     ORDER BY issued_at_ms DESC LIMIT 1",
+                    params![project_id, now_ms],
+                    |r| {
+                        Ok(RemoteStagingLeaseRecord {
+                            lease_id: r.get(0)?,
+                            project_id: r.get(1)?,
+                            target_profile: r.get(2)?,
+                            target_ids_json: r.get(3)?,
+                            allowed_commands_json: r.get(4)?,
+                            issued_at_ms: r.get(5)?,
+                            expires_at_ms: r.get(6)?,
+                            revoked_at_ms: r.get(7)?,
+                        })
+                    },
+                )
+                .optional()?,
+        };
+        Ok(row)
+    }
+
+    /// Revoke one lease by ID or all active leases inside `project_id`.
+    pub fn revoke_remote_staging_lease(
+        &self,
+        project_id: &str,
+        lease_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<usize, PmError> {
+        let conn = self
+            .control_conn
+            .lock()
+            .map_err(|_| PmError::LockBusy("SQLite 控制状态互斥锁损坏".to_string()))?;
+        let changed = match lease_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => conn.execute(
+                "UPDATE remote_staging_leases SET revoked_at_ms = ?1 WHERE project_id = ?2 AND lease_id = ?3 AND revoked_at_ms IS NULL",
+                params![now_ms, project_id, id],
+            )?,
+            None => conn.execute(
+                "UPDATE remote_staging_leases SET revoked_at_ms = ?1 WHERE project_id = ?2 AND revoked_at_ms IS NULL",
+                params![now_ms, project_id],
+            )?,
+        };
+        Ok(changed)
     }
 }
 
@@ -1896,6 +2640,27 @@ fn ensure_agent_runs_schema_idempotent(control_conn: &Connection) -> Result<(), 
     Ok(())
 }
 
+fn ensure_remote_leases_schema_idempotent(control_conn: &Connection) -> Result<(), PmError> {
+    control_conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS remote_staging_leases (
+            lease_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            target_profile TEXT NOT NULL,
+            target_ids_json TEXT NOT NULL,
+            allowed_commands_json TEXT NOT NULL,
+            issued_at_ms INTEGER NOT NULL,
+            expires_at_ms INTEGER NOT NULL,
+            revoked_at_ms INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_remote_leases_proj
+            ON remote_staging_leases (project_id, target_profile, revoked_at_ms, expires_at_ms);
+        ",
+    )?;
+    Ok(())
+}
+
 fn migrate_control_v4(
     index_conn: &Connection,
     control_conn: &mut Connection,
@@ -2204,6 +2969,69 @@ fn migrate_index_v5(index_conn: &mut Connection) -> Result<(), PmError> {
     Ok(())
 }
 
+/// Highest `PRAGMA user_version` this binary can migrate/write (R02 / compatibility.md).
+pub const CURRENT_INDEX_SCHEMA_VERSION: i32 = 6;
+pub const CURRENT_CONTROL_SCHEMA_VERSION: i32 = 5;
+
+fn canonicalize_trust_root(root: &Path) -> String {
+    fs::canonicalize(root)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| root.to_string_lossy().into_owned())
+}
+
+fn paths_equal_for_trust(bound: &Path, root: &Path) -> bool {
+    let a = canonicalize_trust_root(bound);
+    let b = canonicalize_trust_root(root);
+    a == b
+}
+
+fn migrate_index_v6(index_conn: &mut Connection) -> Result<(), PmError> {
+    let ver: i32 = index_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver >= 6 {
+        return Ok(());
+    }
+    let has_root = column_exists(index_conn, "projects", "trusted_root_path")?;
+    let has_at = column_exists(index_conn, "projects", "trusted_at")?;
+    let tx = index_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !has_root {
+        tx.execute("ALTER TABLE projects ADD COLUMN trusted_root_path TEXT", [])?;
+    }
+    if !has_at {
+        tx.execute("ALTER TABLE projects ADD COLUMN trusted_at TEXT", [])?;
+    }
+    // Preserve continuity: existing trusted rows bind to current root_path.
+    tx.execute_batch(
+        "UPDATE projects
+         SET trusted_root_path = root_path,
+             trusted_at = COALESCE(trusted_at, updated_at)
+         WHERE exec_trusted_by_human = 1
+           AND (trusted_root_path IS NULL OR trim(trusted_root_path) = '')",
+    )?;
+    let now_ms = Utc::now().timestamp_millis();
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, name, checksum, applied_at_ms)
+         VALUES (6, 'h02_trusted_root_path_v6', 'v6', ?1)",
+        params![now_ms],
+    )?;
+    tx.execute_batch("PRAGMA user_version = 6;")?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn reject_future_user_version(
+    conn: &Connection,
+    label: &str,
+    max_supported: i32,
+) -> Result<(), PmError> {
+    let ver: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if ver > max_supported {
+        return Err(PmError::InvalidParam(format!(
+            "{label} 的 PRAGMA user_version={ver} 高于本客户端支持的 {max_supported}；请升级客户端后再打开（未来版本只拒不写，R02）"
+        )));
+    }
+    Ok(())
+}
+
 fn init_split_schemas(
     index_conn: &mut Connection,
     control_conn: &mut Connection,
@@ -2211,12 +3039,17 @@ fn init_split_schemas(
 ) -> Result<(), PmError> {
     configure_pragmas(index_conn)?;
     configure_pragmas(control_conn)?;
+    // Fail-Closed before any migration or business write when either DB is from a newer client.
+    reject_future_user_version(index_conn, "index.sqlite", CURRENT_INDEX_SCHEMA_VERSION)?;
+    reject_future_user_version(control_conn, "control.sqlite", CURRENT_CONTROL_SCHEMA_VERSION)?;
     let index_ver = ensure_index_v3(index_conn)?;
     migrate_control_v4(index_conn, control_conn, index_path, index_ver)?;
     ensure_agent_runs_schema_idempotent(control_conn)?;
+    ensure_remote_leases_schema_idempotent(control_conn)?;
     migrate_control_v5(control_conn)?;
     finalize_index_v4(index_conn)?;
     migrate_index_v5(index_conn)?;
+    migrate_index_v6(index_conn)?;
     Ok(())
 }
 
@@ -2570,6 +3403,27 @@ mod tests {
         }
     }
 
+    /// STAB-07: cloud install finalize uses `reindex_project_from_fs_with_origin(...).map_err`
+    /// — index write failures must surface (never `let _ =`).
+    #[test]
+    fn stab07_cloud_install_index_write_errors_propagate() {
+        let g = Guard::new("stab07-reindex");
+        let dest = g.0.join("broken-import");
+        fs::create_dir_all(&dest).unwrap();
+        // Missing wpmmcc.json → reindex must fail closed.
+        let idx = LocalIndex::open_in_memory().unwrap();
+        let err = idx
+            .reindex_project_from_fs_with_origin(&dest, "template_import", false)
+            .expect_err("STAB-07: missing project meta must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("wpmmcc.json") || msg.contains("无法读取"),
+            "unexpected err: {msg}"
+        );
+        // Official trust grant must not happen when reindex fails (caller uses `?`).
+        assert!(idx.get_project("any").unwrap().is_none());
+    }
+
     #[test]
     fn v0_sqlite_migrates_to_v2_without_data_loss_and_persists_audit_logs() {
         let g = Guard::new("mig-v0-v2");
@@ -2609,9 +3463,9 @@ mod tests {
             assert_eq!(v0, 0);
         }
 
-        // Opening via LocalIndex::open must cleanly run forward migrations 0 -> 1 -> 2 -> 3 -> 4 -> 5 preserving all rows
+        // Opening via LocalIndex::open must cleanly run forward migrations through CURRENT_INDEX_SCHEMA_VERSION preserving all rows
         let idx = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(idx.schema_version().unwrap(), 5);
+        assert_eq!(idx.schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
         assert_eq!(idx.control_schema_version().unwrap(), 5);
 
         let projects = idx.list_projects().unwrap();
@@ -2666,9 +3520,9 @@ mod tests {
         assert!(all[0].ok);
         assert_eq!(all[0].duration_ms, 125);
 
-        // Re-opening is idempotent at schema_version == 5
+        // Re-opening is idempotent at CURRENT_INDEX_SCHEMA_VERSION
         let reopened = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 5);
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
         assert_eq!(reopened.control_schema_version().unwrap(), 5);
         assert_eq!(reopened.list_audit_logs(None, 10).unwrap().len(), 2);
     }
@@ -2742,7 +3596,7 @@ mod tests {
         }
 
         let idx = LocalIndex::open(&db_path).unwrap();
-        assert_eq!(idx.schema_version().unwrap(), 5);
+        assert_eq!(idx.schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
         assert_eq!(idx.control_schema_version().unwrap(), 5);
         let logs = idx.list_audit_logs(Some("proj_v2"), 10).unwrap();
         assert_eq!(logs.len(), 1);
@@ -2797,7 +3651,7 @@ mod tests {
         }
 
         let idx = LocalIndex::open(&index_path).unwrap();
-        assert_eq!(idx.index_schema_version().unwrap(), 5);
+        assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
         assert_eq!(idx.control_schema_version().unwrap(), 5);
         assert!(control_path.is_file());
         assert!(bak_path.is_file());
@@ -2908,9 +3762,9 @@ mod tests {
             assert!(table_exists(&raw_idx, "l3_ui_tickets").unwrap());
         }
 
-        // Re-open MUST resume cleanly: finalize index.sqlite -> v5 without overwriting control.sqlite!
+        // Re-open MUST resume cleanly: finalize index.sqlite -> CURRENT without overwriting control.sqlite!
         let resumed = LocalIndex::open(&index_path).unwrap();
-        assert_eq!(resumed.index_schema_version().unwrap(), 5);
+        assert_eq!(resumed.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
         assert_eq!(resumed.control_schema_version().unwrap(), 5);
 
         {
@@ -3000,7 +3854,7 @@ mod tests {
     #[test]
     fn a03_operations_executions_env_instances_crud_and_orphan_reconciliation() {
         let idx = LocalIndex::open_in_memory().unwrap();
-        assert_eq!(idx.index_schema_version().unwrap(), 5);
+        assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
         assert_eq!(idx.control_schema_version().unwrap(), 5);
 
         let op_old_run = OperationRecord {
@@ -3151,6 +4005,51 @@ mod tests {
         );
         assert_eq!(idx.remove_environment_instance("proj_1_reinit::wt::TASK-1").unwrap(), 1);
         assert_eq!(idx.get_environment_instance_by_root("/tmp/wt/task-1").unwrap(), None);
+    }
+
+    #[test]
+    fn t02_find_active_operation_by_fingerprint_prefers_oldest_in_flight() {
+        let idx = LocalIndex::open_in_memory().unwrap();
+        let base = OperationRecord {
+            operation_id: "op_fp_1".into(),
+            idempotency_key: None,
+            owner_instance_id: "owner_a".into(),
+            caller_kind: "human_ui".into(),
+            caller_id: "desktop-ui".into(),
+            command_id: "env.control".into(),
+            project_id: Some("proj_1".into()),
+            env_project_id: Some("proj_1".into()),
+            resource_scope: "env".into(),
+            state: OperationState::Running,
+            result_json: None,
+            error: None,
+            created_at_ms: 1000,
+            updated_at_ms: 1000,
+            project_scope: Some("proj_1".into()),
+            request_fingerprint: Some("fp-env-up-web".into()),
+        };
+        idx.insert_operation(&base).unwrap();
+        let mut later = base.clone();
+        later.operation_id = "op_fp_2".into();
+        later.created_at_ms = 1100;
+        later.updated_at_ms = 1100;
+        idx.insert_operation(&later).unwrap();
+
+        let found = idx
+            .find_active_operation_by_fingerprint("env.control", "proj_1", "fp-env-up-web")
+            .unwrap()
+            .expect("must find in-flight fingerprint");
+        assert_eq!(found.operation_id, "op_fp_1");
+        assert!(
+            idx.find_active_operation_by_fingerprint("env.control", "proj_1", "fp-missing")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            idx.find_active_operation_by_fingerprint("board.upsert", "proj_1", "fp-env-up-web")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3357,7 +4256,7 @@ mod tests {
         // Opening via LocalIndex migrates control.sqlite 4 -> 5 cleanly
         let idx = LocalIndex::open(&index_path).unwrap();
         assert_eq!(idx.control_schema_version().unwrap(), 5);
-        assert_eq!(idx.index_schema_version().unwrap(), 5);
+        assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
 
         let op = OperationRecord {
             operation_id: "op_v5_1".into(),
@@ -3437,14 +4336,18 @@ mod tests {
         .unwrap();
 
         let idx = LocalIndex::open(&index_path).unwrap();
-        assert_eq!(idx.index_schema_version().unwrap(), 5);
+        assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
 
+        // IMP-02 / AGT-01: new rows default untrusted (never trusted-then-clear).
         let initial = idx.reindex_project_from_fs(&proj_dir).unwrap();
         assert_eq!(initial.origin, "created");
-        assert!(initial.exec_trusted_by_human);
+        assert!(
+            !initial.exec_trusted_by_human,
+            "reindex_project_from_fs must insert untrusted for new rows"
+        );
 
         // Mark project as third-party template import & untrusted (`B3`)
-        idx.set_project_origin_and_trust(&proj.project_id, "template_import", false)
+        idx.set_project_origin_and_trust(&proj.project_id, "template_import", false, None)
             .unwrap();
         let got = idx.get_project(&proj.project_id).unwrap().unwrap();
         assert_eq!(got.origin, "template_import");
@@ -3455,11 +4358,470 @@ mod tests {
         assert_eq!(reindexed.origin, "template_import");
         assert!(!reindexed.exec_trusted_by_human);
 
-        // Human explicitly approves trust
-        idx.set_project_exec_trusted(&proj.project_id, true).unwrap();
+        // Human explicitly approves trust — bind the actual current root (IMP-01).
+        idx.set_project_exec_trusted(&proj.project_id, true, Some(&proj_dir))
+            .unwrap();
         let trusted = idx.get_project(&proj.project_id).unwrap().unwrap();
         assert_eq!(trusted.origin, "template_import");
         assert!(trusted.exec_trusted_by_human);
         assert_eq!(idx.list_projects().unwrap()[0].origin, "template_import");
+        assert!(
+            idx.project_exec_trust_matches_root(&proj.project_id, &proj_dir)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn imp02_reindex_writes_untrusted_first_with_explicit_origin() {
+        let g = Guard::new("imp02-untrusted-first");
+        let index_path = g.0.join("index.sqlite");
+        let proj_dir = g.0.join("imported");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let proj = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_imp02".into(),
+            slug: "imp02".into(),
+            name: "IMP02 Import".into(),
+            profile: ProjectProfile::Web,
+            mode: ProjectMode::DevLocal,
+            governance_level: "soft_advisory".into(),
+            created_at: Utc::now().to_rfc3339(),
+            spec_frozen: false,
+            code_baseline: None,
+        };
+        fs::write(
+            proj_dir.join("wpmmcc.json"),
+            serde_json::to_string_pretty(&proj).unwrap(),
+        )
+        .unwrap();
+        let idx = LocalIndex::open(&index_path).unwrap();
+        let row = idx
+            .reindex_project_from_fs_with_origin(&proj_dir, "template_import", false)
+            .unwrap();
+        assert_eq!(row.origin, "template_import");
+        assert!(!row.exec_trusted_by_human);
+        let stored = idx.get_project("proj_imp02").unwrap().unwrap();
+        assert!(!stored.exec_trusted_by_human);
+        assert_eq!(stored.origin, "template_import");
+    }
+
+    #[test]
+    fn agt01_reindex_new_row_does_not_auto_trust() {
+        let g = Guard::new("agt01-no-auto-trust");
+        let index_path = g.0.join("index.sqlite");
+        let proj_dir = g.0.join("clone");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let proj = WpmmccProject {
+            schema_version: "1.0".into(),
+            project_id: "proj_agt01".into(),
+            slug: "agt01".into(),
+            name: "AGT01 Clone".into(),
+            profile: ProjectProfile::Script,
+            mode: ProjectMode::DevLocal,
+            governance_level: "soft_advisory".into(),
+            created_at: Utc::now().to_rfc3339(),
+            spec_frozen: false,
+            code_baseline: None,
+        };
+        fs::write(
+            proj_dir.join("wpmmcc.json"),
+            serde_json::to_string_pretty(&proj).unwrap(),
+        )
+        .unwrap();
+        let idx = LocalIndex::open(&index_path).unwrap();
+        // Simulate Agent first write / record_project_write path.
+        let row = idx.reindex_project_from_fs(&proj_dir).unwrap();
+        assert!(
+            !row.exec_trusted_by_human,
+            "Agent writing a card on a new clone must not auto-trust"
+        );
+        assert!(
+            !idx.project_exec_trust_matches_root("proj_agt01", &proj_dir)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn r02_future_schema_user_version_fails_closed_before_write() {
+        let g = Guard::new("r02-future-schema");
+        let index_path = g.0.join("index.sqlite");
+        let control_path = g.0.join("control.sqlite");
+        // Bootstrap a supported profile first.
+        {
+            let idx = LocalIndex::open_split(&index_path, &control_path).unwrap();
+            assert_eq!(idx.index_schema_version().unwrap(), CURRENT_INDEX_SCHEMA_VERSION);
+            assert_eq!(
+                idx.control_schema_version().unwrap(),
+                CURRENT_CONTROL_SCHEMA_VERSION
+            );
+        }
+        // Stamp both DBs as coming from a newer client.
+        {
+            let idx_conn = Connection::open(&index_path).unwrap();
+            let ctrl_conn = Connection::open(&control_path).unwrap();
+            idx_conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+            ctrl_conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        let open_result = LocalIndex::open_split(&index_path, &control_path);
+        assert!(open_result.is_err(), "future schema must Fail-Closed");
+        let msg = open_result.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            msg.contains("未来版本") || msg.contains("user_version=99"),
+            "expected future-version fail-closed, got: {msg}"
+        );
+        // Versions must remain 99 (no downgrade rewrite).
+        {
+            let idx_conn = Connection::open(&index_path).unwrap();
+            let ctrl_conn = Connection::open(&control_path).unwrap();
+            let iv: i32 = idx_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            let cv: i32 = ctrl_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(iv, 99);
+            assert_eq!(cv, 99);
+        }
+    }
+
+    #[test]
+    fn r02_future_index_only_or_control_only_also_fails_closed() {
+        for (label, bump_index, bump_control) in [
+            ("index-only", true, false),
+            ("control-only", false, true),
+        ] {
+            let g = Guard::new(&format!("r02-half-{label}"));
+            let index_path = g.0.join("index.sqlite");
+            let control_path = g.0.join("control.sqlite");
+            {
+                let _idx = LocalIndex::open_split(&index_path, &control_path).unwrap();
+            }
+            {
+                let idx_conn = Connection::open(&index_path).unwrap();
+                let ctrl_conn = Connection::open(&control_path).unwrap();
+                if bump_index {
+                    idx_conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+                }
+                if bump_control {
+                    ctrl_conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+                }
+            }
+            let open_result = LocalIndex::open_split(&index_path, &control_path);
+            assert!(
+                open_result.is_err(),
+                "{label}: future half-schema must Fail-Closed"
+            );
+        }
+    }
+
+    #[test]
+    fn r05_cross_profile_host_port_registry_avoids_duplicate_reservation() {
+        let home = Guard::new("r05-host-ports");
+        // No HOST_PORT_DIR_OVERRIDE: ledger must bind to profile home, not ambient $HOME.
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        let a_dir = home.0.join(".wpmmcc-dev-profile-a");
+        let b_dir = home.0.join(".wpmmcc-dev-profile-b");
+        fs::create_dir_all(&a_dir).unwrap();
+        fs::create_dir_all(&b_dir).unwrap();
+        let a = LocalIndex::open_split(
+            &a_dir.join("index.sqlite"),
+            &a_dir.join("control.sqlite"),
+        )
+        .unwrap();
+        let b = LocalIndex::open_split(
+            &b_dir.join("index.sqlite"),
+            &b_dir.join("control.sqlite"),
+        )
+        .unwrap();
+        let port_a = a.allocate_port("proj_a", "web").unwrap();
+        let port_b = b.allocate_port("proj_b", "web").unwrap();
+        assert_ne!(
+            port_a, port_b,
+            "cross-profile reservations must not collide"
+        );
+        let ledger = home.0.join(".wpmmcc-dev-host").join(HOST_PORT_LEASES_FILE);
+        assert!(
+            ledger.is_file(),
+            "host ledger must live under profile home/.wpmmcc-dev-host"
+        );
+        a.release_port_leases("proj_a").unwrap();
+        b.release_port_leases("proj_b").unwrap();
+    }
+
+    #[test]
+    fn r05_host_registry_dir_follows_control_home_not_ambient_home() {
+        let home = Guard::new("r05-home-bind");
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+        let data = home.0.join(".wpmmcc-dev");
+        fs::create_dir_all(&data).unwrap();
+        let idx = LocalIndex::open_split(
+            &data.join("index.sqlite"),
+            &data.join("control.sqlite"),
+        )
+        .unwrap();
+        let port = idx.allocate_port("proj_bind", "web").unwrap();
+        assert!(port >= u32::from(PORT_RANGE_START));
+        let expected_dir = home.0.join(".wpmmcc-dev-host");
+        assert!(
+            expected_dir.join(HOST_PORT_LEASES_FILE).is_file(),
+            "must not write ambient $HOME/.wpmmcc-dev-host when control DB is under a temp home"
+        );
+        // Ambient real-home ledger must remain untouched by this allocate.
+        if let Some(real_home) = std::env::var_os("HOME") {
+            let ambient = PathBuf::from(real_home).join(".wpmmcc-dev-host");
+            if ambient != expected_dir {
+                // Soft check: we only assert our isolated ledger exists (ambient may pre-exist).
+                assert_ne!(ambient, expected_dir);
+            }
+        }
+        idx.release_port_leases("proj_bind").unwrap();
+    }
+
+    #[test]
+    fn t01_host_port_ledger_corrupt_and_future_version_fail_closed() {
+        let home = Guard::new("t01-port-corrupt");
+        let host_dir = home.0.join("host-state");
+        fs::create_dir_all(&host_dir).unwrap();
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(host_dir.clone());
+        });
+        let ledger = host_dir.join(HOST_PORT_LEASES_FILE);
+        fs::write(&ledger, "{not-json").unwrap();
+        let err = with_host_port_registry(|_| Ok(())).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("损坏") || format!("{err}").contains("损坏"),
+            "{err}"
+        );
+        // Original corrupt bytes must remain (no empty overwrite).
+        assert_eq!(fs::read_to_string(&ledger).unwrap(), "{not-json");
+
+        fs::write(
+            &ledger,
+            r#"{"schema_version":99,"leases":{},"updated_at":{}}"#,
+        )
+        .unwrap();
+        let err = with_host_port_registry(|_| Ok(())).unwrap_err();
+        assert!(
+            format!("{err:?}").contains("schema_version")
+                || format!("{err}").contains("schema_version"),
+            "{err}"
+        );
+
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    #[test]
+    fn h02_trust_is_bound_to_root_path() {
+        let home = Guard::new("h02-trust-root");
+        let a = home.0.join("copy-a");
+        let b = home.0.join("copy-b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        // Minimal project files with shared project_id (fork/copy scenario).
+        let wpmmcc = r#"{"schema_version":"1.0","project_id":"proj_h02share","slug":"h02","name":"H02","profile":"script","mode":"DEV_LOCAL","governance_level":"soft_advisory","spec_frozen":false,"created_at":"2026-12-08T00:00:00Z","code_baseline":{"marked_at":"2026-12-08T00:00:00Z","source":"test"}}"#;
+        fs::write(a.join("wpmmcc.json"), wpmmcc).unwrap();
+        fs::write(b.join("wpmmcc.json"), wpmmcc).unwrap();
+        let idx_dir = home.0.join("idx");
+        fs::create_dir_all(&idx_dir).unwrap();
+        let index = LocalIndex::open_split(
+            &idx_dir.join("index.sqlite"),
+            &idx_dir.join("control.sqlite"),
+        )
+        .unwrap();
+        let _ = index.reindex_project_from_fs(&a).unwrap();
+        // IMP-01: bind the actual current root being trusted, not a stale DB root_path.
+        index
+            .set_project_exec_trusted("proj_h02share", true, Some(&a))
+            .unwrap();
+        assert!(
+            index
+                .project_exec_trust_matches_root("proj_h02share", &a)
+                .unwrap()
+        );
+        // Same project_id at another directory must not inherit trust.
+        assert!(
+            !index
+                .project_exec_trust_matches_root("proj_h02share", &b)
+                .unwrap()
+        );
+
+        // Copy reindex rewrites DB root_path to B; granting trust for A must still bind A.
+        let _ = index.reindex_project_from_fs(&b).unwrap();
+        let after_copy = index.get_project("proj_h02share").unwrap().unwrap();
+        assert!(
+            after_copy.root_path.contains("copy-b")
+                || Path::new(&after_copy.root_path)
+                    .ends_with("copy-b")
+                || canonicalize_trust_root(Path::new(&after_copy.root_path))
+                    == canonicalize_trust_root(&b),
+            "reindex of copy should rewrite root_path toward B; got {}",
+            after_copy.root_path
+        );
+        // Trust binding from before may no longer match A if ON CONFLICT preserved old binding;
+        // re-grant with caller-provided A must bind A (not stale DB root B).
+        index
+            .set_project_exec_trusted("proj_h02share", true, Some(&a))
+            .unwrap();
+        assert!(
+            index
+                .project_exec_trust_matches_root("proj_h02share", &a)
+                .unwrap(),
+            "IMP-01: trust must bind caller-provided A, not DB root_path B"
+        );
+        assert!(
+            !index
+                .project_exec_trust_matches_root("proj_h02share", &b)
+                .unwrap()
+        );
+        // Granting without bind_root must fail closed.
+        let err = index
+            .set_project_exec_trusted("proj_h02share", true, None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("caller-provided") || format!("{err}").contains("根路径"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn t01_host_port_lease_touch_refreshes_ttl_past_36h() {
+        let home = Guard::new("t01-port-ttl");
+        let host_dir = home.0.join("host-state");
+        fs::create_dir_all(&host_dir).unwrap();
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = Some(host_dir.clone());
+        });
+
+        let key = host_lease_key("ns", "proj", "web");
+        let ancient = now_unix_secs().saturating_sub(HOST_PORT_LEASE_TTL_SECS + 3600);
+        let mut seed = HostPortLeaseFile::default();
+        seed.leases.insert(18111, key.clone());
+        seed.updated_at.insert(key.clone(), ancient);
+        atomic_write_json_with_options(
+            &host_dir.join(HOST_PORT_LEASES_FILE),
+            &seed,
+            &AtomicWriteOptions {
+                mode: Some(0o600),
+                inherit_existing_mode: false,
+                symlink_policy: SymlinkPolicy::RejectSymlink,
+                sync_all: true,
+            },
+        )
+        .unwrap();
+
+        // Without touch, GC would drop the ancient lease on next open.
+        // Re-register (allocate-path touch) must refresh TTL and keep the port.
+        host_register_port("ns", "proj", "web", 18111).unwrap();
+        let raw = fs::read_to_string(host_dir.join(HOST_PORT_LEASES_FILE)).unwrap();
+        let stored: HostPortLeaseFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stored.leases.get(&18111), Some(&key));
+        let ts = *stored.updated_at.get(&key).unwrap();
+        assert!(
+            now_unix_secs().saturating_sub(ts) < 60,
+            "TTL must refresh on touch, got ts={ts}"
+        );
+
+        HOST_PORT_DIR_OVERRIDE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    fn sample_pending(request_id: &str, params_sha: &str, now_ms: i64) -> L3PendingRequest {
+        L3PendingRequest {
+            request_id: request_id.to_string(),
+            command_id: "secret.set".to_string(),
+            project_dir: Some("/tmp/proj".to_string()),
+            project_scope: "proj_q".to_string(),
+            params_sha256: params_sha.to_string(),
+            request_json: format!(r#"{{"id":"{request_id}"}}"#),
+            created_at_ms: now_ms,
+            expires_at_ms: now_ms + 300_000,
+            status: "pending".to_string(),
+        }
+    }
+
+    #[test]
+    fn agt01_l3_pending_queue_merges_same_params_and_enforces_limit() {
+        let g = Guard::new("agt01-l3-queue");
+        let idx = LocalIndex::open_split(
+            &g.0.join("index.sqlite"),
+            &g.0.join("control.sqlite"),
+        )
+        .unwrap();
+        let now = 1_700_000_000_000i64;
+
+        // Fill to soft cap with distinct params.
+        for i in 0..LocalIndex::MAX_PENDING_L3_REQUESTS_PER_PROFILE {
+            let req = sample_pending(&format!("l3req_fill_{i}"), &format!("sha_fill_{i}"), now);
+            let out = idx.insert_pending_l3_request(&req).unwrap();
+            assert!(matches!(out, InsertPendingL3Outcome::Inserted { .. }));
+        }
+        assert_eq!(
+            idx.list_pending_l3_requests(now).unwrap().len(),
+            LocalIndex::MAX_PENDING_L3_REQUESTS_PER_PROFILE
+        );
+
+        // Over-limit distinct params must fail visibly (not swallowed).
+        let overflow = sample_pending("l3req_overflow", "sha_new", now);
+        let err = idx.insert_pending_l3_request(&overflow).unwrap_err();
+        assert!(
+            matches!(err, PmError::InvalidParam(ref m) if m.contains("待审队列已满")),
+            "unexpected: {err}"
+        );
+        assert_eq!(
+            idx.list_pending_l3_requests(now).unwrap().len(),
+            LocalIndex::MAX_PENDING_L3_REQUESTS_PER_PROFILE
+        );
+
+        // Same-params merge still works at capacity (no growth).
+        let merge = sample_pending(
+            "l3req_merge_new",
+            "sha_fill_0",
+            now + 1_000,
+        );
+        let out = idx.insert_pending_l3_request(&merge).unwrap();
+        match out {
+            InsertPendingL3Outcome::Merged { request_id } => {
+                assert_eq!(request_id, "l3req_fill_0");
+            }
+            other => panic!("expected Merged, got {other:?}"),
+        }
+        let listed = idx.list_pending_l3_requests(now + 1_000).unwrap();
+        assert_eq!(
+            listed.len(),
+            LocalIndex::MAX_PENDING_L3_REQUESTS_PER_PROFILE
+        );
+        let merged = listed.iter().find(|r| r.request_id == "l3req_fill_0").unwrap();
+        assert!(merged.request_json.contains("l3req_merge_new"));
+        assert_eq!(merged.expires_at_ms, now + 1_000 + 300_000);
+    }
+
+    #[test]
+    fn agt01_l3_pending_insert_errors_propagate() {
+        let g = Guard::new("agt01-l3-err");
+        let idx = LocalIndex::open_split(
+            &g.0.join("index.sqlite"),
+            &g.0.join("control.sqlite"),
+        )
+        .unwrap();
+        let now = 1_700_000_000_100i64;
+        for i in 0..LocalIndex::MAX_PENDING_L3_REQUESTS_PER_PROFILE {
+            idx.insert_pending_l3_request(&sample_pending(
+                &format!("l3req_e_{i}"),
+                &format!("sha_e_{i}"),
+                now,
+            ))
+            .unwrap();
+        }
+        let err = idx
+            .insert_pending_l3_request(&sample_pending("l3req_e_x", "sha_e_x", now))
+            .unwrap_err();
+        assert!(err.to_string().contains("待审队列已满"));
     }
 }

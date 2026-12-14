@@ -44,6 +44,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from validation_attestation_fixture import (
+    generate_keypair,
+    isolated_fixture_env,
+    public_key_b64,
+    stop_fixture_owners,
+    validate_package,
+    validation_header,
+    write_live_probe,
+)
+from mock_fault_modes import FaultConfig, apply_before_handle, describe_modes
+
+# Q02: document which vendor API generation this mock targets (contract sample provenance).
+VENDOR_API_VERSIONS = {
+    "stripe": "Checkout Sessions + PaymentIntents Search (2024-ish test surface)",
+    "alipay": "OpenAPI RSA2 precreate/refund + notify",
+    "wechat_pay": "APIv3 Native prepay/refund + AEAD webhook",
+    "s3": "SigV4 us-east-1 PUT + presigned GET",
+}
+
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -245,10 +264,47 @@ def generate_ed25519_keypair(tmp_dir: Path) -> tuple[Path, str]:
 
 
 def sign_ed25519_registry_envelope(
-    priv_pem: Path, tmp_dir: Path, version: str, asset_kind: str, payload_json: str
-) -> dict[str, str]:
+    priv_pem: Path,
+    tmp_dir: Path,
+    version: str,
+    asset_kind: str,
+    payload_json: str,
+    sequence: int | None = None,
+) -> dict[str, Any]:
     openssl_bin = resolve_openssl_bin()
-    canonical = f"wpmmcc-registry-v1\n{version}\n{asset_kind}\n{payload_json}".encode("utf-8")
+    pub_der = tmp_dir / "registry-sign-pub.der"
+    subprocess.run(
+        [
+            openssl_bin,
+            "pkey",
+            "-in",
+            str(priv_pem),
+            "-pubout",
+            "-outform",
+            "DER",
+            "-out",
+            str(pub_der),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    der_bytes = pub_der.read_bytes()
+    if len(der_bytes) < 32:
+        raise RuntimeError(f"Unexpected Ed25519 SPKI DER length: {len(der_bytes)}")
+    key_id = hashlib.sha256(der_bytes[-32:]).hexdigest()
+    now = int(time.time())
+    issued_at = f"unix:{now}"
+    expires_at = f"unix:{now + 30 * 24 * 60 * 60}"
+    # REG-02: sequence must be >0 and monotonic across refreshes (anti-rollback).
+    seq = int(sequence) if sequence is not None else max(1, now)
+    if seq <= 0:
+        raise ValueError("registry envelope sequence must be > 0")
+    schema_version = 2
+    # REG-02 / CURRENT_ENVELOPE_SCHEMA_VERSION=2 canonical (issued_at + sequence bound).
+    canonical = (
+        f"wpmmcc-registry-v2\n{schema_version}\n{version}\n{asset_kind}\n{key_id}\n"
+        f"{expires_at}\n{issued_at}\n{seq}\n{payload_json}"
+    ).encode("utf-8")
     msg_file = tmp_dir / "registry-sign-msg.bin"
     sig_file = tmp_dir / "registry-sign-sig.bin"
     msg_file.write_bytes(canonical)
@@ -276,6 +332,11 @@ def sign_ed25519_registry_envelope(
         "asset_kind": asset_kind,
         "payload_json": payload_json,
         "signature_b64": base64.b64encode(sig_bytes).decode("ascii"),
+        "key_id": key_id,
+        "expires_at": expires_at,
+        "issued_at": issued_at,
+        "sequence": seq,
+        "schema_version": schema_version,
     }
 
 
@@ -558,6 +619,25 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
             with state.lock:
                 state.server_errors.append(msg)
 
+        def _apply_fault_switch(self) -> bool:
+            """Q02 fault modes via WPMMCC_MOCK_FAULT. True => request already answered."""
+            cfg = FaultConfig.from_env()
+            if not cfg.modes and cfg.delay_ms <= 0:
+                return False
+            action = apply_before_handle(cfg)
+            if action.short_circuit is None:
+                return False
+            code, body, headers = action.short_circuit
+            self.send_response(code)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body and self.command != "HEAD":
+                self.wfile.write(body)
+            return True
+
         # ---- S3 SigV4 verification helpers ----
         def _verify_s3_put_sigv4(self, path: str, body: bytes) -> tuple[bool, str]:
             auth = self.headers.get("Authorization", "")
@@ -672,6 +752,14 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
                     state.mirror_heads.append(parsed.path)
                 if "/official/" in parsed.path:
                     time.sleep(0.06)
+                if parsed.path.rstrip("/").endswith("/v2"):
+                    self._send_bytes(
+                        401,
+                        b"",
+                        content_type="application/json",
+                        extra_headers={"Docker-Distribution-Api-Version": "registry/2.0"},
+                    )
+                    return
                 self._send_bytes(
                     200,
                     b"",
@@ -682,6 +770,8 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
             self._send_bytes(404, b"")
 
         def do_PUT(self) -> None:
+            if self._apply_fault_switch():
+                return
             parsed = urllib.parse.urlsplit(self.path)
             body = self._read_body()
             if parsed.path.startswith(f"/{S3_BUCKET}/"):
@@ -705,6 +795,19 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+
+            if path == "/__fault":
+                cfg = FaultConfig.from_env()
+                self._send_json(
+                    200,
+                    {
+                        "modes": describe_modes(cfg),
+                        "vendor_api_versions": VENDOR_API_VERSIONS,
+                    },
+                )
+                return
+            if self._apply_fault_switch():
+                return
 
             # 1a. Strict Stripe PaymentIntents Search API (`GET /v1/payment_intents/search`)
             if path == "/v1/payment_intents/search":
@@ -938,6 +1041,8 @@ def make_mock_handler(state: MockProvidersState, verbose: bool = False) -> type[
             self._send_json(404, {"error": f"Unhandled GET {path}"})
 
         def do_POST(self) -> None:
+            if self._apply_fault_switch():
+                return
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             raw_body = self._read_body()
@@ -1331,6 +1436,8 @@ class ExternalMockE2EHarness:
         self.alipay_platform_priv_pem: Path | None = None
         self.wechat_platform_priv_pem: Path | None = None
         self.checks_passed = 0
+        self.validation_keypair = generate_keypair()
+        self.cloud_registry_pubkey_b64 = ""
 
     def assert_true(self, cond: bool, msg: str) -> None:
         if not cond:
@@ -1341,20 +1448,10 @@ class ExternalMockE2EHarness:
         log(f"  [PASS #{self.checks_passed:02d}] {label}")
 
     def _clean_env(self) -> dict[str, str]:
-        env = os.environ.copy()
-        for proxy_var in (
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ):
-            env.pop(proxy_var, None)
-        env["NO_PROXY"] = "127.0.0.1,localhost"
-        env["HOME"] = str(self.home_dir)
-        env["WPMMCC_SECRET_BACKEND"] = "file"
+        env = isolated_fixture_env(self.home_dir)
         env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
+        if self.cloud_registry_pubkey_b64:
+            env["WPMMCC_OFFICIAL_REGISTRY_PUBKEY_B64"] = self.cloud_registry_pubkey_b64
         return env
 
     @staticmethod
@@ -1501,7 +1598,6 @@ class ExternalMockE2EHarness:
                 raise FileNotFoundError(
                     f"Compiled binary missing: {binary} (build with `cargo build -p wpmmcc-cloud-api -p wpmmcc-app-cli -p wpmmcc-desktop`)"
                 )
-        self._start_ui_bridge()
 
         # Generate ephemeral RSA2048 keypairs for Alipay RSA2 & WeChat Pay v3 RSA2048
         keys_dir = self.tmp_root / "rsa-keys"
@@ -1565,6 +1661,7 @@ class ExternalMockE2EHarness:
                 "WPMMCC_S3_REGION": S3_REGION,
                 "WPMMCC_S3_ACCESS_KEY": S3_ACCESS_KEY,
                 "WPMMCC_S3_SECRET_KEY": S3_SECRET_KEY,
+                "WPMMCC_TEMPLATE_VALIDATION_PUBLIC_KEYS_B64": public_key_b64(self.validation_keypair[2]),
             }
         )
         self.cloud_proc = subprocess.Popen(
@@ -1584,6 +1681,7 @@ class ExternalMockE2EHarness:
                 ADMIN_SECRET,
             ],
             env=cloud_env,
+            cwd=self.tmp_root,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -1593,6 +1691,13 @@ class ExternalMockE2EHarness:
             health.get("free_tier_requires_login") is False,
             f"Expected free_tier_requires_login=false: {health}",
         )
+        pub_status, pub_meta = http_json(f"{self.cloud_url}/v1/meta/registry-public-key")
+        self.assert_true(
+            pub_status == 200 and bool(pub_meta.get("public_key_b64")),
+            f"Expected valid /v1/meta/registry-public-key: status={pub_status} body={pub_meta}",
+        )
+        self.cloud_registry_pubkey_b64 = str(pub_meta["public_key_b64"])
+        self._start_ui_bridge()
         log(f"[setup] wpmmcc-cloud-api healthy on {self.cloud_url} (object_store=s3)")
 
     def run_all(self) -> None:
@@ -2539,6 +2644,7 @@ class ExternalMockE2EHarness:
         src_proj = self.tmp_root / "tpl-source-proj"
         self.run_cli(["init", "--dir", str(src_proj), "--name", "S3 Official Kit", "--project-type", "web"])
         (src_proj / "README.md").write_text("# S3 SigV4 Verified Starter\n", encoding="utf-8")
+        write_live_probe(src_proj, "web")
 
         tpl_path = self.tmp_root / "s3-official-kit.tplpkg"
         self.run_cli(
@@ -2555,24 +2661,31 @@ class ExternalMockE2EHarness:
                 "1.0.0",
                 "--description",
                 "SigV4 E2E verified template",
+                "--primary-category",
+                "app-backend",
+                "--category",
+                "fullstack",
             ],
             project_dir=src_proj,
         )
         tpl_bytes = tpl_path.read_bytes()
         self.assert_true(len(tpl_bytes) > 64, "Packed .tplpkg unexpectedly small")
+        evidence = validate_package(self.cli_bin, tpl_path, "env_live", self.validation_keypair)
 
         st, pub = http_json(
             f"{self.cloud_url}/v1/admin/templates/upload",
             method="POST",
             raw_body=tpl_bytes,
             headers={
+                **validation_header(evidence),
                 "X-Admin-Secret": ADMIN_SECRET,
                 "X-Admin-Actor": "ext-e2e-bot",
                 "X-Template-Slug": "s3-official-kit",
                 "X-Template-Name": "S3 Official Kit",
                 "X-Template-Profile": "web",
                 "X-Template-Version": "1.0.0",
-                "X-Template-Category": "starter",
+                "X-Template-Primary-Category": "app-backend",
+                "X-Template-Category": "fullstack",
                 "X-Template-Tags": "s3,sigv4",
                 "Content-Type": "application/zstd",
             },
@@ -2631,17 +2744,50 @@ class ExternalMockE2EHarness:
         )
         self.pass_check("ISS-01: Forged static `--ui-nonce ext-mock-e2e-approved` rejected with AUTH_HUMAN_APPROVAL_REQUIRED")
 
-        # A8/K30: Explicitly pin non-official local cloud-api Ed25519 template registry pubkey (silent TOFU disabled)
+        # A8/K30: Explicitly pin non-official local cloud-api Ed25519 template registry pubkey (silent TOFU disabled).
+        # Admin uploads advertise official_public_key_b64; pin both keys on the same host.
         st_tpk, tpk_resp = http_json(f"{self.cloud_url}/v1/meta/template-public-key")
         self.assert_true(
             st_tpk == 200 and bool(tpk_resp.get("public_key_b64")),
             f"GET /v1/meta/template-public-key failed: {st_tpk} {tpk_resp}",
         )
+        tpl_pub_b64 = str(tpk_resp["public_key_b64"])
+        official_pub_b64 = str(tpk_resp.get("official_public_key_b64") or tpl_pub_b64)
+        community_pub_b64 = str(tpk_resp.get("community_public_key_b64") or tpl_pub_b64)
+        pin_keys = [community_pub_b64]
+        if official_pub_b64 not in pin_keys:
+            pin_keys.append(official_pub_b64)
         prof_dir = self.home_dir / f".wpmmcc-dev-{self.profile_name}"
         prof_dir.mkdir(parents=True, exist_ok=True)
         (prof_dir / "trusted-template-registries.json").write_text(
-            json.dumps({self.cloud_url.rstrip("/"): tpk_resp["public_key_b64"]}, indent=2) + "\n",
+            json.dumps({self.cloud_url.rstrip("/"): pin_keys}, indent=2) + "\n",
             encoding="utf-8",
+        )
+
+        st_list, list_resp = http_json(
+            f"{self.cloud_url}/v1/templates?primary_category=app-backend&category=fullstack"
+        )
+        self.assert_true(
+            st_list == 200
+            and any(t.get("id") == tpl_id and t.get("primary_category") == "app-backend" for t in list_resp.get("templates", [])),
+            f"Two-tier category filter missed uploaded template {tpl_id}: {list_resp}",
+        )
+
+        # PureRead preview-template BEFORE install-template
+        _, prev_env = self.run_cli(
+            [
+                "cloud",
+                "preview-template",
+                "--api-base-url",
+                self.cloud_url,
+                "--template-id",
+                tpl_id,
+            ]
+        )
+        self.assert_true(
+            prev_env.get("ok") is True
+            and (prev_env.get("data") or {}).get("manifest", {}).get("primary_category") == "app-backend",
+            f"cloud preview-template failed or missed primary_category: {prev_env}",
         )
 
         # Positive: real PTY interactive L3 `wpmmcc-dev cloud install-template` downloads presigned S3 URL & imports cleanly
@@ -3122,8 +3268,14 @@ class ExternalMockE2EHarness:
             },
             separators=(",", ":"),
         )
+        # Distinct REG-02 sequences so the later multi-layer refresh is not anti-rollback rejected.
         valid_env = sign_ed25519_registry_envelope(
-            priv_pem, self.tmp_root, "2026.11.29", "mirrors.json", mirrors_payload
+            priv_pem,
+            self.tmp_root,
+            "2026.11.29",
+            "mirrors.json",
+            mirrors_payload,
+            sequence=1_700_000_001,
         )
         tampered_env = dict(valid_env)
         tampered_env["payload_json"] = valid_env["payload_json"].replace("0.9.9", "9.9.9")
@@ -3134,7 +3286,8 @@ class ExternalMockE2EHarness:
             self.mock_state.runtime_archive_bytes = archive_bytes
 
         profile_data_dir = self.home_dir / f".wpmmcc-dev-{self.profile_name}"
-        mirrors_cached = profile_data_dir / "registry" / "mirrors.json"
+        # REG-01: custom `registry refresh` installs under registry/custom/.
+        mirrors_cached = profile_data_dir / "registry" / "custom" / "mirrors.json"
 
         # Negative: tampered Ed25519 envelope MUST be rejected and NOT written
         _, bad_reg = self.run_cli_interactive_l3(
@@ -3255,6 +3408,125 @@ class ExternalMockE2EHarness:
             f"runtime install resumed via Range: bytes={partial_len}- (HTTP 206), verified SHA256 & executed mock-uv-0.9.9"
         )
 
+        # Multi-layer mirror-test across binaries, containers (HTTP 401 /v2/), package_managers & models
+        multi_mirrors_payload = json.dumps(
+            {
+                "schema_version": "1.1",
+                "layers": {
+                    "binaries": {
+                        "caddy": {
+                            "official": f"{self.mock_base}/mirrors/official/caddy.tar.gz",
+                            "cn_mirror": f"{self.mock_base}/mirrors/cn/caddy.tar.gz",
+                        }
+                    },
+                    "containers": {
+                        "registries_cn": [f"{self.mock_base}/mirrors/cn/registry"],
+                        "registries_official": [],
+                        "prefix_mirrors_cn": {
+                            "ghcr.io": f"{self.mock_base}/mirrors/cn/ghcr",
+                        },
+                    },
+                    "package_managers": {
+                        "cn": {
+                            "NPM_CONFIG_REGISTRY": f"{self.mock_base}/mirrors/cn/npm",
+                            "PIP_INDEX_URL": f"{self.mock_base}/mirrors/cn/pypi",
+                            "GOPROXY": f"{self.mock_base}/mirrors/cn/goproxy,direct",
+                            "CARGO_REGISTRIES_CRATES_IO_INDEX": f"sparse+{self.mock_base}/mirrors/cn/cargo",
+                        }
+                    },
+                    "models": {
+                        "cn": {
+                            "HF_ENDPOINT": f"{self.mock_base}/mirrors/cn/hf",
+                            "MODELSCOPE_MIRROR": f"{self.mock_base}/mirrors/cn/ms",
+                        }
+                    },
+                },
+                "catalog": [],
+            },
+            separators=(",", ":"),
+        )
+        multi_env = sign_ed25519_registry_envelope(
+            priv_pem,
+            self.tmp_root,
+            "2026.12.06",
+            "mirrors.json",
+            multi_mirrors_payload,
+            sequence=1_700_000_002,
+        )
+        with self.mock_state.lock:
+            self.mock_state.registry_valid_envelope = multi_env
+            self.mock_state.mirror_heads.clear()
+
+        _, multi_reg = self.run_cli_interactive_l3(
+            [
+                "registry",
+                "refresh",
+                "--url",
+                f"{self.mock_base}/registry/mirrors-valid.json",
+                "--pubkey",
+                pubkey_b64,
+            ]
+        )
+        self.assert_true(
+            multi_reg["data"]["verified_ed25519"] is True,
+            f"Multi-layer mirrors.json Ed25519 refresh failed: {multi_reg}",
+        )
+        _, multi_race = self.run_cli(["mirror-test", "--preset", "china_mainland"])
+        multi_data = multi_race["data"]
+        layer_summary = multi_data.get("layer_summary", {})
+        container_probes = [p for p in multi_data.get("tested", []) if p.get("layer") == "containers"]
+        with self.mock_state.lock:
+            multi_heads = list(self.mock_state.mirror_heads)
+        self.assert_true(
+            layer_summary.get("binaries") is True
+            and layer_summary.get("containers") is True
+            and layer_summary.get("package_managers") is True
+            and layer_summary.get("models") is True
+            and len(container_probes) >= 2
+            and all(p.get("ok") is True and "/v2/" in p.get("url", "") for p in container_probes)
+            and any(h.endswith("/v2/") for h in multi_heads),
+            f"Unexpected multi-layer mirror-test result: data={multi_data} heads={multi_heads}",
+        )
+        self.pass_check(
+            "wpmmcc-dev mirror-test --preset china_mainland verified all 4 layers (including /v2/ HTTP 401)"
+        )
+
+        # Mirror preset persistence + Official Track-B bundle sync & HTTP 304 ETag caching against wpmmcc-cloud-api
+        _, preset_cn = self.run_cli(["mirror-preset", "set", "--preset", "china_mainland"])
+        self.assert_true(
+            preset_cn["data"]["preset"] == "china_mainland"
+            and preset_cn["data"]["effective_china_mainland"] is True,
+            f"Unexpected mirror-preset set result: {preset_cn}",
+        )
+        _, preset_get = self.run_cli(["mirror-preset", "get"])
+        self.assert_true(
+            preset_get["data"]["preset"] == "china_mainland",
+            f"Unexpected mirror-preset get result: {preset_get}",
+        )
+        _, preset_auto = self.run_cli(["mirror-preset", "set", "--preset", "auto"])
+        self.assert_true(
+            preset_auto["data"]["preset"] == "auto",
+            f"Failed resetting mirror-preset back to auto: {preset_auto}",
+        )
+
+        _, sync_first = self.run_cli(["registry", "sync", "--api-url", self.cloud_url, "--force"])
+        sync_data = sync_first["data"]
+        updated_kinds = {item["asset_kind"] for item in sync_data.get("updated_assets", [])}
+        self.assert_true(
+            sync_data["verified_ed25519"] is True
+            and sync_data["not_modified"] is False
+            and updated_kinds >= {"mirrors.json", "capability-catalog.json", "agent-adapters.json"},
+            f"Unexpected Track-B official sync result: {sync_first}",
+        )
+        _, sync_cached = self.run_cli(["registry", "sync", "--api-url", self.cloud_url])
+        self.assert_true(
+            sync_cached["data"]["not_modified"] is True and sync_cached["data"]["verified_ed25519"] is True,
+            f"Expected HTTP 304 Not Modified on second Track-B sync: {sync_cached}",
+        )
+        self.pass_check(
+            "Verified mirror-preset persistence and official Track-B bundle sync + HTTP 304 ETag caching against Cloud API"
+        )
+
     def cleanup(self) -> None:
         for attr in ("ui_bridge_proc", "cloud_proc"):
             proc = getattr(self, attr, None)
@@ -3278,8 +3550,9 @@ class ExternalMockE2EHarness:
                 pass
             self.mock_server = None
 
+        stop_fixture_owners(self.home_dir)
         if not self.keep_temp and self.tmp_root.exists():
-            shutil.rmtree(self.tmp_root, ignore_errors=True)
+            shutil.rmtree(self.tmp_root)
 
 
 def main() -> int:

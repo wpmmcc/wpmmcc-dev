@@ -1,4 +1,5 @@
 import { FileCheck2, Lock, Receipt, Scale, ShieldCheck, X } from "lucide-react";
+import { TEMPLATE_PACKAGE_MAX_MIB } from "../api";
 
 export type LegalTabId =
   | "terms"
@@ -163,7 +164,7 @@ export default function LegalComplianceModal({
               <ul className="list-disc space-y-1.5 pl-5">
                 <li>
                   <strong>.tplpkg 规范结构与体积上限：</strong>
-                  模板须打包为标准 .tplpkg（.tar.zst 归档），单包体积严格限制在 <strong>1 B ~ 25 MB</strong> 之间；禁止打入语言运行时二进制、node_modules/、.venv/、target/ 及大模型权重（*.gguf、*.safetensors）。
+                  模板须打包为标准 .tplpkg（.tar.zst 归档），单包体积严格限制在 <strong>1 B ~ {TEMPLATE_PACKAGE_MAX_MIB} MiB</strong> 之间；禁止打入语言运行时二进制、node_modules/、.venv/、target/ 及大模型权重（*.gguf、*.safetensors）。
                 </li>
                 <li>
                   <strong>严禁恶意路径与硬编码密钥：</strong>

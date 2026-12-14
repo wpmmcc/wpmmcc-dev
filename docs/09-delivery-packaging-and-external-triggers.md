@@ -55,7 +55,7 @@ releases/
    * 同步识别 **UTF-16LE / UTF-16BE** 编码的敏感凭据（含 BOM 与零字节交错 ASCII 密钥模式），严厉拦截残留真实 `.env` 文件、API Key（`sk-`、云厂商 AK/SK、数据库连接串）与私钥内容；
    * **高危密钥库与私钥扩展名硬黑名单**：无论是否可读文本，一律硬拦截 `.p12`、`.pfx`、`.jks`、`.keystore`、`.kdbx`、`.key`、`.pem`、`.der` 文件进入交付物；
    * 超过扫描体积阈值的普通媒体/二进制资产给出结构化非阻断 **`AdvisoryWarning`**（透明告警而不静默跳过）。
-2. **本地硬编码地址扫描**：拦截代码与生产配置中未抽离为环境变量的 `localhost:`、`127.0.0.1:`、`*.localhost`。
+2. **本地硬编码地址扫描**：标记代码与生产配置中硬编码的回环 HTTP URL。Compose `services.<service>.healthcheck.test` 中单行 exec 形式的 `curl`/`wget` 回环探针不是应用访问地址，仍执行密钥扫描。Ghost、BookStack 和 n8n 的离线包要求使用者在目标环境填写 `PUBLIC_URL`，不复用本机预览地址。
 3. **环境变量对齐核验**：核对代码中读取的环境变量键名是否已全部登记在 `.env.prod.example` 与 `release-manifest.json`。
 4. **无关缓存物理剔除确认**：强制过滤 `.git/`、`.wpmmcc-dev/`、`node_modules/`、`.venv/`、`target/`、`__pycache__/` 与测试截图。
 5. **生产编排静态校验与 Compose 碰撞免疫重写（`N-01` / `E-01` / `F-01`）**：
@@ -82,7 +82,9 @@ releases/
 
 ## 四、离线平台部署指南与可复制编排包指引（Offline Platform Deployment Guides）
 
-`wpmmcc-dev` 不内置 SSH 客户端，也不向第三方服务器面板发起任何远程 HTTP Webhook/API 调用（CLI/Protocol 物理移除 `release.trigger` 与 `russh` 依赖）。用户在本地完成导出后，直接将 `.tar.gz` 离线交付包与 `DEPLOY.md` 中的可复制指令用于任意目标平台：
+**离线路径永久保留**：用户可在本地完成导出后，将 `.tar.gz` 与 `DEPLOY.md` 中的可复制指令用于任意目标平台，无需本应用联网。
+
+**可选 Secret-Broker 远程路径（ARCH-18 / Q26–Q29）**：本应用可在用户 L3 授权下，由内核通过 `russh` / 面板 REST **代持 Keyring 凭据**执行探测与部署；`release.trigger` 仍禁止；凭据与明文主机密钥不得进入 Agent/MCP/项目源码/`.tplpkg`。离线表如下：
 
 | 目标部署平台 | 离线交付方式与合规边界 | 推荐操作流程（全部在用户自有服务器/面板完成） |
 |---|---|---|
@@ -101,7 +103,8 @@ flowchart LR
     Target["用户自有部署平台\n(Linux Compose / 1Panel / 宝塔 / Coolify / Dokploy)"]
 
     Agent -->|"1. prepare_release_artifacts"| Kernel
-    Kernel -.->|"❌ 物理隔离：\n绝不连接客户服务器、绝不收集 SSH/面板凭据"| Target
     Kernel -->|"2. 小白在 GUI 点「确认导出离线交付包」"| Bundle
     Bundle -->|"3. 用户按 DEPLOY.md 手动上传/导入自有服务器"| Target
+    Kernel -.->|"可选：L3 授权后 Secret-Broker\nremote.*（凭据仅 Keyring，MCP 0 L3）"| Target
 ```
+

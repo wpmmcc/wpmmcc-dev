@@ -1,0 +1,27 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R1",
+  "environment_code": "ci-fast-ubuntu",
+  "suite": "q02-mock-fault-modes",
+  "result": "pass",
+  "started_at": "2026-12-09T06:50:00Z",
+  "finished_at": "2026-12-09T06:50:00Z",
+  "limits": [
+    "local-mock uses real cloud-api sandbox (no vendor HTTP Handler); fault N/A there by design",
+    "local OCI registry fake source still pending",
+    "vendor sandbox canary (real endpoints) not in scope",
+    "CI Fast runs verify-q02-mock-fault-smoke.py; default external/broker E2E still run without FAULT injected",
+    "EV-SHA still points at last committed baseline until next commit"
+  ],
+  "notes": [
+    "WPMMCC_MOCK_FAULT modes; VENDOR_API_VERSIONS on external-api",
+    "broker panel Handler wires _apply_fault_switch on GET/POST",
+    "external-api wires fault on GET/POST/PUT",
+    "verify-q02-mock-fault-smoke: self_check + loopback 429/200"
+  ],
+  "run_link": "scripts/verify-q02-mock-fault-smoke.py",
+  "task_ids": [
+    "Q02"
+  ]
+}

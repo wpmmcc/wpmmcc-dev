@@ -12,7 +12,6 @@ use wpmmcc_protocol::{
 use crate::{
     PmError, atomic_write_bytes, atomic_write_json, render_agents_md, render_charter_md,
     render_constitution_md, render_default_skill_md,
-    template::{import_template_with_options, pack_template},
 };
 
 #[path = "official_templates_batch2.rs"]
@@ -55,7 +54,7 @@ const OFFICIAL_TEMPLATES: &[OfficialTemplateSpec] = &[
         profile: ProjectProfile::Web,
         category: "fullstack",
         description: "内置零依赖本地 Web 前端 + Python HTTP API 服务与 Caddy 反代配方，支持一键反代抓错预览。",
-        tags: &["web", "api", "caddy", "free"],
+        tags: &["web", "api", "caddy", "free", "demo"],
         workspace_toml: r#"schema_version = "1.0"
 profile = "web"
 
@@ -203,7 +202,7 @@ if __name__ == "__main__":
         profile: ProjectProfile::Web,
         category: "cms",
         description: "基于官方 OCI 镜像（WordPress PHP 8.3 + MariaDB 11 + Caddy）编排的免登录建站起步包，内置 MIT 经典主题、插件自动挂载、本地 PHP/Python 实时预览与离线语法自检。",
-        tags: &["web", "cms", "wordpress", "mariadb", "caddy", "free"],
+        tags: &["web", "cms", "wordpress", "mariadb", "caddy", "free", "demo"],
         workspace_toml: r#"schema_version = "1.0"
 profile = "web"
 
@@ -268,7 +267,7 @@ optional = true
       WORDPRESS_DB_USER: ${WORDPRESS_DB_USER:-wp_app}
       WORDPRESS_DB_PASSWORD: ${WP_DB_PASS:?configure WP_DB_PASS in OS Keyring}
     ports:
-      - "${WPMMCC_PORT_CMS:-${APP_PORT:-18340}}:80"
+      - "127.0.0.1:${WPMMCC_PORT_CMS:-${APP_PORT:-18340}}:80"
     volumes:
       - wp_content:/var/www/html/wp-content
       - ../wp-content/themes/wpmmcc-starter:/var/www/html/wp-content/themes/wpmmcc-starter
@@ -1079,7 +1078,7 @@ optional = true
       DB_PASSWORD: ${PG_PASS:?configure PG_PASS in OS Keyring}
       PUBLIC_URL: ${PUBLIC_URL:-https://cms.example.com}
     ports:
-      - "${WPMMCC_PORT_CMS:-${APP_PORT:-18345}}:8055"
+      - "127.0.0.1:${WPMMCC_PORT_CMS:-${APP_PORT:-18345}}:8055"
     volumes:
       - directus_uploads:/directus/uploads
       - ../extensions:/directus/extensions
@@ -1550,7 +1549,7 @@ if __name__ == "__main__":
     image: docker.io/library/redis:7-alpine
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_CACHE_QUEUE:-${APP_PORT:-18380}}:6379"
+      - "127.0.0.1:${WPMMCC_PORT_CACHE_QUEUE:-${APP_PORT:-18380}}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -1662,7 +1661,7 @@ if __name__ == "__main__":
     image: docker.io/qdrant/qdrant:v1.12.1
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_VECTOR_DB:-${APP_PORT:-18382}}:6333"
+      - "127.0.0.1:${WPMMCC_PORT_VECTOR_DB:-${APP_PORT:-18382}}:6333"
 "#,
             ),
         ],
@@ -1889,7 +1888,7 @@ if __name__ == "__main__":
       POSTGRES_USER: ${POSTGRES_USER:-app_user}
       POSTGRES_PASSWORD: ${PG_PASS:?configure PG_PASS in OS Keyring}
     ports:
-      - "${WPMMCC_PORT_DB:-${APP_PORT:-18332}}:5432"
+      - "127.0.0.1:${WPMMCC_PORT_DB:-${APP_PORT:-18332}}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app_user} -d ${POSTGRES_DB:-app_main}"]
       interval: 5s
@@ -2042,7 +2041,7 @@ if __name__ == "__main__":
       POSTGRES_USER: ${POSTGRES_USER:-store_app}
       POSTGRES_PASSWORD: ${PG_PASS:?configure PG_PASS in OS Keyring}
     ports:
-      - "${WPMMCC_PORT_DB:-${APP_PORT:-18367}}:5432"
+      - "127.0.0.1:${WPMMCC_PORT_DB:-${APP_PORT:-18367}}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-store_app} -d ${POSTGRES_DB:-commerce_cms}"]
       interval: 5s
@@ -2272,7 +2271,7 @@ print(json.dumps({
       POSTGRES_USER: ${POSTGRES_USER:-app_user}
       POSTGRES_PASSWORD: ${PG_PASS:?configure PG_PASS in OS Keyring}
     ports:
-      - "${WPMMCC_PORT_APP_DB:-${APP_PORT:-18372}}:5432"
+      - "127.0.0.1:${WPMMCC_PORT_APP_DB:-${APP_PORT:-18372}}:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-app_user} -d ${POSTGRES_DB:-tauri_local}"]
       interval: 5s
@@ -2456,7 +2455,7 @@ if __name__ == "__main__":
     image: docker.io/library/eclipse-mosquitto:2
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_MQTT_BROKER:-${APP_PORT:-18385}}:1883"
+      - "127.0.0.1:${WPMMCC_PORT_MQTT_BROKER:-${APP_PORT:-18385}}:1883"
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
     healthcheck:
@@ -2478,6 +2477,7 @@ pub fn list_official_templates() -> Vec<OfficialTemplateSummary> {
             name: spec.name.to_string(),
             version: spec.version.to_string(),
             profile: spec.profile,
+            primary_category: wpmmcc_protocol::infer_primary_category(spec.category).to_string(),
             category: spec.category.to_string(),
             description: spec.description.to_string(),
             tags: spec.tags.iter().map(|s| (*s).to_string()).collect(),
@@ -2601,15 +2601,34 @@ fn stage_and_import(
         atomic_write_bytes(&stage_dir.join(rel), body.as_bytes())?;
     }
 
-    pack_template(
+    let pack_opts = crate::template::TemplatePackOptions {
+        primary_category: Some(wpmmcc_protocol::infer_primary_category(spec.category).to_string()),
+        category: Some(spec.category.to_string()),
+        ..Default::default()
+    };
+    crate::template::pack_template_with_options(
         stage_dir,
         pkg_path,
         spec.id,
         spec.name,
         spec.version,
         spec.description,
+        None,
+        &pack_opts,
     )?;
-    import_template_with_options(pkg_path, dest_dir, clean_name, false, &[], allow_overwrite)
+    let imp_opts = crate::template::TemplateImportOptions {
+        overwrite: allow_overwrite,
+        require_signature: false,
+        wizard_answers: std::collections::BTreeMap::new(),
+        origin_kind: Some("official_builtin".to_string()),
+        logical_source: Some(format!("builtin://official/{}@{}", spec.id, spec.version)),
+        primary_category: Some(wpmmcc_protocol::infer_primary_category(spec.category).to_string()),
+        category: Some(spec.category.to_string()),
+        // Official builtin packs are trusted on instantiate; keep hooks in place.
+        quarantine_auto_run_hooks: false,
+        ..Default::default()
+    };
+    crate::template::import_template_with_wizard(pkg_path, dest_dir, clean_name, &[], &imp_opts)
 }
 
 #[cfg(test)]
@@ -2866,5 +2885,170 @@ mod tests {
         assert!(env_ex.contains("WP_DB_ROOT_PASS="));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_45_official_templates_pass_pack_preview_validate_instantiate_and_category_mapping() {
+        let summaries = list_official_templates();
+        assert_eq!(summaries.len(), 45);
+        for item in &summaries {
+            let group = wpmmcc_protocol::TEMPLATE_CATEGORY_TAXONOMY
+                .iter()
+                .find(|g| g.id == item.primary_category)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "template {} primary_category `{}` missing from taxonomy",
+                        item.template_id, item.primary_category
+                    )
+                });
+            assert_ne!(
+                item.primary_category, "general",
+                "template {} fell back to general primary_category (leaf={})",
+                item.template_id, item.category
+            );
+            assert!(
+                group.subcategories.iter().any(|s| s.id == item.category),
+                "template {} leaf `{}` not found under primary `{}`",
+                item.template_id,
+                item.category,
+                item.primary_category
+            );
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-official-validate-45-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let answers = std::collections::BTreeMap::new();
+
+        for spec in iter_official_templates() {
+            let proj_dir = root.join("inst").join(spec.id);
+            let pkg_path = root.join("pkgs").join(format!("{}.tplpkg", spec.id));
+            instantiate_official_template(spec.id, &proj_dir, spec.name)
+                .unwrap_or_else(|e| panic!("instantiate {} failed: {e}", spec.id));
+
+            let lock = crate::template::read_template_lock_summary(&proj_dir)
+                .unwrap_or_else(|| panic!("missing .template-lock.json for {}", spec.id));
+            let expected_primary = wpmmcc_protocol::infer_primary_category(spec.category);
+            assert_eq!(lock.primary_category.as_deref(), Some(expected_primary));
+            assert_eq!(lock.category.as_deref(), Some(spec.category));
+
+            let pack_opts = crate::template::TemplatePackOptions {
+                primary_category: Some(expected_primary.to_string()),
+                category: Some(spec.category.to_string()),
+                ..Default::default()
+            };
+            crate::template::pack_template_with_options(
+                &proj_dir,
+                &pkg_path,
+                spec.id,
+                spec.name,
+                spec.version,
+                spec.description,
+                None,
+                &pack_opts,
+            )
+            .unwrap_or_else(|e| panic!("repack {} failed: {e}", spec.id));
+
+            let preview = crate::template::preview_template(&pkg_path)
+                .unwrap_or_else(|e| panic!("preview {} failed: {e}", spec.id));
+            assert!(
+                preview.safe_to_import,
+                "preview safe_to_import=false for {} (warnings={:?})",
+                spec.id, preview.safety_warnings
+            );
+            assert!(preview.recipe_valid, "preview recipe_valid=false for {}", spec.id);
+            assert!(
+                !preview
+                    .safety_warnings
+                    .iter()
+                    .any(|w| w.contains("浮动镜像标签")),
+                "floating image tag warning on {}: {:?}",
+                spec.id,
+                preview.safety_warnings
+            );
+
+            let report = crate::template::validate_template(
+                &pkg_path,
+                wpmmcc_protocol::TemplateValidationLevel::Instantiate,
+                &answers,
+            )
+            .unwrap_or_else(|e| panic!("validate_template {} failed: {e}", spec.id));
+            assert!(
+                report.passed && report.errors.is_empty(),
+                "validate_template failed for {}: {:?}",
+                spec.id,
+                report.errors
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn official_templates_and_capability_catalog_keep_pinned_tags_and_ssot_alignment() {
+        let catalog = wpmmcc_runtime_mgr::load_capability_catalog(None)
+            .expect("embedded capability catalog must parse");
+        let mut by_repo: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for cap in &catalog.capabilities {
+            let repo = cap
+                .image
+                .rsplit_once(':')
+                .map(|(r, _)| r.to_string())
+                .unwrap_or_else(|| cap.image.clone());
+            by_repo.entry(repo).or_default().push(cap.image.clone());
+            assert!(
+                !cap.profile_affinity.is_empty(),
+                "capability `{}` must declare profile_affinity",
+                cap.capability_id
+            );
+        }
+
+        let mut inspected_images = 0usize;
+        for spec in iter_official_templates() {
+            for (rel_path, content) in spec.files {
+                if !rel_path.ends_with("docker-compose.yml")
+                    && !rel_path.ends_with("compose.yml")
+                {
+                    continue;
+                }
+                for line in content.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("image:") {
+                        let raw_img = rest
+                            .split('#')
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'');
+                        if raw_img.is_empty() || raw_img.contains("${") {
+                            continue;
+                        }
+                        inspected_images += 1;
+                        assert!(
+                            !raw_img.ends_with(":latest") && raw_img.rsplit('/').next().unwrap_or(raw_img).contains(':'),
+                            "official template `{}` declares floating/unpinned image `{raw_img}`",
+                            spec.id
+                        );
+                        let repo = raw_img
+                            .rsplit_once(':')
+                            .map(|(r, _)| r.to_string())
+                            .unwrap_or_else(|| raw_img.to_string());
+                        if let Some(catalog_imgs) = by_repo.get(&repo) {
+                            assert!(
+                                catalog_imgs.iter().any(|ci| ci == raw_img),
+                                "SSOT drift in template `{}`: image `{raw_img}` differs from capability-catalog {:?}",
+                                spec.id,
+                                catalog_imgs
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(inspected_images >= 40, "expected >= 40 official template images checked");
     }
 }

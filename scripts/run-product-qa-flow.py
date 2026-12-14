@@ -87,8 +87,6 @@ def docker_ok() -> bool:
 
 def build_phases(
     bin_dir: Path,
-    api: str,
-    portal: str,
     keep: bool,
     skip_containers: bool,
     include_safety_net: bool,
@@ -294,15 +292,15 @@ def build_phases(
                     [
                         sys.executable,
                         str(scripts / "run-local-membership-scenario-e2e.py"),
-                        "--api",
-                        api,
+                        "--cloud",
+                        str(bin_dir / "wpmmcc-cloud-api"),
                         "--cli",
                         cli,
                         "--desktop",
                         desktop,
                         *keep_flag,
                     ],
-                    skip_if="no_api",
+                    skip_if="no_docker",
                     optional=True,
                 ),
                 # Portal CDP self-boots cloud-api; real Chrome form clicks (not API substitutes).
@@ -362,6 +360,25 @@ def build_phases(
                     ),
                 ],
             ),
+            Phase(
+                id="PGaps",
+                title="核心产品缺口（Fit / Skills / 黄金 demo / recovery）",
+                lines=["L02", "L03", "L08"],
+                depends_on=[],
+                steps=[
+                    Step(
+                        "PGaps.core",
+                        "verify-core-product-gaps-e2e",
+                        ["L02", "L03", "L08"],
+                        [
+                            sys.executable,
+                            str(scripts / "verify-core-product-gaps-e2e.py"),
+                            "--bin-dir",
+                            str(bin_dir),
+                        ],
+                    ),
+                ],
+            ),
         ]
     )
     return phases
@@ -376,6 +393,8 @@ SUITES: dict[str, list[str]] = {
     "containers": ["P0", "P2", "P5"],
     # Frontend-first: shell UI + portal form CDP (skip heavy containers/CLI packs)
     "frontend-lines": ["P0", "P1", "P7", "P9"],
+    # CI Fast: orchestrator + Fit/Skills/demo/recovery gaps (no portal preflight / no desktop).
+    "ci-smoke": ["PGaps"],
 }
 
 
@@ -589,7 +608,11 @@ def main() -> int:
 
     bin_dir: Path = args.bin_dir
     if not args.dry_run and not args.list:
-        for name in ("wpmmcc-dev", "wpmmcc-desktop"):
+        required = ["wpmmcc-dev"]
+        # Shell/native + portal suites need the desktop binary; ci-smoke is CLI/MCP only.
+        if args.suite != "ci-smoke":
+            required.append("wpmmcc-desktop")
+        for name in required:
             if not (bin_dir / name).is_file():
                 print(f"missing binary: {bin_dir / name}", file=sys.stderr)
                 return 2
@@ -601,8 +624,6 @@ def main() -> int:
 
     all_phases = build_phases(
         bin_dir,
-        args.api,
-        args.portal,
         args.keep,
         args.skip_containers,
         args.include_safety_net,
@@ -710,7 +731,7 @@ def main() -> int:
     if not have_api or not have_portal:
         log(
             "TIP: start local stack (API :8787 + portal :5180) before full/paid/portal suites; "
-            "P7.portal self-boots API but P7.membership needs live --api."
+            "P7.portal and P7.membership start their own API; P7.membership needs local Docker."
         )
     return 0 if report["ok"] or args.dry_run else 1
 

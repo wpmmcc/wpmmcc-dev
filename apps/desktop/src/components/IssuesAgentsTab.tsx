@@ -20,15 +20,19 @@ import {
   listAgentRuns,
   listRunTargets,
   type AgentAdapterDto,
+  type AgentRunListResult,
   type AgentRunRecordDto,
   type AgentRunStatus,
   type IssueRecordDto,
   type RunExecutionDto,
 } from "../services/bridge";
 
+export type IssuesAgentsSection = "issues" | "agents" | "runs";
+
 interface Props {
   projectDir: string;
   refreshToken?: number;
+  sections?: readonly IssuesAgentsSection[];
   initialIssues?: IssueRecordDto[];
   initialAdapters?: AgentAdapterDto[];
   initialAgentRuns?: AgentRunRecordDto[];
@@ -73,11 +77,17 @@ function formatEpochMs(ms: number | null | undefined): string {
 export default function IssuesAgentsTab({
   projectDir,
   refreshToken,
+  sections,
   initialIssues,
   initialAdapters,
   initialAgentRuns,
 }: Props) {
   const { t } = useI18n();
+  const show = (sec: IssuesAgentsSection) => !sections || sections.includes(sec);
+  const showIssues = show("issues");
+  const showAgents = show("agents");
+  const showRuns = show("runs");
+  const singleCol = [showIssues, showAgents].filter(Boolean).length === 1 && !showRuns;
   const reqSeqRef = useRef(0);
   const runsSeqRef = useRef(0);
   const activeProjectRef = useRef(projectDir);
@@ -106,6 +116,11 @@ export default function IssuesAgentsTab({
   const [creatingIssue, setCreatingIssue] = useState(false);
   const [issueActionMsg, setIssueActionMsg] = useState<string | null>(null);
   const [issueActionIsError, setIssueActionIsError] = useState(false);
+  const [resolveDrafts, setResolveDrafts] = useState<
+    Record<string, { summary: string; note: string }>
+  >({});
+  const [claimingIssueId, setClaimingIssueId] = useState<string | null>(null);
+  const [resolvingIssueId, setResolvingIssueId] = useState<string | null>(null);
 
   // Inline retest verification state (F7 / N-10)
   const [retestingIssueId, setRetestingIssueId] = useState<string | null>(null);
@@ -223,15 +238,19 @@ export default function IssuesAgentsTab({
     setAgentRunsError(null);
     try {
       const [issRes, adpRes, targetsList, runsRes] = await Promise.all([
-        dirOrNull
+        dirOrNull && showIssues
           ? dispatch(dirOrNull, { command: "issue_list", params: { status: null } })
           : Promise.resolve(null),
-        dispatch(dirOrNull, { command: "agent_scan" }),
-        dirOrNull ? listRunTargets(dirOrNull) : Promise.resolve([]),
-        listAgentRuns(dirOrNull, {
-          status: runStatusFilter === "all" ? null : runStatusFilter,
-          limit: 50,
-        }),
+        showAgents
+          ? dispatch(dirOrNull, { command: "agent_scan" })
+          : Promise.resolve({ ok: false, data: null }),
+        dirOrNull && showIssues ? listRunTargets(dirOrNull) : Promise.resolve([]),
+        showRuns
+          ? listAgentRuns(dirOrNull, {
+              status: runStatusFilter === "all" ? null : runStatusFilter,
+              limit: 50,
+            })
+          : Promise.resolve({ ok: true, runs: [] } as AgentRunListResult),
       ]);
       if (seq !== reqSeqRef.current || activeProjectRef.current !== targetDir) {
         return;
@@ -330,9 +349,14 @@ export default function IssuesAgentsTab({
           title,
           description: newIssueDesc.trim() || title,
           target_id: newIssueTargetId.trim() || null,
+          target_inputs: {},
           page_url: null,
           expected_behavior: newIssueExpected.trim() || null,
           repro_steps: newIssueRepro.trim() || null,
+          // Prefer Board checklist "提缺陷" for R06 binding; free-form create stays unbound.
+          source_card_id: null,
+          source_step: null,
+          fix_baseline_commit: null,
         },
       });
       if (activeProjectRef.current !== targetDir) return;
@@ -419,6 +443,71 @@ export default function IssuesAgentsTab({
       }
     } finally {
       setRetestingIssueId(null);
+    }
+  };
+
+  const handleClaimIssue = async (id: string) => {
+    const targetDir = projectDir;
+    setClaimingIssueId(id);
+    try {
+      const res = await dispatch(targetDir, {
+        command: "issue_claim",
+        params: { issue_id: id, agent_id: null },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (res.ok) {
+        setIssueActionIsError(false);
+        setIssueActionMsg(t("issuesClaimOk", { id }));
+      } else {
+        setIssueActionIsError(true);
+        setIssueActionMsg(
+          t("issuesClaimFail", { message: res.error?.message ?? t("issuesUnknownError") })
+        );
+      }
+      await loadData(targetDir);
+    } finally {
+      setClaimingIssueId(null);
+    }
+  };
+
+  const handleResolveIssue = async (id: string) => {
+    const targetDir = projectDir;
+    const draft = resolveDrafts[id] ?? { summary: "", note: "" };
+    const summary = draft.summary.trim();
+    if (!summary) {
+      setIssueActionIsError(true);
+      setIssueActionMsg(t("issuesResolveFail", { message: t("issuesResolveSummaryPlaceholder") }));
+      return;
+    }
+    setResolvingIssueId(id);
+    try {
+      const res = await dispatch(targetDir, {
+        command: "issue_resolve",
+        params: {
+          issue_id: id,
+          fix_summary_plain: summary,
+          knowledge_note: draft.note.trim() || null,
+          agent_id: null,
+        },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (res.ok) {
+        setIssueActionIsError(false);
+        setIssueActionMsg(t("issuesResolveOk", { id }));
+        setResolveDrafts((prev) => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      } else {
+        setIssueActionIsError(true);
+        setIssueActionMsg(
+          t("issuesResolveFail", { message: res.error?.message ?? t("issuesUnknownError") })
+        );
+      }
+      await loadData(targetDir);
+    } finally {
+      setResolvingIssueId(null);
     }
   };
 
@@ -727,8 +816,9 @@ export default function IssuesAgentsTab({
   };
 
   return (
-    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+    <div className={singleCol ? "space-y-6" : "grid grid-cols-1 gap-6 lg:grid-cols-2"}>
       {/* Issues Center */}
+      {showIssues && (
       <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -870,6 +960,15 @@ export default function IssuesAgentsTab({
                           {iss.target_id}
                         </span>
                       )}
+                      {iss.source_card_id && (
+                        <span className="rounded bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] text-amber-900">
+                          {iss.source_card_id}
+                          {typeof iss.source_step === "number" ? `#${iss.source_step}` : ""}
+                          {iss.fix_baseline_commit
+                            ? ` @${iss.fix_baseline_commit.slice(0, 8)}`
+                            : ""}
+                        </span>
+                      )}
                     </div>
                     <span className={`rounded px-2 py-0.5 font-medium ${statusMeta.className}`}>
                       {statusMeta.label}
@@ -1001,6 +1100,65 @@ export default function IssuesAgentsTab({
                     </div>
                   )}
 
+                  {(iss.status === "open" ||
+                    iss.status === "reopened" ||
+                    iss.status === "in_progress") && (
+                    <div className="mt-2 space-y-1.5 rounded-lg border border-slate-200 bg-white p-2">
+                      {(iss.status === "open" || iss.status === "reopened") && (
+                        <button
+                          type="button"
+                          data-testid={`issue-claim-btn-${iss.issue_id}`}
+                          disabled={claimingIssueId === iss.issue_id}
+                          onClick={() => void handleClaimIssue(iss.issue_id)}
+                          className="rounded bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-700 disabled:opacity-50"
+                        >
+                          {t("issuesClaimBtn")}
+                        </button>
+                      )}
+                      {(iss.status === "in_progress" || Boolean(iss.claimed_by)) && (
+                          <div className="space-y-1">
+                            <input
+                              value={resolveDrafts[iss.issue_id]?.summary ?? ""}
+                              onChange={(e) =>
+                                setResolveDrafts((prev) => ({
+                                  ...prev,
+                                  [iss.issue_id]: {
+                                    summary: e.target.value,
+                                    note: prev[iss.issue_id]?.note ?? "",
+                                  },
+                                }))
+                              }
+                              placeholder={t("issuesResolveSummaryPlaceholder")}
+                              className="w-full rounded border border-slate-200 px-2 py-1 text-[11px]"
+                            />
+                            <input
+                              value={resolveDrafts[iss.issue_id]?.note ?? ""}
+                              onChange={(e) =>
+                                setResolveDrafts((prev) => ({
+                                  ...prev,
+                                  [iss.issue_id]: {
+                                    summary: prev[iss.issue_id]?.summary ?? "",
+                                    note: e.target.value,
+                                  },
+                                }))
+                              }
+                              placeholder={t("issuesResolveNotePlaceholder")}
+                              className="w-full rounded border border-slate-200 px-2 py-1 text-[11px]"
+                            />
+                            <button
+                              type="button"
+                              data-testid={`issue-resolve-btn-${iss.issue_id}`}
+                              disabled={resolvingIssueId === iss.issue_id}
+                              onClick={() => void handleResolveIssue(iss.issue_id)}
+                              className="rounded bg-indigo-600 px-2.5 py-1 font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                            >
+                              {t("issuesResolveBtn")}
+                            </button>
+                          </div>
+                        )}
+                    </div>
+                  )}
+
                   {(canShowRetest || iss.status === "ready_for_retest") && (
                     <div className="mt-2 flex flex-wrap items-center gap-2">
                       {canShowRetest && retestTargetId && (
@@ -1081,9 +1239,14 @@ export default function IssuesAgentsTab({
           </div>
         )}
       </section>
+      )}
 
       {/* External Agent Scanner & Surgical MCP Config (Static Installation Detection) */}
-      <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      {showAgents && (
+      <section
+        data-testid="agent-adapters-section"
+        className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
+      >
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="flex items-center gap-2">
@@ -1102,6 +1265,12 @@ export default function IssuesAgentsTab({
             {t("agentsRefreshScanBtn")}
           </button>
         </div>
+
+        {!hasProjectDir && (
+          <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+            {t("agentsGlobalTabHint")}
+          </div>
+        )}
 
         {feedbackMsg && (
           <div className="rounded-lg bg-emerald-50 p-2.5 text-xs text-emerald-900">
@@ -1138,8 +1307,10 @@ export default function IssuesAgentsTab({
           )}
         </div>
       </section>
+      )}
 
       {/* External-Agent Run Observability Panel (Separate from static adapter installation cards) */}
+      {showRuns && (
       <section
         data-testid="agent-runs-section"
         className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm lg:col-span-2"
@@ -1287,6 +1458,7 @@ export default function IssuesAgentsTab({
           </div>
         )}
       </section>
+      )}
     </div>
   );
 }

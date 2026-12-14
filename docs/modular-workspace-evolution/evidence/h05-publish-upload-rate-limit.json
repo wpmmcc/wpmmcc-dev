@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h05-publish-upload-rate-limit",
+  "result": "pass",
+  "started_at": "2026-12-08T12:11:32Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "in-memory per-user window stub; Content-Length+Expect pre-body RATE_LIMITED; chunked without CL may still stream on wire; redeem/CDN IP buckets and spawn_blocking scan concurrency still open",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+  ],
+  "counts": {
+    "tests": 4
+  },
+  "notes": [
+    "PublishUploadRateLimiter enforced in community_publish_pre_body_gate with unpaid/quota (mutating window once; not re-checked in-handler)",
+    "integration: h05_rate_limited_upload_rejects_before_body_consume",
+    "unit: h05_publish_upload_rate_limit_fail_closes_per_user + zero_disables; pipeline pre_body_publish_upload_rate_limit before body/scan"
+  ],
+  "task_ids": [
+    "H05"
+  ]
+}

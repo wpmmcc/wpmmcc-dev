@@ -1,15 +1,17 @@
-import type { ReactNode } from "react";
+import type { HTMLAttributes, ReactNode } from "react";
 
 export function Panel({
   children,
   className = "",
-}: {
+  ...rest
+}: HTMLAttributes<HTMLElement> & {
   children: ReactNode;
   className?: string;
 }) {
   return (
     <section
       className={`rounded-2xl border border-ink-200 bg-white shadow-shell ${className}`}
+      {...rest}
     >
       {children}
     </section>

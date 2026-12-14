@@ -1,16 +1,58 @@
 //! Pluggable template object storage supporting LocalDisk and S3/R2-compatible SigV4 HTTP endpoints (`ring` HMAC-SHA256, zero OpenSSL).
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use ring::{digest, hmac};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::CloudError;
+
+/// STAB-05: temp file + fsync + rename for LocalDisk object writes (no torn reads).
+fn atomic_write_local_bytes(target: &Path, bytes: &[u8]) -> Result<(), CloudError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("object");
+    let tmp = parent.join(format!(".{file_name}.{}.tmp", Uuid::new_v4().simple()));
+    struct TmpGuard(Option<PathBuf>);
+    impl Drop for TmpGuard {
+        fn drop(&mut self) {
+            if let Some(path) = self.0.take() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    let mut guard = TmpGuard(Some(tmp.clone()));
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| CloudError::Internal(format!("创建本地对象临时文件失败: {e}")))?;
+        file.write_all(bytes)
+            .map_err(|e| CloudError::Internal(format!("写入本地对象临时文件失败: {e}")))?;
+        file.sync_all()
+            .map_err(|e| CloudError::Internal(format!("fsync 本地对象临时文件失败: {e}")))?;
+    }
+    fs::rename(&tmp, target)
+        .map_err(|e| CloudError::Internal(format!("原子提交本地对象失败: {e}")))?;
+    guard.0 = None;
+    let _ = File::open(target).and_then(|f| f.sync_all());
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StoredObjectInfo {
@@ -27,6 +69,30 @@ pub struct S3Config {
     pub access_key: String,
     pub secret_key: String,
     pub public_base_url: Option<String>,
+}
+
+/// PERF-01: on-disk staging handle for publish payloads (RAII cleanup unless committed).
+pub struct StagedPackage {
+    path: Option<PathBuf>,
+    pub size_bytes: u64,
+}
+
+impl StagedPackage {
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+impl Drop for StagedPackage {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -86,7 +152,55 @@ impl TemplateObjectStore {
     }
 
     pub async fn put_object(&self, object_key: &str, bytes: &[u8]) -> Result<String, CloudError> {
+        // PERF-01: prefer stage→commit so callers can drop large request buffers before promote.
+        let staged = self.stage_package_bytes(bytes)?;
+        self.commit_staged_object(staged, object_key).await
+    }
+
+    /// PERF-01: write package bytes to a staging temp (disk), so publish can drop base64/body
+    /// buffers before promoting to the final object key.
+    pub fn stage_package_bytes(&self, bytes: &[u8]) -> Result<StagedPackage, CloudError> {
+        let staging_dir = match self {
+            Self::LocalDisk { base_dir } => {
+                let dir = base_dir.join(".staging");
+                fs::create_dir_all(&dir)?;
+                dir
+            }
+            Self::S3Compatible { .. } => {
+                let dir = std::env::temp_dir().join("wpmmcc-cloud-staging");
+                fs::create_dir_all(&dir)?;
+                dir
+            }
+        };
+        let path = staging_dir.join(format!("pkg.{}.tmp", Uuid::new_v4().simple()));
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| CloudError::Internal(format!("创建发布暂存对象失败: {e}")))?;
+            file.write_all(bytes)
+                .map_err(|e| CloudError::Internal(format!("写入发布暂存对象失败: {e}")))?;
+            file.sync_all()
+                .map_err(|e| CloudError::Internal(format!("fsync 发布暂存对象失败: {e}")))?;
+        }
+        Ok(StagedPackage {
+            path: Some(path),
+            size_bytes: bytes.len() as u64,
+        })
+    }
+
+    /// PERF-01: promote a staged temp object to the immutable key (LocalDisk rename / S3 upload from path).
+    pub async fn commit_staged_object(
+        &self,
+        mut staged: StagedPackage,
+        object_key: &str,
+    ) -> Result<String, CloudError> {
         let clean_key = object_key.trim_start_matches('/');
+        let path = staged
+            .path
+            .clone()
+            .ok_or_else(|| CloudError::Internal("发布暂存对象路径已失效".to_string()))?;
         match self {
             Self::LocalDisk { base_dir } => {
                 fs::create_dir_all(base_dir)?;
@@ -94,14 +208,34 @@ impl TemplateObjectStore {
                 if let Some(parent) = target.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(&target, bytes)?;
-                Ok(target.to_string_lossy().to_string())
+                // Prefer rename (no second full in-memory copy). Fall back to atomic copy+remove.
+                match fs::rename(&path, &target) {
+                    Ok(()) => {
+                        staged.defuse();
+                        let _ = File::open(&target).and_then(|f| f.sync_all());
+                        Ok(target.to_string_lossy().to_string())
+                    }
+                    Err(_) => {
+                        let bytes = fs::read(&path).map_err(|e| {
+                            CloudError::Internal(format!("读取发布暂存对象失败: {e}"))
+                        })?;
+                        atomic_write_local_bytes(&target, &bytes)?;
+                        staged.defuse();
+                        let _ = fs::remove_file(&path);
+                        Ok(target.to_string_lossy().to_string())
+                    }
+                }
             }
             Self::S3Compatible { client, cfg } => {
+                // Read once from staging path into an owned buffer (no body+base64+decoded trio).
+                let bytes = fs::read(&path)
+                    .map_err(|e| CloudError::Internal(format!("读取发布暂存对象失败: {e}")))?;
+                staged.defuse();
+                let _ = fs::remove_file(&path);
                 let now = Utc::now();
                 let canonical_uri = format!("/{}/{}", cfg.bucket, clean_key);
                 let host = extract_host(&cfg.endpoint);
-                let payload_hash = sha256_hex(bytes);
+                let payload_hash = sha256_hex(&bytes);
                 let headers = sign_s3_headers(
                     cfg,
                     "PUT",
@@ -111,7 +245,8 @@ impl TemplateObjectStore {
                     now,
                 );
                 let url = format!("{}{canonical_uri}", cfg.endpoint.trim_end_matches('/'));
-                let mut req = client.put(&url).body(bytes.to_vec());
+                // Move owned bytes into the request body (no extra to_vec clone).
+                let mut req = client.put(&url).body(bytes);
                 for (k, v) in headers {
                     req = req.header(&k, &v);
                 }
@@ -570,4 +705,58 @@ fn percent_encode_uri(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wpmmcc-perf01-{label}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn perf01_stage_then_commit_avoids_holding_source_during_promote() {
+        let base = unique_tmp_dir("stage");
+        let store = TemplateObjectStore::local_disk(base.clone());
+        let payload = vec![0x41u8; 64 * 1024]; // 64 KiB
+        let staged = store.stage_package_bytes(&payload).unwrap();
+        assert!(staged.path().unwrap().is_file());
+        assert_eq!(staged.size_bytes, payload.len() as u64);
+        // Drop the in-memory payload before promote (simulates releasing request/decode buffers).
+        drop(payload);
+        let stored = store
+            .commit_staged_object(staged, "templates/demo/pkg.tplpkg")
+            .await
+            .unwrap();
+        let stored_path = PathBuf::from(&stored);
+        assert!(stored_path.is_file());
+        assert_eq!(fs::read(&stored_path).unwrap().len(), 64 * 1024);
+        // Staging file should be gone after successful commit.
+        assert!(!base.join(".staging").read_dir().unwrap().any(|e| {
+            e.ok()
+                .map(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+                .unwrap_or(false)
+        }));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn perf01_staged_package_drop_cleans_temp() {
+        let base = unique_tmp_dir("drop");
+        let store = TemplateObjectStore::local_disk(base.clone());
+        let staged = store.stage_package_bytes(b"temp-bytes").unwrap();
+        let path = staged.path().unwrap().to_path_buf();
+        assert!(path.is_file());
+        drop(staged);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 }

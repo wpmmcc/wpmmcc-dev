@@ -832,11 +832,26 @@ class BeginnerWorkflowE2ERunner:
                 wizard_schema={"schema_version": "1.0", "fields": []},
             )
         )
-        upg_t4 = self.bridge.dispatch(
+        upg_t4_unsigned = self.bridge.dispatch(
             proj_a,
             {"command": "template_upgrade", "params": {"template_path": str(pkg_a_v2)}},
         )
-        assert_true(upg_t4.get("ok") is True, f"T4 template_upgrade failed unexpectedly: {upg_t4}")
+        assert_true(
+            upg_t4_unsigned.get("ok") is False
+            and "签名公钥" in str((upg_t4_unsigned.get("error") or {}).get("message", "")),
+            f"T4 unsigned downgrade over signed baseline MUST be blocked without allow_signer_change: {upg_t4_unsigned}",
+        )
+        upg_t4 = self.bridge.dispatch(
+            proj_a,
+            {
+                "command": "template_upgrade_with_migrations",
+                "params": {
+                    "template_path": str(pkg_a_v2),
+                    "allow_signer_change": True,
+                },
+            },
+        )
+        assert_true(upg_t4.get("ok") is True, f"T4 template_upgrade_with_migrations failed unexpectedly: {upg_t4}")
         upg_data = upg_t4.get("data") or {}
         assert_true(
             biz_file.read_text(encoding="utf-8") == biz_keep,

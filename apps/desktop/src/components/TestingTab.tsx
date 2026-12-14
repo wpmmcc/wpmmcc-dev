@@ -277,6 +277,7 @@ export default function TestingTab({
             {state.envServices.map((svc) => (
               <div
                 key={svc.service_id}
+                data-testid={`env-health-row-${svc.service_id}`}
                 className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs"
               >
                 <div>

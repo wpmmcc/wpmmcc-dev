@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "t11-register-validation-slice",
+  "result": "pass",
+  "started_at": "2026-12-08T11:37:45Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "Owner registration/association UI deferred",
+    "CLI server association list/show not added this slice",
+    "Legacy vaulted-but-unpinned targets not force-migrated until next credential write",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+  ],
+  "counts": {
+    "tests": 2
+  },
+  "notes": [
+    "remote.target.upsert refuses SSH password/privkey without SHA256 host-key pin",
+    "remote-plan.json/remote-targets.json/plan-deltas refuse plaintext password/ssh_* fields",
+    "cargo test -p wpmmcc-remote-deploy t11_ 2/2; core-bus remote broker e2e ok; MCP 11/0 self-check ok"
+  ],
+  "task_ids": [
+    "T11",
+    "B5",
+    "TA-04"
+  ]
+}

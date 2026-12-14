@@ -1,0 +1,6 @@
+## Live probes 2026-12-08T05:27:53Z
+C hub5150: 200
+C demo18080: <h1>wpmmcc-lab direct-ssh ok</h1>
+
+C mock18090: {"ok": true, "service": "wpmmcc-lab-external-mock", "host": "C"}
+B mock443: {"ok": true, "service": "wpmmcc-lab-external-mock", "host": "B"}

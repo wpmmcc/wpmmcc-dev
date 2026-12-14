@@ -2,6 +2,11 @@
 """
 True Cross-OS 6-Platform Live Verification Runner for `wpmmcc-dev`.
 
+NOT T13 / ARCH-20 signoff: this runner exercises PLAT-01..07 against locally
+built (typically unsigned) binaries. It does NOT prove same-candidate signed
+cold-install / upgrade / uninstall. See docs/architecture/20-signed-six-platform-matrix.md
+and docs/modular-workspace-evolution/evidence/t13-platform-signoff-*.
+
 100% pure cross-platform Python (ZERO `pty`, ZERO `os.fork`, ZERO POSIX-only
 `select.select` on subprocess pipes). Runs identically on:
   - Windows x64 (`x86_64-pc-windows-msvc`)
@@ -220,6 +225,14 @@ def http_json(
         return st, {"_raw": data.decode("utf-8", errors="replace")}
 
 
+def _popen_kwargs() -> dict[str, Any]:
+    """Windows: avoid console-window / GUI-subsystem stalls when spawning desktop/CLI."""
+    if not IS_WINDOWS:
+        return {}
+    # CREATE_NO_WINDOW=0x08000000 — keep CI headless even for WINDOWSsubsystem binaries.
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is None:
         return
@@ -230,6 +243,33 @@ def stop_proc(proc: subprocess.Popen[bytes] | None) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=3)
+
+
+def read_line_with_timeout(stream: Any, timeout: float, label: str) -> str:
+    """Read one line from a subprocess pipe without hanging Windows/macOS CI forever."""
+    q: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
+        try:
+            raw = stream.readline()
+            if not raw:
+                q.put(None)
+                return
+            if isinstance(raw, bytes):
+                q.put(raw.decode("utf-8", errors="replace"))
+            else:
+                q.put(str(raw))
+        except Exception:
+            q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    try:
+        line = q.get(timeout=timeout)
+    except queue.Empty as exc:
+        raise TimeoutError(f"{label} timed out after {timeout:.0f}s waiting for first stdout line") from exc
+    if line is None:
+        return ""
+    return line.strip()
 
 
 def extract_json_envelope(raw: str) -> dict[str, Any]:
@@ -304,6 +344,7 @@ class CrossOsMcpClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **_popen_kwargs(),
         )
         assert self.proc.stdout is not None and self.proc.stderr is not None
 
@@ -408,11 +449,43 @@ class DesktopUiBridgeHandle:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            **_popen_kwargs(),
         )
         assert self.proc.stdout is not None and self.proc.stderr is not None
-        first_line = self.proc.stdout.readline().decode("utf-8", errors="replace").strip()
+        try:
+            first_line = read_line_with_timeout(
+                self.proc.stdout,
+                timeout=45.0,
+                label=f"wpmmcc-desktop --ui-bridge ({self.profile})",
+            )
+        except TimeoutError:
+            err = ""
+            try:
+                if self.proc.stderr is not None:
+                    # Best-effort drain; process may still be wedged on GUI init.
+                    err_q: queue.Queue[str] = queue.Queue()
+
+                    def _drain_err() -> None:
+                        try:
+                            err_q.put(self.proc.stderr.read().decode("utf-8", errors="replace"))
+                        except Exception:
+                            err_q.put("")
+
+                    threading.Thread(target=_drain_err, daemon=True).start()
+                    try:
+                        err = err_q.get(timeout=2.0)
+                    except queue.Empty:
+                        err = ""
+            finally:
+                stop_proc(self.proc)
+                self.proc = None
+            raise RuntimeError(
+                f"wpmmcc-desktop --ui-bridge timed out ({self.profile}); stderr={err[:2000]!r}"
+            ) from None
         if not first_line:
             err = self.proc.stderr.read().decode("utf-8", errors="replace")
+            stop_proc(self.proc)
+            self.proc = None
             raise RuntimeError(f"wpmmcc-desktop --ui-bridge failed ({self.profile}): {err}")
         info = json.loads(first_line)
         assert_true(info.get("ok") is True and bool(info.get("listen_addr")), f"Invalid UI bridge banner: {info}")
@@ -456,6 +529,24 @@ class DesktopUiBridgeHandle:
     def stop(self) -> None:
         stop_proc(self.proc)
         self.proc = None
+        daemon_json = Path.home() / f".wpmmcc-dev-{self.profile}" / "daemon.json"
+        if daemon_json.is_file():
+            try:
+                info = json.loads(daemon_json.read_text(encoding="utf-8"))
+                addr = info.get("listen_addr", "")
+                tok = info.get("token", "")
+                if addr.startswith("127.0.0.1:") and tok:
+                    http_json(
+                        f"http://{addr}/v1/owner/shutdown",
+                        method="POST",
+                        headers={"Authorization": f"Bearer {tok}"},
+                        timeout=8.0,
+                    )
+                deadline = time.time() + 5.0
+                while daemon_json.is_file() and time.time() < deadline:
+                    time.sleep(0.05)
+            except Exception:
+                pass
 
 
 class SixPlatformRunner:
@@ -506,20 +597,67 @@ class SixPlatformRunner:
         if ui_ticket:
             cmd.extend(["--ui-ticket", ui_ticket])
         cmd.extend(args)
-        with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-            proc = subprocess.run(
-                cmd,
-                env=clean_env(),
-                stdin=subprocess.DEVNULL,
-                stdout=out_f,
-                stderr=err_f,
-                timeout=timeout,
-            )
-            out_f.seek(0)
-            err_f.seek(0)
-            stdout_txt = out_f.read().decode("utf-8", errors="replace")
-            stderr_txt = err_f.read().decode("utf-8", errors="replace")
-        return proc.returncode, extract_json_envelope(stdout_txt), stderr_txt
+        # Windows: avoid PIPE deadlocks (child blocked on full stderr pipe) that can
+        # wedge even subprocess.run(timeout=...) inside a daemon worker thread for the
+        # entire PLAT wall clock. Capture to files instead.
+        out_path = self.tmp_root / f"cli-out-{secrets.token_hex(4)}.txt"
+        err_path = self.tmp_root / f"cli-err-{secrets.token_hex(4)}.txt"
+        try:
+            with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        env=clean_env(),
+                        stdin=subprocess.DEVNULL,
+                        stdout=out_f,
+                        stderr=err_f,
+                        **_popen_kwargs(),
+                    )
+                except FileNotFoundError as exc:
+                    return 127, {"_raw": "", "_spawn_error": str(exc)}, str(exc)
+                try:
+                    rc = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    stop_proc(proc)
+                    stdout_txt = out_path.read_text(encoding="utf-8", errors="replace")
+                    stderr_txt = err_path.read_text(encoding="utf-8", errors="replace")
+                    return (
+                        124,
+                        {"_raw": stdout_txt, "_timeout": True},
+                        stderr_txt or f"timeout after {timeout}s: {' '.join(cmd)}",
+                    )
+            stdout_txt = out_path.read_text(encoding="utf-8", errors="replace")
+            stderr_txt = err_path.read_text(encoding="utf-8", errors="replace")
+            return rc, extract_json_envelope(stdout_txt), stderr_txt
+        finally:
+            for p in (out_path, err_path):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def trust_project_dir(self, project_dir: Path, profile: str | None = None) -> str:
+        """Grant B3 exec trust via L3 `projects trust` so CLI env prepare/up/exec can run."""
+        rc, env, err = self.run_cli(["projects", "reindex"], profile=profile, project_dir=project_dir)
+        assert_true(
+            rc == 0 and env.get("ok") is True and isinstance(env.get("data"), dict),
+            f"projects reindex failed before trust for {project_dir}: rc={rc} env={env} stderr={err!r}",
+        )
+        project_id = env["data"].get("project_id")
+        assert_true(
+            isinstance(project_id, str) and project_id,
+            f"projects reindex missing project_id for {project_dir}: {env}",
+        )
+        rc_t, env_t, err_t = self.run_cli_l3(
+            ["projects", "trust", "--project-id", project_id, "--trusted", "true"],
+            profile=profile,
+            project_dir=project_dir,
+        )
+        assert_true(
+            rc_t == 0 and env_t.get("ok") is True and env_t.get("data", {}).get("exec_trusted_by_human") is True,
+            f"projects trust failed for {project_dir} ({project_id}): rc={rc_t} env={env_t} stderr={err_t!r}",
+        )
+        return project_id
 
     def run_cli_l3(
         self,
@@ -546,10 +684,15 @@ class SixPlatformRunner:
     # ------------------------------------------------------------------
     def test_plat01_l3_ui_bridge_ticket(self) -> Path:
         proj = self.tmp_root / "plat01-secret-app"
-        rc, env, _ = self.run_cli(["init", "--dir", str(proj), "--name", "Plat01 App", "--project-type", "web"])
-        assert_true(rc == 0 and env.get("ok"), f"PLAT-01 init failed: {env}")
+        log("[INFO] PLAT-01 init")
+        rc, env, err = self.run_cli(["init", "--dir", str(proj), "--name", "Plat01 App", "--project-type", "web"])
+        assert_true(
+            rc == 0 and env.get("ok"),
+            f"PLAT-01 init failed: rc={rc} env={env} stderr={err!r} cli={self.cli_bin}",
+        )
 
         secret_val = "plat6_super_secret_42"
+        log("[INFO] PLAT-01 secret set (expect L3 reject)")
         rc0, env0, _ = self.run_cli(
             ["secret", "set", "--key", "PLAT6_TEST_KEY", "--value", secret_val, "--env-profile", "dev"],
             project_dir=proj,
@@ -566,7 +709,9 @@ class SixPlatformRunner:
         assert m is not None
         req_id = m.group(0)
 
+        log("[INFO] PLAT-01 start ui-bridge")
         bridge = self.get_bridge(self.profile)
+        log("[INFO] PLAT-01 list_pending")
         pending = bridge.list_pending()
         matched = [r for r in pending if r.get("request_id") == req_id]
         assert_true(len(matched) == 1, f"PLAT-01 request {req_id} missing from /api/ui/l3-pending: {pending}")
@@ -855,8 +1000,8 @@ class SixPlatformRunner:
         start_cmd_toml = json.dumps(start_cmd_raw)
 
         def setup_http_project(d: Path, name: str, tag: str) -> None:
-            rc, env, _ = self.run_cli(["init", "--dir", str(d), "--name", name, "--project-type", "web"])
-            assert_true(rc == 0 and env.get("ok"), f"PLAT-05 init {name} failed: {env}")
+            rc, env, err = self.run_cli(["init", "--dir", str(d), "--name", name, "--project-type", "web"])
+            assert_true(rc == 0 and env.get("ok"), f"PLAT-05 init {name} failed: rc={rc} env={env} stderr={err!r}")
             site_dir = d / "site"
             site_dir.mkdir(parents=True, exist_ok=True)
             (site_dir / "index.html").write_text(f"<!doctype html><h1>{tag}</h1>\n", encoding="utf-8")
@@ -879,11 +1024,23 @@ class SixPlatformRunner:
         setup_http_project(proj_a, "Plat05 A", "PLAT05_BODY_A")
         setup_http_project(proj_b, "Plat05 B", "PLAT05_BODY_B")
 
-        subprocess.run(["git", "init", "-b", "main"], cwd=proj_a, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "plat05@example.com"], cwd=proj_a, check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.name", "Plat05"], cwd=proj_a, check=True, capture_output=True)
-        subprocess.run(["git", "add", "."], cwd=proj_a, check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-m", "init"], cwd=proj_a, check=True, capture_output=True)
+        # Never allow git credential/GPG prompts to block Windows CI forever.
+        git_env = clean_env({"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"})
+        for git_cmd in (
+            ["git", "-c", "commit.gpgsign=false", "init", "-b", "main"],
+            ["git", "-c", "commit.gpgsign=false", "config", "user.email", "plat05@example.com"],
+            ["git", "-c", "commit.gpgsign=false", "config", "user.name", "Plat05"],
+            ["git", "-c", "commit.gpgsign=false", "add", "."],
+            ["git", "-c", "commit.gpgsign=false", "commit", "-m", "init"],
+        ):
+            subprocess.run(
+                git_cmd,
+                cwd=proj_a,
+                check=True,
+                capture_output=True,
+                timeout=60,
+                env=git_env,
+            )
 
         rc_wt, env_wt, _ = self.run_cli_l3(["worktree", "create", "--card-id", "TASK-PLAT5"], project_dir=proj_a)
         assert_true(rc_wt == 0 and env_wt.get("ok"), f"PLAT-05 worktree create failed: {env_wt}")
@@ -898,8 +1055,11 @@ class SixPlatformRunner:
         ports: dict[Path, int] = {}
         for d, _ in targets:
             self.active_env_dirs.append((self.profile, d))
-            rc_u, env_u, _ = self.run_cli(["env", "up", "--service", "site"], project_dir=d)
-            assert_true(rc_u == 0 and env_u.get("ok"), f"PLAT-05 env up failed for {d}: {env_u}")
+            # B3/H02: trust is bound to one root per project_id. Main + worktree share the
+            # same project_id, so re-bind trust to *this* root immediately before env up.
+            self.trust_project_dir(d)
+            rc_u, env_u, err_u = self.run_cli(["env", "up", "--service", "site"], project_dir=d)
+            assert_true(rc_u == 0 and env_u.get("ok"), f"PLAT-05 env up failed for {d}: rc={rc_u} env={env_u} stderr={err_u!r}")
             alloc = env_u["data"].get("allocated_ports", {})
             assert_true("site" in alloc, f"PLAT-05 missing allocated_ports['site'] for {d}: {env_u}")
             ports[d] = int(alloc["site"])
@@ -981,6 +1141,7 @@ class SixPlatformRunner:
                 env=clean_env({"WPMMCC_RATE_LIMIT_PER_MIN": "600"}),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                **_popen_kwargs(),
             )
             self.procs.append(cproc)
             deadline = time.monotonic() + 25.0
@@ -1188,6 +1349,19 @@ class SixPlatformRunner:
         sentinel_bytes = b"WPMMCC_L6_USER_WORKSPACE_PRESERVED_2026\n"
         sentinel_path.write_bytes(sentinel_bytes)
 
+        # Stop active services from prior checks and shut down the UI bridge Owner
+        # so `--smoke-test` starts a fresh Owner with its own in-memory UI secret.
+        for prof, d in reversed(self.active_env_dirs):
+            try:
+                if d.exists():
+                    self.run_cli(["env", "down"], profile=prof, project_dir=d, timeout=20)
+            except Exception:
+                pass
+        self.active_env_dirs.clear()
+        bridge = self.bridges.pop(self.profile, None)
+        if bridge is not None:
+            bridge.stop()
+
         # 1) wpmmcc-desktop --smoke-test
         p_smk = subprocess.run(
             [str(self.desktop_bin), "--profile", self.profile, "--smoke-test"],
@@ -1196,15 +1370,31 @@ class SixPlatformRunner:
             capture_output=True,
             text=True,
             timeout=60,
+            **_popen_kwargs(),
         )
         assert_true(
             p_smk.returncode == 0,
             f"PLAT-07 wpmmcc-desktop --smoke-test failed (rc={p_smk.returncode}):\n{p_smk.stdout}\n{p_smk.stderr}",
         )
 
-        # 2) wpmmcc-dev doctor --json
+        # 2) wpmmcc-dev doctor --json & wpmmcc-dev hw setup-check (W6 cold-start check)
         rc_doc, env_doc, err_doc = self.run_cli(["doctor"])
         assert_true(rc_doc == 0 and env_doc.get("ok") is True, f"PLAT-07 wpmmcc-dev doctor failed: {env_doc} {err_doc}")
+        rc_sc, env_sc, err_sc = self.run_cli(["hw", "setup-check"])
+        sc_payload = env_sc.get("data") or {}
+        sc_ids = [c.get("id") for c in (sc_payload.get("checks") or []) if isinstance(c, dict)]
+        assert_true(
+            rc_sc == 0
+            and env_sc.get("ok") is True
+            and sc_ids == ["disk", "virtualization", "docker", "mirrors", "agents"]
+            and (sc_payload.get("runtimes_disk_free_mb") or 0) >= 0,
+            f"PLAT-07 hw setup-check failed: rc={rc_sc} env={env_sc} err={err_sc}",
+        )
+        if platform.system() == "Windows":
+            assert_true(
+                sc_payload.get("wsl2_status") is not None,
+                f"PLAT-07 Windows hw setup-check must report honest wsl2_status: {sc_payload}",
+            )
 
         # 3) wpmmcc-dev-mcp --self-check
         p_mcp = subprocess.run(
@@ -1214,6 +1404,7 @@ class SixPlatformRunner:
             capture_output=True,
             text=True,
             timeout=60,
+            **_popen_kwargs(),
         )
         assert_true(
             p_mcp.returncode == 0,
@@ -1242,12 +1433,20 @@ class SixPlatformRunner:
             f"[INFO] 6-Platform Runner starting on os={platform.system()} arch={platform.machine()} "
             f"bin_dir={self.bin_dir} profile={self.profile}"
         )
+        # Heartbeats so CI logs identify which PLAT step is wedged on Windows.
+        log("[INFO] starting PLAT-01")
         proj = self.test_plat01_l3_ui_bridge_ticket()
+        log("[INFO] starting PLAT-02")
         self.test_plat02_spaced_path_execution()
+        log("[INFO] starting PLAT-03")
         self.test_plat03_agent_mcp_and_stdio(proj)
+        log("[INFO] starting PLAT-04")
         self.test_plat04_runtime_drop_resume_and_receipt()
+        log("[INFO] starting PLAT-05")
         self.test_plat05_multiproject_and_worktree_ports()
+        log("[INFO] starting PLAT-06")
         self.test_plat06_p2p_baseline_and_direct_sync()
+        log("[INFO] starting PLAT-07")
         self.test_plat07_upgrade_preserve_and_smoke(proj)
 
         expected = [f"PLAT-0{i}" for i in range(1, 8)]
@@ -1309,12 +1508,40 @@ def main() -> int:
         help="Directory containing compiled binaries (auto-discovered if omitted).",
     )
     parser.add_argument("--keep-temp", action="store_true", help="Preserve temp workspace & profiles after exit.")
+    parser.add_argument(
+        "--wall-timeout-secs",
+        type=int,
+        default=int(os.environ.get("WPMMCC_PLAT_WALL_TIMEOUT_SECS", "1500")),
+        help="Hard wall-clock limit for the whole PLAT suite (default 1500s / 25m).",
+    )
     args = parser.parse_args()
 
     bin_dir = auto_discover_bin_dir(args.bin_dir)
     runner = SixPlatformRunner(bin_dir=bin_dir, keep_temp=args.keep_temp)
+    result: dict[str, Any] = {"ok": False, "error": None}
+
+    def _run() -> None:
+        try:
+            result["summary"] = runner.run_all()
+            result["ok"] = True
+        except Exception as exc:  # noqa: BLE001 — surface any PLAT failure to main thread
+            result["error"] = exc
+
+    worker = threading.Thread(target=_run, name="plat6-runner", daemon=True)
     try:
-        runner.run_all()
+        worker.start()
+        worker.join(timeout=max(60, args.wall_timeout_secs))
+        if worker.is_alive():
+            log(
+                f"\n[FAIL] verify-6platform-runner.py exceeded wall timeout "
+                f"({args.wall_timeout_secs}s); aborting hung PLAT suite"
+            )
+            return 1
+        if result["error"] is not None:
+            raise result["error"]
+        if not result.get("ok"):
+            log("\n[FAIL] verify-6platform-runner.py ended without success summary")
+            return 1
         return 0
     except Exception as exc:
         log(f"\n[FAIL] verify-6platform-runner.py failed: {exc}")

@@ -2,9 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   Bot,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Bug,
+  ClipboardCopy,
   CloudCog,
   GitBranch,
   History,
@@ -18,6 +21,7 @@ import {
   formatBoardErrorMessage,
   isStaleRevisionError,
 } from "../controllers/boardController";
+import { buildCollabAgentPrompt } from "../utils/capabilityCompat";
 import {
   dispatch,
   listAgentRuns,
@@ -32,6 +36,7 @@ import ConfirmL3Modal from "./ConfirmL3Modal";
 
 interface Props {
   projectDir: string;
+  projectId?: string | null;
   refreshToken?: number;
   initialCards?: BoardCardDto[];
   initialAgentRuns?: AgentRunRecordDto[];
@@ -106,6 +111,7 @@ const AUDIT_COMMAND_LABEL_KEYS: Record<string, MessageKey> = {
   "p2p.net.push": "boardAuditCmdP2pNetPush",
   "p2p.net.pull": "boardAuditCmdP2pNetPull",
   "hw.storage.migrate": "boardAuditCmdHwStorageMigrate",
+  "container.images.prune": "boardAuditCmdContainerImagesPrune",
   "hw.wsl.assist": "boardAuditCmdHwWslAssist",
   "runtime.install": "boardAuditCmdRuntimeInstall",
   "registry.refresh": "boardAuditCmdRegistryRefresh",
@@ -241,7 +247,8 @@ function formatElapsedDuration(
 
 export default function BoardTab({
   projectDir,
-  refreshToken,
+  projectId,
+  refreshToken = 0,
   initialCards,
   initialAgentRuns,
 }: Props) {
@@ -256,8 +263,10 @@ export default function BoardTab({
   const [advisory, setAdvisory] = useState<string | null>(null);
   const [boardError, setBoardError] = useState<string | null>(null);
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
+  const [filingIssueKey, setFilingIssueKey] = useState<string | null>(null);
   const [releasingLeaseId, setReleasingLeaseId] = useState<string | null>(null);
   const [pendingCompleteCard, setPendingCompleteCard] = useState<BoardCardDto | null>(null);
+  const [copiedCardId, setCopiedCardId] = useState<string | null>(null);
   const [pendingCompleteForce, setPendingCompleteForce] = useState(false);
   const [forceCompleteChecked, setForceCompleteChecked] = useState(false);
   const [completeBusy, setCompleteBusy] = useState(false);
@@ -460,6 +469,114 @@ export default function BoardTab({
     } finally {
       setTogglingKey(null);
     }
+  };
+
+  /** R06: file Issue with stable card+step+baseline so retest clears the right ticks. */
+  const handleReportChecklistIssue = async (
+    card: BoardCardDto,
+    item: { step: number; action: string; expected: string }
+  ) => {
+    const targetDir = projectDir;
+    if (!targetDir.trim()) return;
+    const key = `${card.card_id}:${item.step}`;
+    setFilingIssueKey(key);
+    setBoardError(null);
+    setAdvisory(null);
+    try {
+      const title = t("boardReportStepIssueTitle", {
+        card: card.card_id,
+        step: item.step,
+        action: item.action.slice(0, 60),
+      });
+      const description = t("boardReportStepIssueDesc", {
+        card: card.card_id,
+        step: item.step,
+        action: item.action,
+        expected: item.expected || "—",
+        baseline: card.baseline_commit || "—",
+      });
+      const res = await dispatch(targetDir, {
+        command: "issue_create",
+        params: {
+          title,
+          description,
+          target_id: card.card_id,
+          target_inputs: {},
+          page_url: null,
+          expected_behavior: item.expected || null,
+          repro_steps: item.action || null,
+          source_card_id: card.card_id,
+          source_step: item.step,
+          fix_baseline_commit: card.baseline_commit ?? null,
+        },
+      });
+      if (activeProjectRef.current !== targetDir) return;
+      if (!res.ok) {
+        const formatted = formatBoardErrorMessage(
+          res.error,
+          t("boardReportStepIssueFail"),
+          t
+        );
+        setBoardError(formatted.message);
+      } else {
+        const issueId =
+          res.data && typeof res.data === "object" && "issue_id" in res.data
+            ? String((res.data as { issue_id?: string }).issue_id ?? "")
+            : "";
+        setAdvisory(
+          t("boardReportStepIssueOk", {
+            issueId: issueId || "ISS",
+            card: card.card_id,
+            step: item.step,
+          })
+        );
+      }
+    } finally {
+      setFilingIssueKey(null);
+    }
+  };
+
+  const handleSubmitForTesting = async (card: BoardCardDto) => {
+    const targetDir = projectDir;
+    setBoardError(null);
+    const existing = Array.isArray(card.checklist) ? card.checklist : [];
+    const checklist =
+      existing.length > 0
+        ? existing.map((item) => ({
+            step: item.step,
+            action: item.action,
+            expected: item.expected,
+            passed: false,
+          }))
+        : [
+            {
+              step: 1,
+              action: card.title,
+              expected: t("boardSubmitSummaryPlaceholder"),
+              passed: false,
+            },
+          ];
+    const res = await dispatch(targetDir, {
+      command: "test_submit",
+      params: {
+        card_id: card.card_id,
+        summary_plain: t("boardSubmitSummaryPlaceholder"),
+        checklist,
+        expected_revision: typeof card.revision === "number" ? card.revision : null,
+      },
+    });
+    if (activeProjectRef.current !== targetDir) return;
+    if (!res.ok) {
+      const formatted = formatBoardErrorMessage(
+        res.error,
+        t("boardSubmitTestingFail", { message: res.error?.message ?? "" }),
+        t
+      );
+      setBoardError(formatted.message);
+    } else {
+      setAdvisory(t("boardSubmitTestingOk"));
+    }
+    await loadCards(targetDir);
   };
 
   const handleRequestComplete = (card: BoardCardDto, forceOverride = false) => {
@@ -915,41 +1032,92 @@ export default function BoardTab({
                           {checklist.map((item, idx) => {
                             const key = `${card.card_id}:${item.step}`;
                             const busy = togglingKey === key;
+                            const filing = filingIssueKey === key;
                             return (
-                              <label
+                              <div
                                 key={`${item.step}-${idx}`}
-                                className="flex cursor-pointer items-start gap-1.5 text-[11px] leading-snug text-slate-700"
+                                className="flex items-start gap-1.5 text-[11px] leading-snug text-slate-700"
                               >
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(item.passed)}
-                                  disabled={busy}
-                                  onChange={() =>
-                                    void handleToggleChecklistStep(
-                                      card,
-                                      item.step,
-                                      !item.passed
-                                    )
-                                  }
-                                  className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                                />
-                                <span className={item.passed ? "text-slate-400 line-through" : ""}>
-                                  <span className="font-mono text-[10px] text-slate-400">
-                                    #{item.step}
-                                  </span>{" "}
-                                  {item.action}
-                                  {item.expected && (
-                                    <span className="block text-[10px] text-slate-500">
-                                      {t("boardExpectedPrefix")}
-                                      {item.expected}
-                                    </span>
-                                  )}
-                                </span>
-                              </label>
+                                <label className="flex flex-1 cursor-pointer items-start gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(item.passed)}
+                                    disabled={busy}
+                                    onChange={() =>
+                                      void handleToggleChecklistStep(
+                                        card,
+                                        item.step,
+                                        !item.passed
+                                      )
+                                    }
+                                    className="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                                  />
+                                  <span className={item.passed ? "text-slate-400 line-through" : ""}>
+                                    <span className="font-mono text-[10px] text-slate-400">
+                                      #{item.step}
+                                    </span>{" "}
+                                    {item.action}
+                                    {item.expected && (
+                                      <span className="block text-[10px] text-slate-500">
+                                        {t("boardExpectedPrefix")}
+                                        {item.expected}
+                                      </span>
+                                    )}
+                                  </span>
+                                </label>
+                                {!item.passed && (
+                                  <button
+                                    type="button"
+                                    title={t("boardReportStepIssueBtn")}
+                                    disabled={filing}
+                                    onClick={() => void handleReportChecklistIssue(card, item)}
+                                    className="mt-0.5 inline-flex shrink-0 items-center gap-0.5 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                                  >
+                                    <Bug className="h-3 w-3" />
+                                    {filing ? "…" : t("boardReportStepIssueShort")}
+                                  </button>
+                                )}
+                              </div>
                             );
                           })}
                         </div>
                       )}
+
+                      <div className="mt-2 flex justify-end">
+                        <button
+                          type="button"
+                          data-testid={`copy-collab-prompt-btn-${card.card_id}`}
+                          onClick={() => {
+                            const matchedWt = worktrees.find((w) => w.card_id === card.card_id);
+                            const prompt = buildCollabAgentPrompt({
+                              projectId: projectId || projectDir.split(/[\\/]/).filter(Boolean).pop(),
+                              card,
+                              worktreeId: matchedWt ? matchedWt.card_id : null,
+                              instructionText: t("boardCopyCollabPromptInstruction"),
+                            });
+                            if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+                              void navigator.clipboard.writeText(prompt);
+                            }
+                            setCopiedCardId(card.card_id);
+                            window.setTimeout(() => {
+                              setCopiedCardId((cur) => (cur === card.card_id ? null : cur));
+                            }, 2000);
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-100"
+                        >
+                          {copiedCardId === card.card_id ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-600" />
+                              <span>{t("boardCopyCollabPromptDone", { card: card.card_id })}</span>
+                            </>
+                          ) : (
+                            <>
+                              <ClipboardCopy className="h-3 w-3" />
+                              <span>{t("boardCopyCollabPromptBtn")}</span>
+                            </>
+                          )}
+                        </button>
+                      </div>
 
                       {col.key === "testing" && (
                         <div className="mt-2 space-y-1.5">
@@ -980,6 +1148,14 @@ export default function BoardTab({
 
                       {col.key === "doing" && (
                         <div className="mt-2 space-y-1">
+                          <button
+                            type="button"
+                            data-testid={`board-submit-testing-${card.card_id}`}
+                            onClick={() => void handleSubmitForTesting(card)}
+                            className="flex w-full items-center justify-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-indigo-700"
+                          >
+                            {t("boardSubmitTestingBtn")}
+                          </button>
                           {hasUnpassed && (
                             <div className="rounded-md border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] text-amber-800">
                               {t("boardUncheckedSummary", { count: unpassedCount })}

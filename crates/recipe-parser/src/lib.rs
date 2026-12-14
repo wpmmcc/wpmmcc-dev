@@ -1,8 +1,16 @@
 //! Leaf recipe parser: `workspace.toml` types + provider whitelist + validation.
 //!
-//! Depends only on `wpmmcc-protocol` (plus serde/toml). Used by `env-providers`,
+//! Depends only on `wpmmcc-protocol` (plus serde/toml/json/yaml). Used by `env-providers`,
 //! `pm-engine` (via env-providers re-exports), and `cloud-api` static scan so the
-//! provider allow-list is not hand-copied (C-09 / W3.5).
+//! provider allow-list and Compose H03 rules are not hand-copied (C-09 / W3.5).
+
+mod compose_security;
+
+pub use compose_security::{
+    parse_compose_config_text, validate_compose_file_text, validate_compose_file_text_in_dir,
+    validate_compose_least_privilege, validate_compose_security,
+    validate_compose_security_with_options, ComposeSecurityOptions,
+};
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
@@ -102,6 +110,9 @@ pub fn is_compose_provider(provider: &str) -> bool {
 }
 
 /// Canonical provider id, or error if unsupported.
+/// All OCI Compose providers (`compose`, `docker-compose`, `podman-compose`) normalize
+/// to the unified Docker Compose backend slot (2026-12-05 Q20; `"podman-compose"` is
+/// kept as a backwards-compatible internal token and workspace alias).
 pub fn normalize_provider_name(provider: &str) -> Result<&'static str, RecipeError> {
     match provider.trim() {
         "mise" | "local-process" | "native" => Ok("mise"),
@@ -114,7 +125,7 @@ pub fn normalize_provider_name(provider: &str) -> Result<&'static str, RecipeErr
         "platformio" | "pio" | "embedded-hw" => Ok("platformio"),
         "arduino-cli" | "arduino" => Ok("arduino-cli"),
         other => Err(RecipeError::new(format!(
-            "不支持或未实现的环境引擎 `{other}`；仅支持 mise / uv / podman-compose / docker-compose / compose / caddy / ollama / flutter / gradle-android / platformio / arduino-cli"
+            "不支持或未实现的环境引擎 `{other}`；仅支持 compose (推荐) / docker-compose / podman-compose (兼容别名) / mise / uv / caddy / ollama / flutter / gradle-android / platformio / arduino-cli"
         ))),
     }
 }

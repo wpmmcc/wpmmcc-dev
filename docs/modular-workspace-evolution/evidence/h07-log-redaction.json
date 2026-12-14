@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "candidate_sha": "f3dbb0fa2a6e985812789dd9be717c4c1dde918e",
+  "level": "R0",
+  "environment_code": "mac-dev-colima",
+  "suite": "h07-log-redaction",
+  "result": "pass",
+  "started_at": "2026-12-08T11:01:53Z",
+  "finished_at": "2026-12-08T18:03:41Z",
+  "limits": [
+    "pattern unit plus compress_build_log wire; full Owner log corpus sweep still open",
+    "EV-SHA regenerated against commit f3dbb0fa2a6e (was 02da5fae51cf)"
+  ],
+  "counts": {
+    "tests": 1
+  },
+  "notes": [
+    "github_pat gho glpat npm xox patterns; compress_build_log redacts first"
+  ],
+  "task_ids": [
+    "H07"
+  ]
+}

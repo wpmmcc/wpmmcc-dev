@@ -4,14 +4,26 @@ import {
   type AdvisoryWarning,
   type AgentRunRecord_Serialize,
   type AgentRunStatus,
+  type ArchetypePresetDto_Serialize,
   type BusEvent_Serialize,
+  type CapabilityAtom_Serialize,
+  type CapabilityCatalogReport_Serialize,
   type CloudAuthCallbackPayload,
+  type CloudTemplatePublishReport_Serialize,
   type CommandDescriptorDto_Serialize,
   type CommandError,
   type CommandRequest_Deserialize,
   type CommandSurface,
+  type ContainerRuleAdvisory,
+  type ContainerSynthesisInput_Deserialize,
+  type ContainerSynthesisPlan_Serialize,
   type DeeplinkAuthPayload_Serialize,
   type DesktopCloudAuthStartDto,
+  type DockerAssistReport_Serialize,
+  type DockerEngineStatus_Serialize,
+  type DockerImageInfo,
+  type DockerImagesListReport_Serialize,
+  type DockerImagesPruneReport,
   type DynamicCommandResponse_Serialize,
   type ErrorCode,
   type EventsPollResponse_Serialize,
@@ -22,15 +34,44 @@ import {
   type IdempotencyMode,
   type L3ApprovalTicketDto_Serialize,
   type L3PendingRequestDto_Serialize,
+  type MirrorCompatIssueDto_Serialize,
+  type MirrorCompatReport_Serialize,
+  type MirrorEndpointHealthDto_Serialize,
+  type MirrorPresetState_Serialize,
+  type MirrorProviderSummaryDto_Serialize,
+  type MirrorResolveCandidateDto_Serialize,
+  type MirrorResolveReport_Serialize,
+  type MirrorRouteStatusReport_Serialize,
   type OperationRecord_Serialize,
   type OperationState,
   type OwnerStatusDto_Serialize,
   type OwnerSupervisorPhase,
+  type P2pEnvCheckReport_Serialize,
   type PreviewProxyInfo_Serialize,
   type PreviewTelemetryEvent_Serialize,
   type ProfileRuntimeInfo_Serialize,
   type ProtocolHandshake_Serialize,
+  type RegistryOfficialSyncReport,
+  type RegistryRefreshReport,
+  type RemoteClusterSpecDto,
+  type RemoteDeployBriefSummary,
+  type RemoteDeployReportDto_Serialize,
+  type RemoteDeployStepDto_Serialize,
+  type RemoteLogsReportDto_Serialize,
+  type RemoteNodeProbeDto_Serialize,
+  type RemotePlanProfileDto_Serialize,
+  type RemotePlanProposalSummaryDto_Serialize,
+  type RemotePlanReportDto_Serialize,
+  type RemoteProbeReportDto_Serialize,
+  type RemoteServiceBindingDto_Serialize,
+  type RemoteStagingLeaseDto_Serialize,
+  type RemoteTargetPanelSummary_Serialize,
+  type RemoteTargetSshSummary_Serialize,
+  type RemoteTargetSummaryDto_Serialize,
   type RunTargetDef_Serialize,
+  type SetupCheckItem_Serialize,
+  type SetupCheckReport_Serialize,
+  type TemplateLockSummary_Serialize,
   type UpdateCheckDto_Serialize,
   type UpdateInstallDto_Serialize,
   type WorkspaceServiceBrief_Serialize,
@@ -48,13 +89,25 @@ export type {
   AdvisoryWarning,
   AgentRunRecord_Serialize as AgentRunRecordDto,
   AgentRunStatus,
+  ArchetypePresetDto_Serialize as ArchetypePresetDto,
   BusEvent_Serialize as BusEvent,
+  CapabilityAtom_Serialize as CapabilityAtomDto,
+  CapabilityCatalogReport_Serialize as CapabilityCatalogReportDto,
   CloudAuthCallbackPayload,
+  CloudTemplatePublishReport_Serialize as CloudTemplatePublishReportDto,
   CommandDescriptorDto_Serialize as CommandDescriptorDto,
   CommandError,
   CommandSurface,
+  ContainerRuleAdvisory,
+  ContainerSynthesisInput_Deserialize as ContainerSynthesisInputDto,
+  ContainerSynthesisPlan_Serialize as ContainerSynthesisPlanDto,
   DeeplinkAuthPayload_Serialize as DeeplinkAuthPayload,
   DesktopCloudAuthStartDto,
+  DockerAssistReport_Serialize as DockerAssistReportDto,
+  DockerEngineStatus_Serialize as DockerEngineStatusDto,
+  DockerImageInfo as DockerImageInfoDto,
+  DockerImagesListReport_Serialize as DockerImagesListReportDto,
+  DockerImagesPruneReport as DockerImagesPruneReportDto,
   ErrorCode,
   EventsPollResponse_Serialize as EventsPollResponse,
   ExecutionRecord_Serialize as ExecutionRecord,
@@ -62,12 +115,41 @@ export type {
   IdempotencyMode,
   L3ApprovalTicketDto_Serialize as L3ApprovalTicketDto,
   L3PendingRequestDto_Serialize as L3PendingRequestDto,
+  MirrorCompatIssueDto_Serialize as MirrorCompatIssueDto,
+  MirrorCompatReport_Serialize as MirrorCompatReportDto,
+  MirrorEndpointHealthDto_Serialize as MirrorEndpointHealthDto,
+  MirrorPresetState_Serialize as MirrorPresetStateDto,
+  MirrorProviderSummaryDto_Serialize as MirrorProviderSummaryDto,
+  MirrorResolveCandidateDto_Serialize as MirrorResolveCandidateDto,
+  MirrorResolveReport_Serialize as MirrorResolveReportDto,
+  MirrorRouteStatusReport_Serialize as MirrorRouteStatusReportDto,
   OperationRecord_Serialize as OperationRecord,
   OperationState,
   OwnerStatusDto_Serialize as OwnerStatusDto,
   OwnerSupervisorPhase,
+  P2pEnvCheckReport_Serialize as P2pEnvCheckReportDto,
   ProfileRuntimeInfo_Serialize as ProfileRuntimeInfo,
   ProtocolHandshake_Serialize as ProtocolHandshake,
+  RegistryOfficialSyncReport as RegistryOfficialSyncReportDto,
+  RegistryRefreshReport as RegistryRefreshReportDto,
+  RemoteClusterSpecDto,
+  RemoteDeployBriefSummary,
+  RemoteDeployReportDto_Serialize as RemoteDeployReportDto,
+  RemoteDeployStepDto_Serialize as RemoteDeployStepDto,
+  RemoteLogsReportDto_Serialize as RemoteLogsReportDto,
+  RemoteNodeProbeDto_Serialize as RemoteNodeProbeDto,
+  RemotePlanProfileDto_Serialize as RemotePlanProfileDto,
+  RemotePlanProposalSummaryDto_Serialize as RemotePlanProposalSummaryDto,
+  RemotePlanReportDto_Serialize as RemotePlanReportDto,
+  RemoteProbeReportDto_Serialize as RemoteProbeReportDto,
+  RemoteServiceBindingDto_Serialize as RemoteServiceBindingDto,
+  RemoteStagingLeaseDto_Serialize as RemoteStagingLeaseDto,
+  RemoteTargetPanelSummary_Serialize as RemoteTargetPanelSummaryDto,
+  RemoteTargetSshSummary_Serialize as RemoteTargetSshSummaryDto,
+  RemoteTargetSummaryDto_Serialize as RemoteTargetSummaryDto,
+  SetupCheckItem_Serialize as SetupCheckItemDto,
+  SetupCheckReport_Serialize as SetupCheckReportDto,
+  TemplateLockSummary_Serialize as TemplateLockSummaryDto,
   UpdateCheckDto_Serialize as UpdateCheckDto,
   UpdateInstallDto_Serialize as UpdateInstallDto,
   WorkspaceServiceBrief_Serialize,
@@ -122,6 +204,9 @@ export interface IssueRecordDto {
   page_url?: string | null;
   expected_behavior?: string | null;
   repro_steps?: string | null;
+  source_card_id?: string | null;
+  source_step?: number | null;
+  fix_baseline_commit?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -157,16 +242,282 @@ export interface PreflightReportDto {
   }>;
 }
 
+export const MIRROR_PRESET_OPTIONS = [
+  "auto",
+  "china_mainland",
+  "ap_east",
+  "eu_west",
+  "na_global",
+  "global",
+] as const;
+
+export type MirrorPreset = (typeof MIRROR_PRESET_OPTIONS)[number];
+
+export const MIRROR_PRESET_I18N_KEYS: ReadonlyArray<{
+  value: MirrorPreset;
+  key:
+    | "mirrorPresetAuto"
+    | "mirrorPresetCn"
+    | "mirrorPresetApEast"
+    | "mirrorPresetEuWest"
+    | "mirrorPresetNaGlobal"
+    | "mirrorPresetGlobal";
+}> = [
+  { value: "auto", key: "mirrorPresetAuto" },
+  { value: "china_mainland", key: "mirrorPresetCn" },
+  { value: "ap_east", key: "mirrorPresetApEast" },
+  { value: "eu_west", key: "mirrorPresetEuWest" },
+  { value: "na_global", key: "mirrorPresetNaGlobal" },
+  { value: "global", key: "mirrorPresetGlobal" },
+];
+
+export function isMirrorPreset(raw: unknown): raw is MirrorPreset {
+  return (
+    typeof raw === "string" &&
+    (MIRROR_PRESET_OPTIONS as readonly string[]).includes(raw)
+  );
+}
+
+const MIRROR_PRESET_STORAGE_KEY = "wpmmcc.mirror_preset";
+const MIRROR_PRESET_EVENT = "wpmmcc:mirror-preset-changed";
+
+export function readMirrorPreset(): MirrorPreset {
+  if (typeof window === "undefined") return "auto";
+  try {
+    const raw = window.localStorage.getItem(MIRROR_PRESET_STORAGE_KEY);
+    if (isMirrorPreset(raw)) {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access restriction in restricted webviews.
+  }
+  return "auto";
+}
+
+export function writeMirrorPreset(preset: MirrorPreset): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(MIRROR_PRESET_STORAGE_KEY, preset);
+    window.dispatchEvent(new CustomEvent(MIRROR_PRESET_EVENT, { detail: preset }));
+  } catch {
+    // Ignore storage access restriction.
+  }
+}
+
+export function subscribeMirrorPreset(onChange: (preset: MirrorPreset) => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = (ev: Event) => {
+    const val = (ev as CustomEvent<MirrorPreset>).detail;
+    if (val === "auto" || val === "china_mainland" || val === "global") {
+      onChange(val);
+    }
+  };
+  window.addEventListener(MIRROR_PRESET_EVENT, handler);
+  return () => window.removeEventListener(MIRROR_PRESET_EVENT, handler);
+}
+
+/** Update browser preset immediately and persist it into `core-bus` profile settings (`mirror-preset.json`). */
+export async function persistMirrorPreset(preset: MirrorPreset): Promise<void> {
+  writeMirrorPreset(preset);
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return;
+  }
+  try {
+    await dispatch(null, {
+      command: "mirror_preset_set",
+      params: { preset },
+    });
+  } catch {
+    // Keep local UI responsive even if owner daemon is temporarily restarting
+  }
+}
+
+/** Sync active `mirror_preset` from backend profile (`mirror.preset.get`). */
+export async function syncMirrorPresetFromBackend(): Promise<MirrorPreset> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return readMirrorPreset();
+  }
+  try {
+    const res = await dispatch(null, { command: "mirror_preset_get" });
+    if (res.ok && res.data && typeof res.data === "object") {
+      const raw = (res.data as { preset?: unknown }).preset;
+      if (isMirrorPreset(raw)) {
+        writeMirrorPreset(raw);
+        return raw;
+      }
+    }
+  } catch {
+    // Ignore transient owner offline errors
+  }
+  return readMirrorPreset();
+}
+
+/** Query live global mirror route selection and circuit-breaker telemetry (`mirror.route.status`). */
+export async function fetchMirrorRouteStatus(
+  probe = false
+): Promise<MirrorRouteStatusReport_Serialize | null> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return null;
+  }
+  try {
+    const res = await dispatch(null, {
+      command: "mirror_route_status",
+      params: { probe },
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      return res.data as MirrorRouteStatusReport_Serialize;
+    }
+  } catch {
+    // Ignore transient owner offline errors
+  }
+  return null;
+}
+
+/** Resolve curated or dynamic package/runtime/model resources across healthy mirror hubs (`mirror.resolve`). */
+export async function resolveMirrorResource(params: {
+  kind: string;
+  query: string;
+  version?: string | null;
+  preset?: string | null;
+  target_os?: string | null;
+  target_arch?: string | null;
+  cuda?: string | null;
+}): Promise<{ report: MirrorResolveReport_Serialize | null; error?: string | null }> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return { report: null, error: null };
+  }
+  try {
+    const res = await dispatch(null, {
+      command: "mirror_resolve",
+      params: {
+        kind: params.kind,
+        query: params.query,
+        version: params.version ?? null,
+        preset: params.preset ?? null,
+        target_os: params.target_os ?? null,
+        target_arch: params.target_arch ?? null,
+        cuda: params.cuda ?? null,
+      },
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      return { report: res.data as MirrorResolveReport_Serialize, error: null };
+    }
+    return { report: null, error: res.error?.message ?? "mirror_resolve failed" };
+  } catch (err) {
+    return { report: null, error: String(err) };
+  }
+}
+
+/** Check cross-mirror, GPU/CUDA, distro APT, and multi-config runtime compatibility (`mirror.compat.check`). */
+export async function checkMirrorCompat(
+  projectDir: string | null,
+  options?: {
+    checkRemote?: boolean;
+    targetTool?: string | null;
+    targetVersion?: string | null;
+    preset?: string | null;
+  }
+): Promise<MirrorCompatReport_Serialize | null> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return null;
+  }
+  try {
+    const res = await dispatch(projectDir && projectDir.trim() ? projectDir : null, {
+      command: "mirror_compat_check",
+      params: {
+        check_remote: Boolean(options?.checkRemote),
+        target_tool: options?.targetTool ?? null,
+        target_version: options?.targetVersion ?? null,
+        preset: options?.preset ?? null,
+      },
+    });
+    if (res.ok && res.data && typeof res.data === "object") {
+      return res.data as MirrorCompatReport_Serialize;
+    }
+  } catch {
+    // Ignore transient owner offline errors
+  }
+  return null;
+}
+
+/** Sync official Track-B manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`). */
+export async function syncOfficialRegistry(
+  apiBaseUrl: string | null = null,
+  force = false
+): Promise<DynamicCommandResponse_Serialize | null> {
+  if (!isTauriRuntime() && !hasUiBridge()) {
+    return null;
+  }
+  return dispatch(null, {
+    command: "registry_sync_official",
+    params: {
+      api_base_url: apiBaseUrl,
+      force,
+    },
+  });
+}
+
+/** Compare dotted/semver versions cleanly (`> 0` if `candidate` is strictly newer than `current`). */
+export function compareDottedVersions(candidate: string, current: string): number {
+  const parse = (raw: string) =>
+    raw
+      .trim()
+      .replace(/^v/i, "")
+      .split(/[.-]/)
+      .slice(0, 3)
+      .map((seg) => Number.parseInt(seg, 10));
+  const a = parse(candidate);
+  const b = parse(current);
+  for (let i = 0; i < 3; i += 1) {
+    const av = Number.isFinite(a[i]) ? a[i] : 0;
+    const bv = Number.isFinite(b[i]) ? b[i] : 0;
+    if (av !== bv) return av - bv;
+  }
+  return 0;
+}
+
+/** Find a newer Cloud Official template entry matching a built-in official template summary. */
+export function findNewerCloudOfficialTemplate(
+  builtin: { template_id: string; version: string },
+  cloudTemplates: readonly CloudTemplateItemDto[]
+): CloudTemplateItemDto | undefined {
+  return cloudTemplates.find(
+    (c) =>
+      Boolean(c.is_official) &&
+      (c.slug === builtin.template_id || builtin.template_id.endsWith(`-${c.slug}`)) &&
+      compareDottedVersions(c.latest_version, builtin.version) > 0
+  );
+}
+
+export interface OrphanVolumeTombstoneDto {
+  id: string;
+  project_id: string;
+  compose_project: string;
+  root_path: string | null;
+  created_at: string;
+  note: string;
+}
+
+export interface GitRemoteInfoDto {
+  name: string;
+  url: string | null;
+  configured: boolean;
+  detail?: string;
+}
+
 export interface MirrorRaceDto {
   preset: string;
   winner_url: string | null;
   latency_ms: number;
+  layer_summary?: Record<string, boolean>;
+  effective_region?: string | null;
   tested: Array<{
     name: string;
     url: string;
     ok: boolean;
     latency_ms: number;
     error: string | null;
+    layer?: string | null;
   }>;
 }
 
@@ -252,12 +603,20 @@ export interface TemplateConflictItemDto {
   diff_preview: string;
 }
 
+export interface TemplateRenameItemDto {
+  from: string;
+  to: string;
+  local_modified?: boolean;
+}
+
 export interface TemplatePreviewDto {
   manifest: {
     template_id: string;
     name: string;
     version: string;
     profile: string;
+    primary_category?: string;
+    category?: string;
     description: string;
   };
   file_count: number;
@@ -274,6 +633,23 @@ export interface TemplatePreviewDto {
 
 export type TemplatePreviewReportDto = TemplatePreviewDto;
 
+export interface TemplateValidationBundleDto {
+  schema_version: string;
+  template_id: string;
+  version: string;
+  package_sha256: string;
+  package_blake3?: string | null;
+  level: string;
+  recipe_valid: boolean;
+  warnings?: string[];
+}
+
+export interface TemplateValidateReportDto {
+  bundle: TemplateValidationBundleDto;
+  passed: boolean;
+  errors?: string[];
+}
+
 export interface TemplateUpgradeDto {
   template_id: string;
   from_version: string;
@@ -284,6 +660,11 @@ export interface TemplateUpgradeDto {
   conflict_warnings: string[];
   conflicted_files?: TemplateConflictItemDto[];
   pending_managed_paths?: string[];
+  removed_managed_paths?: string[];
+  pending_renames?: TemplateRenameItemDto[];
+  signer_changed?: boolean;
+  previous_signer_public_key_b64?: string | null;
+  new_signer_public_key_b64?: string | null;
   fully_applied?: boolean;
 }
 
@@ -317,7 +698,7 @@ export function extractErrorCode(err: unknown): ErrorCode | string | null {
   }
   const msg = err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "");
   const match = msg.match(
-    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|CORRUPT_TRUST_STORE|VALIDATION_FAILED)\b/
+    /\b(OWNER_UNAVAILABLE|UNSUPPORTED_PROTOCOL_VERSION|VERSION_CONFLICT|LEASE_CONFLICT|RESOURCE_BUSY|AUTH_HUMAN_APPROVAL_REQUIRED|AUTH_SCOPE_VIOLATION|UNTRUSTED_PROJECT|RECOVERY_REQUIRED|KEYRING_UNAVAILABLE|CORRUPT_TRUST_STORE|VALIDATION_FAILED|REMOTE_HOST_KEY_MISMATCH|REMOTE_AUTH_FAILED|REMOTE_DOCKER_MISSING|PANEL_IP_WHITELIST_BLOCKED|TOPOLOGY_CYCLE_DETECTED|INTERNAL_ERROR|INVALID_PARAMS|GUARDRAIL_PATH_OUT_OF_SANDBOX|GUARDRAIL_READ_ONLY_ASSET|GUARDRAIL_SECRET_DETECTED|PROJECT_NOT_FOUND|ENV_UNAVAILABLE)\b/
   );
   return match ? match[1] : null;
 }
@@ -440,11 +821,23 @@ export interface RuntimeInstallReportDto {
   reused_existing: boolean;
 }
 
+export interface WizardTemplatePrefill {
+  mode: "none" | "official" | "cloud" | "local" | "git";
+  profile?: string | null;
+  primaryCategory?: string | null;
+  category?: string | null;
+  officialTemplateId?: string | null;
+  cloudTemplateId?: string | null;
+  cloudApiUrl?: string | null;
+  cloudTemplateItem?: CloudTemplateItemDto | null;
+}
+
 export interface OfficialTemplateSummaryDto {
   template_id: string;
   name: string;
   version: string;
   profile: string;
+  primary_category?: string;
   category?: string;
   description: string;
   tags: string[];
@@ -508,10 +901,19 @@ export interface CloudInvitationItemDto {
 export interface RunningServiceSummaryDto {
   project_id: string;
   project_name: string;
+  worktree_id?: string | null;
   service_id: string;
   pid: number | null;
   port: number | null;
   preview_proxy_url: string | null;
+  compose?: {
+    engine: string;
+    state: "ready" | "running" | "starting" | "restarting" | "paused" | "unhealthy" | "degraded";
+    published_ports: Array<{ host: string; host_port: number; container_port: number; protocol: string }>;
+  } | null;
+  /** `demo` | `project` */
+  ownership_kind?: string;
+  environment_label?: string | null;
 }
 
 export interface ReleaseExportManifestDto {
@@ -584,6 +986,18 @@ export interface SpecDocumentDto {
   updated_at: string;
 }
 
+export interface GitDetectionDto {
+  clone_ok: boolean;
+  scan_ok: boolean;
+  compose_file?: string | null;
+  dockerfile?: string | null;
+  candidates: { kind: string; path: string }[];
+  env_templates: string[];
+  suggested_port?: number | null;
+  warnings: string[];
+  errors: string[];
+}
+
 export interface ProjectBriefDto {
   project: {
     project_id: string;
@@ -605,6 +1019,27 @@ export interface ProjectBriefDto {
   active_changes_count: number;
   constitution_markdown?: string | null;
   charter_markdown?: string | null;
+  github_detection?: GitDetectionDto | null;
+  template_lock?: TemplateLockSummary_Serialize | null;
+  /** Redacted remote plan overview from brief.get (ARCH-18; zero credentials). */
+  remote_deploy_summary?: RemoteDeployBriefSummary | null;
+  docker_readiness?: string | null;
+  project_asset_files?: string[];
+  /** Recommended project-scope agents (S4-2); never auto-installed. */
+  recommended_agents?: AgentAdapterDto[];
+  /** Recent agent runs for this project (W4.3 read-only ledger). */
+  agent_runs?: AgentRunRecord_Serialize[];
+  /** T10: optional associated-resources narrow projection from brief.get. */
+  associated_resources?: {
+    project_id: string;
+    rows: {
+      kind: string;
+      id: string;
+      presence: string;
+      label?: string | null;
+      detail?: string | null;
+    }[];
+  } | null;
 }
 
 export interface CloudTemplateItemDto {
@@ -619,6 +1054,7 @@ export interface CloudTemplateItemDto {
   description: string;
   created_at: string;
   is_official?: boolean;
+  primary_category?: string;
   category?: string;
   tags?: string[];
   license?: string;
@@ -929,12 +1365,18 @@ export async function runHardwareDoctor(): Promise<HardwareReport_Serialize | nu
     proxy: { http_proxy: null, https_proxy: null, no_proxy: null },
     gpus: [],
     wsl2_status: null,
+    docker_status: null,
     recommendations: [translate(getCurrentLocale(), "bridgePreviewRecommend")],
   };
 }
 
 const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "hw_doctor",
+  "hw_setup_check",
+  "host_profile_get",
+  "host_fit_policy_get",
+  "host_fit_evaluate",
+  "skill_catalog",
   "mirror_race",
   "agent_scan",
   "brief_get",
@@ -949,18 +1391,27 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "deploy_history_list",
   "project_list",
   "project_search",
+  "project_git_remote_get",
+  "project_git_identity_get",
+  "project_orphan_volumes_list",
+  "project_resources_list",
   "change_delta_list",
   "secret_list_keys",
   "template_preview",
   "cloud_session_status",
   "cloud_templates_list",
+  "cloud_template_preview",
   "cloud_shared_projects_list",
+  "cloud_org_list",
+  "cloud_org_skill_catalog",
   "cloud_invitation_list",
   "p2p_identity",
+  "p2p_env_check",
   "p2p_sync_diff",
   "p2p_sync_inbox",
   "runtime_catalog_list",
   "template_catalog_official",
+  "env_contrast_build",
   "hardware_serial_list",
   "hardware_serial_read",
   "worktree_list",
@@ -969,6 +1420,19 @@ const PURE_READ_REQUEST_COMMANDS = new Set<string>([
   "running_services_list",
   "adapter_preview",
   "schemas_export",
+  "container_capabilities_list",
+  "container_images_list",
+  "container_rules_synthesize",
+  "mirror_preset_get",
+  "settings_projects_dir_get",
+  "mirror_route_status",
+  "mirror_resolve",
+  "mirror_compat_check",
+  "remote_target_list",
+  "remote_plan_get",
+  "remote_plan_diff",
+  "remote_probe",
+  "remote_logs",
 ]);
 
 export function createUserIntentIdempotencyKey(prefix = "ui"): string {
@@ -1206,6 +1670,12 @@ export async function listWorkspaceServices(
 export async function pickDirectory(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   return commands.pickDirectory();
+}
+
+export async function pickFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const pickFn = (commands as { pickFile?: () => Promise<string | null> }).pickFile;
+  return typeof pickFn === "function" ? pickFn() : null;
 }
 
 export async function parseDeeplinkAuth(
@@ -1589,5 +2059,106 @@ export async function subscribeOwnerStatus(
   }
   return listen<OwnerStatusDto_Serialize>("wpmmcc://owner-status", (event) => {
     onStatus(event.payload);
+  });
+}
+
+export interface PendingRemoteL3Summary {
+  kind: string;
+  profileName: string | null;
+  targetId: string | null;
+  proposalId: string | null;
+  summaryPlain: string | null;
+}
+
+/** Parse redacted `request_json` for `remote.*` L3 requests so approval UI displays structured details. */
+export function parsePendingRemoteL3Summary(
+  commandId: string,
+  requestJson: string
+): PendingRemoteL3Summary | null {
+  if (!commandId.startsWith("remote.")) return null;
+  try {
+    const parsed = JSON.parse(requestJson) as {
+      params?: Record<string, unknown>;
+    };
+    const p = parsed?.params ?? (parsed as unknown as Record<string, unknown>);
+    const str = (key: string) =>
+      typeof p[key] === "string" && (p[key] as string).trim()
+        ? (p[key] as string).trim()
+        : null;
+    const profObj = p.plan_profile as Record<string, unknown> | undefined;
+    const profName =
+      str("profile_name") ??
+      str("activate_profile") ??
+      (profObj && typeof profObj.profile_name === "string" ? profObj.profile_name : null);
+    return {
+      kind: commandId,
+      profileName: profName,
+      targetId: str("target_id"),
+      proposalId: str("proposal_id"),
+      summaryPlain: str("summary_plain"),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function listRemoteTargets(): Promise<RemoteTargetSummaryDto_Serialize[]> {
+  if (!isTauriRuntime() && !hasUiBridge()) return [];
+  const res = await dispatch(null, { command: "remote_target_list" });
+  if (res.ok && res.data && typeof res.data === "object") {
+    const arr = (res.data as { targets?: unknown }).targets;
+    return Array.isArray(arr) ? (arr as RemoteTargetSummaryDto_Serialize[]) : [];
+  }
+  return [];
+}
+
+export async function getRemotePlan(
+  projectDir: string,
+  profileName?: string | null
+): Promise<RemotePlanReportDto_Serialize | null> {
+  if (!projectDir.trim() || (!isTauriRuntime() && !hasUiBridge())) return null;
+  const res = await dispatch(projectDir, {
+    command: "remote_plan_get",
+    params: { profile_name: profileName ?? null },
+  });
+  return res.ok && res.data && typeof res.data === "object"
+    ? (res.data as RemotePlanReportDto_Serialize)
+    : null;
+}
+
+export async function probeRemotePlan(
+  projectDir: string,
+  profileName?: string | null
+): Promise<DynamicCommandResponse_Serialize> {
+  return dispatch(projectDir, {
+    command: "remote_probe",
+    params: { profile_name: profileName ?? null },
+  });
+}
+
+export async function diffRemotePlan(
+  projectDir: string,
+  options?: { profileName?: string | null; proposalId?: string | null }
+): Promise<DynamicCommandResponse_Serialize> {
+  return dispatch(projectDir, {
+    command: "remote_plan_diff",
+    params: {
+      profile_name: options?.profileName ?? null,
+      proposal_id: options?.proposalId ?? null,
+    },
+  });
+}
+
+export async function fetchRemoteLogs(
+  projectDir: string,
+  params: { profileName?: string | null; serviceId: string; tail?: number | null }
+): Promise<DynamicCommandResponse_Serialize> {
+  return dispatch(projectDir, {
+    command: "remote_logs",
+    params: {
+      profile_name: params.profileName ?? null,
+      service_id: params.serviceId,
+      tail: params.tail ?? 80,
+    },
   });
 }

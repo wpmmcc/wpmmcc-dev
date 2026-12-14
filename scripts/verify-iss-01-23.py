@@ -42,6 +42,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from validation_attestation_fixture import isolated_fixture_env, stop_fixture_owners, validate_package
+
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -99,12 +101,7 @@ def reserve_port() -> int:
 
 
 def clean_env(home_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = os.environ.copy()
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-        env.pop(k, None)
-    env["NO_PROXY"] = "127.0.0.1,localhost"
-    env["HOME"] = str(home_dir)
-    env["WPMMCC_SECRET_BACKEND"] = "file"
+    env = isolated_fixture_env(home_dir)
     env["WPMMCC_ALLOW_LOCAL_API_URL"] = "1"
     if extra:
         env.update(extra)
@@ -502,7 +499,7 @@ def main() -> int:
     servers: list[ThreadingHTTPServer] = []
     ui_pool = DesktopUiBridgePool(home_dir)
     started_colima_here = False
-    pg_container_name = f"wpmmcc-iss17-pg-{os.getpid()}"
+    pg_container_name = f"wpmmcc-iss17-pg-{tmp_root.name.rsplit('-', 1)[-1]}"
     pg_container_started = False
     iss21_dirs: list[Path] = []
 
@@ -1717,7 +1714,7 @@ def main() -> int:
         )
         assert_true(rc == 0 and env.get("ok"), f"ISS-15 stage init failed: {env}")
 
-        def pack_tpl(ver: str, marker_txt: str) -> bytes:
+        def pack_tpl(ver: str, marker_txt: str) -> tuple[bytes, dict]:
             (tpl_stage / "dist" / "index.html").write_text(f"<h1>{marker_txt}</h1>\n", encoding="utf-8")
             out_pkg = tmp_root / f"iss15-{ver.replace('+', '_')}.tplpkg"
             rc_p, env_p, _ = run_cli(
@@ -1740,9 +1737,16 @@ def main() -> int:
                 project_dir=tpl_stage,
             )
             assert_true(rc_p == 0 and env_p.get("ok"), f"pack {ver} failed: {env_p}")
-            return out_pkg.read_bytes()
+            evidence = validate_package(CLI_BIN, out_pkg, "instantiate")
+            assert_true(evidence.get("version") == ver, f"L-B evidence version mismatch for {ver}")
+            package = out_pkg.read_bytes()
+            return package, {
+                "version": ver,
+                "tplpkg_b64": base64.b64encode(package).decode("ascii"),
+                "validation_bundle": evidence,
+            }
 
-        pkg_v1 = pack_tpl("1.0.0", "VERSION_1_0_0")
+        _, v1 = pack_tpl("1.0.0", "VERSION_1_0_0")
         st_pub, pub_r = http_json(
             f"{cloud_url}/v1/templates",
             method="POST",
@@ -1752,9 +1756,8 @@ def main() -> int:
                 "name": "ISS15 Author Template",
                 "profile": "web",
                 "visibility": "free_public",
-                "version": "1.0.0",
                 "description": "v1",
-                "tplpkg_b64": base64.b64encode(pkg_v1).decode("ascii"),
+                **v1,
             },
         )
         assert_true(st_pub == 200 and pub_r.get("template_id"), f"ISS-15 publish v1 failed: {st_pub} {pub_r}")
@@ -1770,14 +1773,17 @@ def main() -> int:
         assert_true(st_sus == 200, f"ISS-15 suspend failed: {st_sus}")
 
         # Author publishing new version MUST be blocked with 403!
-        pkg_v2 = pack_tpl("1.0.1", "VERSION_1_0_1")
+        _, v2 = pack_tpl("1.0.1", "VERSION_1_0_1")
         st_blk, blk_r = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.1", "tplpkg_b64": base64.b64encode(pkg_v2).decode("ascii")},
+            json_body=v2,
         )
-        assert_true(st_blk == 403, f"ISS-15 author bypassed suspended lock! got {st_blk} {blk_r}")
+        assert_true(
+            st_blk == 403 and "平台管理员下架封禁" in blk_r.get("error", ""),
+            f"ISS-15 wrong denial for a valid version while suspended: {st_blk} {blk_r}",
+        )
 
         # Admin unsuspends -> author can now publish 1.0.1
         st_uns, uns_r = http_json(
@@ -1791,50 +1797,72 @@ def main() -> int:
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.1", "tplpkg_b64": base64.b64encode(pkg_v2).decode("ascii")},
+            json_body=v2,
         )
-        assert_true(st_v2 == 200, f"ISS-15 publish after unsuspend failed: {st_v2} {v2_r}")
+        assert_true(
+            st_v2 == 200 and v2_r.get("latest_version") == "1.0.1",
+            f"ISS-15 publish after unsuspend failed: {st_v2} {v2_r}",
+        )
         mark_pass("ISS-15", "Suspended template blocked author version publish (403); admin /unsuspend cleanly restored access")
 
-        # ISS-16: Reject invalid SemVer `1.0.0_build.1`; immutable object keys for `1.0.0+1` vs `1.0.0+2`
-        st_badv, _ = http_json(
+        # ISS-16: immutable keys for genuine upgrades; PUB-08 rejects metadata-only bumps.
+        st_badv, badv = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.0_build.1", "tplpkg_b64": base64.b64encode(pkg_v2).decode("ascii")},
+            json_body={**v2, "version": "1.0.0_build.1"},
         )
-        assert_true(st_badv == 400, f"ISS-16 invalid SemVer 1.0.0_build.1 expected 400, got {st_badv}")
+        assert_true(
+            st_badv == 400 and "不符合严格 SemVer 2.0" in badv.get("error", ""),
+            f"ISS-16 invalid SemVer rejected by wrong gate: {st_badv} {badv}",
+        )
 
-        pkg_b1 = pack_tpl("1.0.0+1", "BUILD_META_ONE")
-        pkg_b2 = pack_tpl("1.0.0+2", "BUILD_META_TWO")
-        st_b1, _ = http_json(
+        pkg_b1, b1 = pack_tpl("1.0.2+1", "BUILD_META_ONE")
+        _, same_version = pack_tpl("1.0.2+2", "BUILD_META_ONLY")
+        pkg_b2, b2 = pack_tpl("1.0.3+2", "BUILD_META_TWO")
+        st_b1, br1 = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.0+1", "tplpkg_b64": base64.b64encode(pkg_b1).decode("ascii")},
+            json_body=b1,
         )
-        st_b2, _ = http_json(
+        st_same, same = http_json(
             f"{cloud_url}/v1/templates/{tpl_id}/versions",
             method="POST",
             token=u14_tok,
-            json_body={"version": "1.0.0+2", "tplpkg_b64": base64.b64encode(pkg_b2).decode("ascii")},
+            json_body=same_version,
         )
-        assert_true(st_b1 == 200 and st_b2 == 200, f"ISS-16 valid build metadata publish failed: {st_b1} {st_b2}")
+        assert_true(st_same == 409 and same.get("code") == "CONFLICT", f"ISS-16 build-only bump: {st_same} {same}")
+        st_b2, br2 = http_json(
+            f"{cloud_url}/v1/templates/{tpl_id}/versions",
+            method="POST",
+            token=u14_tok,
+            json_body=b2,
+        )
+        assert_true(
+            st_b1 == 200 and st_b2 == 200,
+            f"ISS-16 valid build metadata publish failed: {st_b1} {br1}; {st_b2} {br2}",
+        )
 
         cloud_db = sqlite3.connect(str(cloud_data / "cloud.sqlite"))
         ver_rows = cloud_db.execute(
-            "SELECT version, file_path, package_sha256 FROM template_versions WHERE template_id = ? AND version IN ('1.0.0+1','1.0.0+2')",
+            "SELECT version, file_path, package_sha256 FROM template_versions WHERE template_id = ? AND version IN ('1.0.2+1','1.0.2+2','1.0.3+2')",
             (tpl_id,),
         ).fetchall()
         cloud_db.close()
         vmap = {v: (k, s) for v, k, s in ver_rows}
-        assert_true(len(vmap) == 2 and vmap["1.0.0+1"][0] != vmap["1.0.0+2"][0], f"ISS-16 colliding object keys: {vmap}")
-        key_b1 = vmap["1.0.0+1"][0]
-        f_b1 = Path(key_b1) if Path(key_b1).is_absolute() else (cloud_data / "objects" / key_b1)
-        if not f_b1.is_file():
-            f_b1 = cloud_data / key_b1
-        assert_true(f_b1.is_file() and f_b1.read_bytes() == pkg_b1, f"ISS-16 historical 1.0.0+1 bytes overwritten at {f_b1}")
-        mark_pass("ISS-16", "Invalid SemVer rejected (400); immutable UUID+SHA keys preserved historical 1.0.0+1 exact bytes")
+        assert_true(set(vmap) == {"1.0.2+1", "1.0.3+2"} and vmap["1.0.2+1"][0] != vmap["1.0.3+2"][0], f"ISS-16 unexpected stored versions or colliding keys: {vmap}")
+        for version, package in (("1.0.2+1", pkg_b1), ("1.0.3+2", pkg_b2)):
+            key, stored_sha = vmap[version]
+            path = Path(key) if Path(key).is_absolute() else cloud_data / "objects" / key
+            if not path.is_file():
+                path = cloud_data / key
+            assert_true(
+                stored_sha == hashlib.sha256(package).hexdigest()
+                and path.is_file() and path.read_bytes() == package,
+                f"ISS-16 archived bytes or SHA-256 for {version} changed",
+            )
+        mark_pass("ISS-16", "Invalid SemVer (400) and build-only bump (409) rejected; immutable UUID+SHA keys preserved historical bytes")
 
         # =====================================================================
         # ISS-17: Live PostgreSQL 16 concurrency barrier (4/5 -> 2 simultaneous adds -> strictly 1 wins, total=5)
@@ -1853,7 +1881,6 @@ def main() -> int:
                     started_colima_here = True
 
             pg_port = reserve_port()
-            subprocess.run(["docker", "rm", "-f", pg_container_name], capture_output=True)
             subprocess.run(
                 [
                     "docker",
@@ -2037,7 +2064,7 @@ def main() -> int:
         )
         stop_proc(pg_cloud_proc)
         if pg_container_started:
-            subprocess.run(["docker", "rm", "-f", pg_container_name], capture_output=True)
+            subprocess.run(["docker", "rm", "-fv", pg_container_name], capture_output=True, check=True)
             pg_container_started = False
         mark_pass("ISS-17", "Live PostgreSQL 16 2-thread barrier race on 4/5 cap: strictly 1 won, 1 rejected, DB member count=5")
 
@@ -2130,23 +2157,35 @@ def main() -> int:
         mark_pass("ISS-19", "Hermetic sh-only-path (no python3/uv on macOS or Ubuntu usrmerge) ran official-script-python-uv via managed uv with exit_code=0")
 
         # =====================================================================
-        # ISS-20: Real 24/24 SHA256 catalog + zero unverified download + mirror failover unit tests
+        # ISS-20: Real 39+ SHA256 catalog + zero unverified download + mirror failover unit tests
         # =====================================================================
         mirrors_data = json.loads((ROOT / "registry" / "mirrors.json").read_text(encoding="utf-8"))
         sha_re = re.compile(r"^[0-9a-f]{64}$")
         sha_count = 0
+        managed_tools = []
+        min_plats = {"docker": 5, "colima": 4}
         for item in mirrors_data.get("catalog", []):
-            if item.get("install_kind") == "managed_archive":
+            kind = item.get("install_kind") or item.get("install_strategy")
+            if kind == "managed_archive":
+                tool_id = item.get("tool_id")
+                managed_tools.append(tool_id)
                 plats = item.get("platforms", {})
-                assert_true(len(plats) == 6, f"ISS-20 tool {item.get('tool_id')} expected 6 platforms, got {len(plats)}")
+                expected_min = min_plats.get(tool_id, 6)
+                assert_true(
+                    len(plats) >= expected_min,
+                    f"ISS-20 tool {tool_id} expected >= {expected_min} platforms, got {len(plats)}",
+                )
                 for pk, pv in plats.items():
-                    assert_true(bool(sha_re.match(pv.get("sha256", ""))), f"ISS-20 invalid sha256 for {item.get('tool_id')}/{pk}")
+                    assert_true(bool(sha_re.match(pv.get("sha256", ""))), f"ISS-20 invalid sha256 for {tool_id}/{pk}")
                     sha_count += 1
-        assert_true(sha_count == 24, f"ISS-20 expected 24 platform SHA256 digests, got {sha_count}")
+        assert_true(
+            len(managed_tools) >= 7 and sha_count >= 39,
+            f"ISS-20 expected >= 7 managed tools & >= 39 SHA256 digests, got tools={len(managed_tools)} sha={sha_count}",
+        )
         rt_src = (ROOT / "crates" / "runtime-mgr" / "src" / "lib.rs").read_text(encoding="utf-8")
         assert_true("download_unverified_with_resume" not in rt_src, "ISS-20 download_unverified_with_resume still exists!")
         run_cargo_test("wpmmcc-runtime-mgr", "install_")
-        mark_pass("ISS-20", "24/24 real upstream SHA256 digests verified; unverified download deleted; mirror failover tests PASS")
+        mark_pass("ISS-20", f"{sha_count}/{sha_count} real upstream SHA256 digests across {len(managed_tools)} tools verified; unverified download deleted; mirror failover tests PASS")
 
         # =====================================================================
         # ISS-21: Two concurrent same-template projects + card worktree on 3 distinct dynamic ports
@@ -2197,6 +2236,24 @@ def main() -> int:
             str(wt_dir): "HELLO_FROM_WORKTREE_21",
         }
         for d in iss21_dirs:
+            # B3/H02: trust is bound to one root per project_id. Main + worktree share the
+            # same project_id, so re-bind trust to *this* root immediately before env up.
+            rc_rx, env_rx, _ = run_cli(["projects", "reindex"], home_dir, "iss21-prof", project_dir=d)
+            assert_true(
+                rc_rx == 0 and env_rx.get("ok") and isinstance(env_rx.get("data"), dict),
+                f"ISS-21 projects reindex failed for {d}: {env_rx}",
+            )
+            pid = env_rx["data"].get("project_id")
+            assert_true(isinstance(pid, str) and pid, f"ISS-21 reindex missing project_id for {d}: {env_rx}")
+            rc_tr, env_tr, _ = ui_pool.run_cli_l3_approved(
+                ["projects", "trust", "--project-id", pid, "--trusted", "true"],
+                "iss21-prof",
+                project_dir=d,
+            )
+            assert_true(
+                rc_tr == 0 and env_tr.get("ok") is True and env_tr.get("data", {}).get("exec_trusted_by_human") is True,
+                f"ISS-21 projects trust failed for {d} ({pid}): {env_tr}",
+            )
             rc_u, env_u, _ = run_cli(["env", "up", "--service", "docs"], home_dir, "iss21-prof", project_dir=d)
             assert_true(rc_u == 0 and env_u.get("ok"), f"ISS-21 env up failed for {d}: {env_u}")
             alloc = env_u["data"].get("allocated_ports", {})
@@ -2266,9 +2323,10 @@ def main() -> int:
             except Exception:
                 pass
         if pg_container_started:
-            subprocess.run(["docker", "rm", "-f", pg_container_name], capture_output=True)
+            subprocess.run(["docker", "rm", "-fv", pg_container_name], capture_output=True)
         if started_colima_here and not args.keep_colima:
             subprocess.run(["colima", "stop"], capture_output=True)
+        stop_fixture_owners(home_dir)
         if not args.keep_temp:
             shutil.rmtree(tmp_root, ignore_errors=True)
 

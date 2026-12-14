@@ -1,0 +1,39 @@
+[package]
+name = "wpmmcc-remote-deploy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Secret-brokered remote deployment orchestrator supporting Direct SSH containers, native bare-metal services, popular panel connectors, and multi-node topologies"
+
+[lints]
+workspace = true
+
+[dependencies]
+wpmmcc-protocol = { workspace = true }
+wpmmcc-recipe-parser = { workspace = true }
+wpmmcc-runtime-mgr = { workspace = true }
+wpmmcc-env-providers = { workspace = true }
+wpmmcc-pm-engine = { workspace = true }
+wpmmcc-delivery = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+sha2 = { workspace = true }
+md5 = { workspace = true }
+ring = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true }
+russh = { workspace = true }
+russh-sftp = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+rand = "0.10"

@@ -391,7 +391,9 @@ def check_gate_02_free_tier_desktop_ux(root: pathlib.Path) -> GateResult:
 
     mirrors_path = root / "registry" / "mirrors.json"
     adapters_path = root / "registry" / "agent-adapters.json"
-    mirrors_data = json.loads(_read_text(mirrors_path)) if mirrors_path.is_file() else {}
+    cap_catalog_path = root / "registry" / "capability-catalog.json"
+    mirrors_raw = _read_text(mirrors_path) if mirrors_path.is_file() else ""
+    mirrors_data = json.loads(mirrors_raw) if mirrors_raw else {}
     catalog = mirrors_data.get("catalog", []) if isinstance(mirrors_data, dict) else []
     mirrors_ok = mirrors_path.is_file() and len(catalog) >= 4
     adapters_ok = adapters_path.is_file() and len(json.loads(_read_text(adapters_path)).get("adapters", [])) >= 4
@@ -400,6 +402,145 @@ def check_gate_02_free_tier_desktop_ux(root: pathlib.Path) -> GateResult:
             "Official runtime mirrors & agent adapters registry",
             mirrors_ok and adapters_ok,
             f"mirrors_ok={mirrors_ok}, adapters_ok={adapters_ok}",
+        )
+    )
+
+    cap_data = json.loads(_read_text(cap_catalog_path)) if cap_catalog_path.is_file() else {}
+    cap_items = cap_data.get("capabilities", []) if isinstance(cap_data, dict) else []
+    latest_tag_imgs: list[str] = []
+    unpinned_imgs: list[str] = []
+    for cap in cap_items:
+        img = str(cap.get("image") or "").strip()
+        if not img:
+            continue
+        last_seg = img.rsplit("/", 1)[-1]
+        if img.endswith(":latest") or last_seg == "latest":
+            latest_tag_imgs.append(f"{cap.get('capability_id')}:{img}")
+        elif ":" not in last_seg and "@" not in img:
+            unpinned_imgs.append(f"{cap.get('capability_id')}:{img}")
+    mirrors_lower = mirrors_raw.lower()
+    closed_engine_bundle = any(
+        bad in mirrors_lower
+        for bad in ("desktop.docker.com", "orbstack.dev", "docker-desktop")
+    )
+    checks.append(
+        CheckItem(
+            "Capability catalog zero-:latest pinning & zero closed-source engine bundling",
+            len(cap_items) >= 30 and not latest_tag_imgs and not unpinned_imgs and not closed_engine_bundle,
+            (
+                f"capabilities={len(cap_items)}, latest_hits={latest_tag_imgs}, "
+                f"unpinned={unpinned_imgs}, closed_engine_bundle={closed_engine_bundle}"
+            ),
+        )
+    )
+
+    layers = mirrors_data.get("layers", {}) if isinstance(mirrors_data, dict) else {}
+    containers = layers.get("containers", {}) if isinstance(layers, dict) else {}
+    prefix_mirrors_cn = containers.get("prefix_mirrors_cn", {}) if isinstance(containers, dict) else {}
+    registries_cn = containers.get("registries_cn", []) if isinstance(containers, dict) else []
+    pm_cn = (layers.get("package_managers") or {}).get("cn", {}) if isinstance(layers, dict) else {}
+    models_cn = (layers.get("models") or {}).get("cn", {}) if isinstance(layers, dict) else {}
+
+    required_prefix_hosts = {
+        "ghcr.io",
+        "mcr.microsoft.com",
+        "lscr.io",
+        "quay.io",
+        "registry.k8s.io",
+    }
+    missing_prefixes = sorted(required_prefix_hosts - set(prefix_mirrors_cn.keys()))
+    required_pm_keys = {
+        "NPM_CONFIG_REGISTRY",
+        "PIP_INDEX_URL",
+        "UV_INDEX_URL",
+        "UV_PYTHON_INSTALL_MIRROR",
+        "GOPROXY",
+        "MISE_NODE_MIRROR_URL",
+        "CARGO_REGISTRIES_CRATES_IO_INDEX",
+        "RUSTUP_DIST_SERVER",
+        "COMPOSER_MIRROR_URL",
+        "NUGET_MIRROR_URL",
+        "PIXI_CONDA_FORGE_MIRROR",
+    }
+    missing_pm_keys = sorted(required_pm_keys - set(pm_cn.keys()))
+    missing_model_keys = sorted({"HF_ENDPOINT", "MODELSCOPE_MIRROR"} - set(models_cn.keys()))
+    public_docker_mirrors = [
+        i for i, url in enumerate(registries_cn) if "docker.m.daocloud.io" in url or "docker.1ms.run" in url
+    ]
+    tencent_idx = next(
+        (i for i, url in enumerate(registries_cn) if "mirror.ccs.tencentyun.com" in url),
+        None,
+    )
+    registry_priority_ok = (
+        len(public_docker_mirrors) >= 2
+        and (tencent_idx is None or max(public_docker_mirrors) < tencent_idx)
+    )
+    weaviate_hits: list[str] = []
+    for rel_path in (
+        root / "registry" / "capability-catalog.json",
+        root / "crates" / "pm-engine" / "src" / "official_templates_batch2.rs",
+        root / "scripts" / "codegen" / "gen_official_templates_batch2.py",
+    ):
+        if rel_path.is_file() and "cr.weaviate.io" in _read_text(rel_path):
+            weaviate_hits.append(str(rel_path.relative_to(root)))
+
+    checks.append(
+        CheckItem(
+            "Multi-layer CN mirror coverage, public Docker Hub priority & zero cr.weaviate.io",
+            not missing_prefixes
+            and not missing_pm_keys
+            and not missing_model_keys
+            and registry_priority_ok
+            and not weaviate_hits,
+            (
+                f"missing_prefixes={missing_prefixes}, missing_pm={missing_pm_keys}, "
+                f"missing_models={missing_model_keys}, registry_priority_ok={registry_priority_ok}, "
+                f"cr_weaviate_hits={weaviate_hits}"
+            ),
+        )
+    )
+
+    proto_path = root / "crates" / "protocol" / "src" / "lib.rs"
+    bridge_path = root / "apps" / "desktop" / "src" / "services" / "bridge.ts"
+    pure_read_parity_ok = False
+    pure_read_detail = "missing protocol/bridge files"
+    if proto_path.is_file() and bridge_path.is_file():
+        proto_txt = _read_text(proto_path)
+        bridge_txt = _read_text(bridge_path)
+        desc_modes = {
+            name: mode
+            for name, body in re.findall(
+                r"const\s+(DESC_[A-Z0-9_]+)\s*:\s*CommandDescriptor\s*=\s*desc\(([^;]+)\);",
+                proto_txt,
+            )
+            for mode in re.findall(r"IdempotencyMode::(PureRead|IdempotentWithKey|NonIdempotent)", body)
+        }
+        impl_block = proto_txt.split("pub fn descriptor(&self)", 1)[-1].split("pub fn command_id(&self)", 1)[0]
+        rust_pure_reads = {
+            re.sub(r"(?<!^)(?=[A-Z])", "_", variant).lower()
+            for variant, desc_name in re.findall(
+                r"Self::([A-Za-z0-9_]+)(?:\s*\{[^}]*\})?\s*=>\s*&(DESC_[A-Z0-9_]+)",
+                impl_block,
+            )
+            if desc_modes.get(desc_name) == "PureRead"
+        }
+        ts_match = re.search(
+            r"const\s+PURE_READ_REQUEST_COMMANDS\s*=\s*new\s+Set<string>\(\[(.*?)\]\);",
+            bridge_txt,
+            re.DOTALL,
+        )
+        ts_pure_reads = set(re.findall(r'"([a-z0-9_]+)"', ts_match.group(1))) if ts_match else set()
+        missing_in_ts = sorted(rust_pure_reads - ts_pure_reads)
+        extra_in_ts = sorted(ts_pure_reads - rust_pure_reads)
+        pure_read_parity_ok = bool(rust_pure_reads) and not missing_in_ts and not extra_in_ts
+        pure_read_detail = (
+            f"count={len(rust_pure_reads)}, missing_in_ts={missing_in_ts}, extra_in_ts={extra_in_ts}"
+        )
+    checks.append(
+        CheckItem(
+            "Protocol PureRead vs bridge.ts PURE_READ_REQUEST_COMMANDS strict parity",
+            pure_read_parity_ok,
+            pure_read_detail,
         )
     )
 
@@ -606,6 +747,53 @@ def check_gate_03_mcp_zero_l3_firewall(root: pathlib.Path) -> GateResult:
         )
     else:
         checks.append(CheckItem("crates/app-cli/src/main.rs exists", False, f"Missing {cli_main}"))
+
+    # Secret-Broker remote deploy (Q26–Q29): allowed in-kernel, never as MCP L3.
+    if proto_path.is_file():
+        proto_text = _read_text(proto_path)
+        remote_cmds = re.findall(
+            r'CommandId::Remote[A-Za-z]+|"remote\.[a-z_.]+"',
+            proto_text,
+        )
+        remote_l3_mcp = re.findall(
+            r'DESC_REMOTE_[A-Z0-9_]+\s*=\s*desc\([^)]*PermissionLevel::L3HumanOnly[^)]*Some\(',
+            proto_text,
+            re.S,
+        )
+        checks.append(
+            CheckItem(
+                "Remote commands never expose L3 via MCP surfaces",
+                len(remote_l3_mcp) == 0,
+                f"remote_refs≈{len(remote_cmds)}, forbidden_l3_mcp_desc={len(remote_l3_mcp)}",
+            )
+        )
+    agents_md = root / "AGENTS.md"
+    if agents_md.is_file():
+        agents_txt = _read_text(agents_md)
+        checks.append(
+            CheckItem(
+                "AGENTS.md allows Secret-Broker remote (not blanket russh ban)",
+                "Secret-Broker" in agents_txt or "Secret-Brokered" in agents_txt,
+                "Q26–Q29 wording present in AGENTS.md",
+            )
+        )
+        checks.append(
+            CheckItem(
+                "AGENTS.md still forbids release.trigger",
+                "release.trigger" in agents_txt and "forbidden" in agents_txt.lower(),
+                "release.trigger remains forbidden",
+            )
+        )
+    lib_rs = root / "crates" / "pm-engine" / "src" / "lib.rs"
+    if lib_rs.is_file():
+        lib_txt = _read_text(lib_rs)
+        checks.append(
+            CheckItem(
+                "tplpkg pack excludes remote-plan / remote-targets",
+                "remote-plan.json" in lib_txt and "remote-targets.json" in lib_txt,
+                "is_workspace_excluded lists remote-plan.json & remote-targets.json",
+            )
+        )
 
     return _make_gate(
         3,

@@ -46,7 +46,7 @@ flowchart LR
 ## 三、产品边界的四条不可逾越铁律
 
 1. **不抢外部 Agent 工具的饭碗**：不内置大模型对话窗口、不绑定特定模型 API Key、不强行接管 Agent 的推理与编辑主流程；专注做好环境、规范、测试、Issue、模板与交付底座。
-2. **不抢线上生产运维面板的饭碗**：不内置入侵式的服务器常驻监控 Agent、防火墙与运维管理后台；应用只负责产出脱离本平台也能独立运行的标准离线生产交付包（Compose / 安装包 / 模型清单 / 固件包 / `DEPLOY.md`），供用户手动上传或导入至自有服务器及面板（Linux Compose / 1Panel / 宝塔 / Coolify / Dokploy）；应用绝不连接用户生产服务器，绝不收集 SSH 凭据或服务器面板 API Token。
+2. **不抢线上生产运维面板的饭碗，但允许 Secret-Broker 受控远程部署（Q26–Q29）**：不内置入侵式常驻监控 Agent 或防火墙后台；**离线交付包**（Compose / 安装包 / 模型清单 / 固件包 / `DEPLOY.md`）永久保留为兜底。可选的远程部署由本应用内核代持 Keyring 凭据、经 `remote.*` + L3 人类审批执行；**禁止**把 SSH/面板密钥写入项目文件、`.tplpkg`、MCP 响应或 Agent 上下文，也禁止 Agent 自行拼接明文 `ssh`/`curl`。
 3. **流程软引导，安全硬红线**：不搞“不写完 5 份文档就不许改代码”的教条式阻塞门禁（Spec、看板与冒烟检查以柔和告警引导为主）；但跨项目沙箱隔离、`.env` 敏感信息脱敏、项目宪法只读保护，以及涉及金钱/生产/外网推送的 **L3 高危权限必须由人类在桌面端或交互终端独占确认**。
 4. **商业核心与外部开源严格隔离**：本应用自身核心代码面向商业化与 Open-Core 演进，所有内嵌依赖严格限制在 **MIT / Apache-2.0 / BSD-3**（以及文件级隔离的可选 MPL-2.0 Crate），**严禁合入任何 GPL/AGPL 源码**。
 
@@ -58,7 +58,7 @@ flowchart LR
 |---|---|---|---|
 | **D1** | **核心许可合规边界** | 核心可闭源商用；仅用 MIT / Apache-2.0 / BSD-3 依赖，GPLv3/AGPLv3 仅走外部 API | [DOC-02](./02-technical-architecture-and-oss-compliance.md) |
 | **D2** | **Agent 集成模式** | 纯外接工作台（CLI + MCP + Skills），绝不接管 Agent 会话 | [DOC-06](./06-agent-integration-skills-and-plugins.md) |
-| **D3** | **环境底座策略** | 多引擎动态组合（Podman / Mise / uv / Pixi / Caddy / Ollama 等），不锁死单一容器 | [DOC-03](./03-hardware-advisor-and-multi-engine-env.md) |
+| **D3** | **环境底座策略** | 容器与原生运行时混合编排（标准 Docker Engine/Compose v2 单一容器底座 + Mise / uv / Caddy / Ollama 等原生引擎）；*注：早期草案中的 Podman 默认选型已按 [Q20](./architecture/00-open-questions.md) 与 [架构文档 16](./architecture/16-unified-docker-and-smart-image-rules.md) 收敛为统一 Docker 协议* | [DOC-03](./03-hardware-advisor-and-multi-engine-env.md) |
 | **D4** | **本机硬件系统协助** | 内置 `hw-advisor` 探测 GPU/RAM/WSL2/磁盘/代理/串口，支持 C 盘搬家与性能匹配 | [DOC-03](./03-hardware-advisor-and-multi-engine-env.md) |
 | **D5** | **技术栈选型** | Rust 统一内核/CLI/MCP（`rmcp` + `clap`）+ Tauri 2 桌面壳（React + TS + `tauri-specta`） | [DOC-02](./02-technical-architecture-and-oss-compliance.md), [DOC-05](./05-unified-control-plane-cli-mcp-protocol.md) |
 | **D6** | **六大目标平台** | `win-x64`、`win-arm64`、`darwin-x64`、`darwin-arm64`、`linux-x64`、`linux-arm64` 全覆盖 | [DOC-02](./02-technical-architecture-and-oss-compliance.md), [DOC-10](./10-qa-sre-dogfooding-and-roadmap.md) |

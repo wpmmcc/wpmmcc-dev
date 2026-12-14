@@ -693,6 +693,29 @@ class Harness:
                 json.dumps(inbox_disp)[:300],
             )
 
+            # W8 Collaborator p2p env-check zero-plaintext assertion
+            (self.receiver / ".env.prod.example").write_text(
+                "APP_PORT=8080\nOPENAI_API_KEY=\nPG_PASS=\n",
+                encoding="utf-8",
+            )
+            ok_chk, env_chk, raw_chk = self.run_cli(
+                ["p2p", "env-check"],
+                profile=PROFILE_B,
+                project_dir=self.receiver,
+                bridge=self.bridge_b,
+            )
+            chk_data = (env_chk or {}).get("data") or {}
+            missing_keys = chk_data.get("missing_secret_keys") or []
+            self.assert_true(
+                ok_chk
+                and "OPENAI_API_KEY" in missing_keys
+                and "PG_PASS" in missing_keys
+                and "APP_PORT" not in missing_keys
+                and "receiver_keep_me" not in raw_chk,
+                "W8 collaborator p2p env-check reports missing secret keys with zero plaintext",
+                f"missing={missing_keys} raw_len={len(raw_chk)}",
+            )
+
         report = {
             "ok": all(c["status"] == "PASS" for c in self.checks),
             "passed": sum(1 for c in self.checks if c["status"] == "PASS"),

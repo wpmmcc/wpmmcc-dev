@@ -243,7 +243,7 @@ def dummy_env_for(example: Path) -> dict[str, str]:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             key = line.split("=", 1)[0].strip()
-            if key and key not in vals:
+            if key and key not in vals and key != "PUBLIC_URL":
                 vals[key] = SMOKE_SECRET
     return vals
 
@@ -255,13 +255,20 @@ def write_dotenv(dest: Path) -> dict[str, str]:
     return vals
 
 
-def compose_config_ok(dest: Path, env_vals: dict[str, str]) -> tuple[bool, str]:
+def direct_compose_fixture_env(dest: Path, env_vals: dict[str, str]) -> dict[str, str]:
     env = dict(os.environ)
     env.update(env_vals)
+    # Raw Compose does not have the Owner's per-service port lease.
+    if (port := workspace_stack_port(dest)) is not None:
+        env["PUBLIC_URL"] = f"http://127.0.0.1:{port}"
+    return env
+
+
+def compose_config_ok(dest: Path, env_vals: dict[str, str]) -> tuple[bool, str]:
     proc = subprocess.run(
         ["docker", "compose", "-f", "deploy/docker-compose.yml", "config", "--quiet"],
         cwd=str(dest),
-        env=env,
+        env=direct_compose_fixture_env(dest, env_vals),
         capture_output=True,
         text=True,
         timeout=60,
@@ -313,8 +320,6 @@ def http_ok(url: str, timeout: float = 5.0) -> tuple[bool, str]:
 
 
 def force_compose_down(dest: Path, env_vals: dict[str, str], *, wipe_volumes: bool = False) -> None:
-    env = dict(os.environ)
-    env.update(env_vals)
     cmd = ["docker", "compose", "-f", "deploy/docker-compose.yml", "down", "--remove-orphans"]
     # Wipe named volumes so SQL init / first-boot fixes are not masked by stale data.
     if wipe_volumes:
@@ -322,7 +327,7 @@ def force_compose_down(dest: Path, env_vals: dict[str, str], *, wipe_volumes: bo
     subprocess.run(
         cmd,
         cwd=str(dest),
-        env=env,
+        env=direct_compose_fixture_env(dest, env_vals),
         capture_output=True,
         text=True,
         timeout=180,

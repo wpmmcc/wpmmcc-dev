@@ -19,8 +19,11 @@ export type RefundChannelStatus =
   | "sandbox_ledger_only"
   | "partially_refunded"
   | (string & {});
-export type TemplateVisibility = "free_public" | "designated_paid";
+export type TemplateVisibility = "free_public" | "designated_paid" | "org";
 export type TemplateReviewAction = "approve" | "reject" | "suspend";
+
+export const TEMPLATE_PACKAGE_MAX_MIB = 64;
+export const TEMPLATE_PACKAGE_MAX_BYTES = TEMPLATE_PACKAGE_MAX_MIB * 1024 * 1024;
 
 export const TEMPLATE_PROFILES = [
   "web",
@@ -58,6 +61,7 @@ export interface PortalTemplateItem {
   latest_version: string;
   status: string;
   is_official?: boolean;
+  primary_category?: string;
   category?: string;
   tags?: string[];
   license?: string;
@@ -315,6 +319,68 @@ export interface PortalSharedProject {
   created_at: string;
   my_role: string;
   member_count?: number;
+  org_id?: string | null;
+}
+
+export interface PortalOrgItem {
+  org_id: string;
+  slug: string;
+  name: string;
+  owner_user_id: string;
+  my_role: string;
+  created_at: string;
+  member_count: number;
+}
+
+export interface PortalOrgMember {
+  user_id: string;
+  email?: string;
+  role: string;
+  joined_at?: string;
+}
+
+export interface PortalOrgInvitation {
+  invitation_id: string;
+  org_id: string;
+  org_name: string;
+  inviter_user_id: string;
+  inviter_email?: string;
+  role: string;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface PortalOrgSkill {
+  skill_id: string;
+  slug: string;
+  name: string;
+  description?: string;
+  version: string;
+  package_sha256: string;
+  signature_b64?: string;
+  publisher_user_id?: string;
+  created_at?: string;
+}
+
+export interface PortalOrgEnvBinding {
+  binding_id: string;
+  name: string;
+  env_type: string;
+  connection_hint?: string;
+  keyring_key_names?: string[];
+  created_by?: string;
+  created_at?: string;
+}
+
+export interface PortalOrgRemoteTarget {
+  target_id: string;
+  name: string;
+  host_hint?: string;
+  broker_endpoint?: string;
+  notes?: string;
+  created_by?: string;
+  created_at?: string;
 }
 
 export interface SharedProjectMemberItem {
@@ -388,7 +454,12 @@ export interface AcquireTemplateResp {
   ok: boolean;
   template_id: string;
   version: string;
+  is_official?: boolean;
+  owner_id?: string;
+  visibility?: string;
   package_sha256: string;
+  package_signature_b64?: string;
+  registry_public_key_b64?: string;
   expires_at: number;
   download_url: string;
 }
@@ -399,6 +470,7 @@ export interface PublishTemplateResp {
   visibility: string;
   latest_version: string;
   is_official?: boolean;
+  primary_category?: string;
   category?: string;
   package_sha256?: string;
   review_status?: string;
@@ -423,10 +495,13 @@ export interface UploadBinaryTemplateParams {
   visibility: string;
   version: string;
   description?: string;
+  primary_category?: string;
   category?: string;
   tags?: string[] | string;
   license?: string;
   upstream_url?: string;
+  org_id?: string;
+  validationBundle?: Record<string, unknown>;
   data: File | ArrayBuffer | Uint8Array;
 }
 
@@ -833,12 +908,51 @@ export function normalizeTemplateTags(tags?: string[] | string): string {
     .join(",");
 }
 
+export async function readTemplateValidationBundle(
+  file: Pick<File, "size" | "text"> | null,
+  version: string,
+  required: "instantiate" | "env_live"
+): Promise<Record<string, unknown>> {
+  const level = required === "env_live" ? "L-C" : "L-B";
+  if (!file) {
+    throw new Error(`请选择 CLI 导出的 ${level} 验证 JSON（template validate --bundle-out）。`);
+  }
+  if (file.size > 1024 * 1024) {
+    throw new Error("验证文件超过 1 MiB，请重新生成验证 JSON。");
+  }
+  let evidence: unknown;
+  try {
+    evidence = JSON.parse(await file.text());
+  } catch {
+    throw new Error("无法读取验证 JSON，请选择 template validate --bundle-out 导出的文件。");
+  }
+  if (!evidence || typeof evidence !== "object" || Array.isArray(evidence)) {
+    throw new Error("验证 JSON 格式无效。");
+  }
+  const bundle = evidence as Record<string, unknown>;
+  if (typeof bundle.version !== "string" || bundle.version.trim() !== version.trim()) {
+    throw new Error("验证文件的版本与发布版本不一致。");
+  }
+  if (bundle.recipe_valid !== true ||
+      typeof bundle.package_sha256 !== "string" ||
+      !/^[0-9a-f]{64}$/i.test(bundle.package_sha256) ||
+      (bundle.level !== "env_live" && !(required === "instantiate" && bundle.level === "instantiate"))) {
+    throw new Error(`验证文件无效或未达到 ${level}。`);
+  }
+  return bundle;
+}
+
+function templateValidationHeaders(bundle?: Record<string, unknown>): Record<string, string> {
+  return bundle ? { "X-Validation-Bundle": encodeURIComponent(JSON.stringify(bundle)) } : {};
+}
+
 function buildTemplateMetadataHeaders(
   params: Omit<UploadBinaryTemplateParams, "data" | "visibility"> & {
     visibility?: string;
   }
 ): Record<string, string> {
   const headers: Record<string, string> = {
+    ...templateValidationHeaders(params.validationBundle),
     "Content-Type": "application/octet-stream",
     "X-Template-Slug": encodeHeaderValue(params.slug),
     "X-Template-Name": encodeHeaderValue(params.name),
@@ -848,6 +962,12 @@ function buildTemplateMetadataHeaders(
   };
   if (params.visibility?.trim()) {
     headers["X-Template-Visibility"] = encodeHeaderValue(params.visibility);
+  }
+  if (params.org_id?.trim()) {
+    headers["X-Template-Org-Id"] = encodeHeaderValue(params.org_id);
+  }
+  if (params.primary_category?.trim()) {
+    headers["X-Template-Primary-Category"] = encodeHeaderValue(params.primary_category);
   }
   if (params.category?.trim()) {
     headers["X-Template-Category"] = encodeHeaderValue(params.category);
@@ -889,16 +1009,16 @@ export async function uploadBinaryTemplate(
 
 export async function adminUploadOfficialTemplate(
   apiBase: string,
-  creds: AdminCredentials,
+  creds: AdminCredentials | string,
   params: Omit<UploadBinaryTemplateParams, "visibility">
 ): Promise<PublishTemplateResp> {
-  if (!creds.secret || !creds.secret.trim()) {
+  if (typeof creds === "string" ? !creds.trim() : !creds.secret.trim()) {
     throw new Error("请先输入 X-Admin-Secret 管理员密钥");
   }
   const bodyBuffer = await toBinaryBody(params.data);
   const headers: Record<string, string> = {
     ...buildTemplateMetadataHeaders(params),
-    ...buildAdminHeaders(creds),
+    ...(typeof creds === "string" ? { Authorization: `Bearer ${creds.trim()}` } : buildAdminHeaders(creds)),
   };
 
   const resp = await fetch(
@@ -919,6 +1039,7 @@ export async function publishTemplateVersion(
   params: {
     version: string;
     changelog?: string;
+    validationBundle?: Record<string, unknown>;
     data: File | ArrayBuffer | Uint8Array;
   }
 ): Promise<PublishTemplateVersionResp> {
@@ -934,10 +1055,13 @@ export async function publishTemplateVersion(
   }
   const bodyBuffer = await toBinaryBody(params.data);
   const headers: Record<string, string> = {
+    ...templateValidationHeaders(params.validationBundle),
     "Content-Type": "application/octet-stream",
     Authorization: `Bearer ${token.trim()}`,
     "X-Template-Version": encodeHeaderValue(params.version),
     "X-Template-Changelog": encodeHeaderValue(params.changelog ?? ""),
+    // PUB-07: creator "发布新版本" is an intentional living upgrade — promote full, not gray.
+    "X-Wpmmcc-Version-Rollout": "full",
   };
 
   const resp = await fetch(
@@ -1374,7 +1498,8 @@ export async function inviteSharedProjectMember(
 
 export async function fetchMyInvitations(
   apiBase: string,
-  token: string
+  token: string,
+  signal?: AbortSignal
 ): Promise<SharedProjectInvitationItem[]> {
   if (!token || !token.trim()) {
     return [];
@@ -1382,7 +1507,7 @@ export async function fetchMyInvitations(
   const resp = await apiRequest<{
     ok: boolean;
     invitations?: SharedProjectInvitationItem[];
-  }>(apiBase, "/v1/shared-projects/invitations", token, { method: "GET" });
+  }>(apiBase, "/v1/shared-projects/invitations", token, { method: "GET", signal });
   return Array.isArray(resp.invitations) ? resp.invitations : [];
 }
 
@@ -1463,4 +1588,143 @@ export async function revokeSharedProjectInvitation(
     token,
     { method: "DELETE" }
   );
+}
+
+export interface PortalRegistryEnvelope {
+  version: string;
+  asset_kind: string;
+  payload_json: string;
+  signature_b64: string;
+}
+
+export interface PortalRegistryAssetSummary {
+  asset_kind: string;
+  version: string;
+  sha256: string;
+  source: string;
+  updated_at?: string | null;
+}
+
+export interface PortalRegistryBundleResp {
+  ok: boolean;
+  schema_version: string;
+  algorithm: string;
+  etag: string;
+  generated_at: string;
+  key_id: string;
+  public_key_b64: string;
+  summaries: Record<string, PortalRegistryAssetSummary>;
+  envelopes: Record<string, PortalRegistryEnvelope>;
+}
+
+export interface PortalEcosystemProviderSpec {
+  display_name?: string;
+  base_url?: string;
+  regions?: string[];
+  ecosystems?: string[];
+  paths?: Record<string, string>;
+}
+
+export interface PortalEcosystemRegionProfile {
+  display_name?: string;
+  probe_anchors?: string[];
+  apt_mirrors?: string[];
+  ubuntu_mirrors?: string[];
+  alpine_mirrors?: string[];
+  container_registries?: string[];
+  github_release_proxies?: string[];
+}
+
+export interface PortalEcosystemMirrorsPayload {
+  schema_version?: string;
+  updated_at?: string;
+  providers?: Record<string, PortalEcosystemProviderSpec>;
+  regions?: Record<string, PortalEcosystemRegionProfile>;
+  layers?: {
+    binaries?: Record<string, { official: string; cn_mirror: string; cn_mirrors?: string[] }>;
+    containers?: {
+      registries_cn?: string[];
+      registries_official?: string[];
+      prefix_mirrors_cn?: Record<string, string>;
+      prefix_mirror_candidates_cn?: Record<string, string[]>;
+      apt_mirror_cn?: string;
+      alpine_mirror_cn?: string;
+      apt_mirrors_cn?: string[];
+      ubuntu_mirrors_cn?: string[];
+      ubuntu_ports_mirrors_cn?: string[];
+      alpine_mirrors_cn?: string[];
+      rocky_mirrors_cn?: string[];
+      fedora_mirrors_cn?: string[];
+    };
+    pytorch_wheels?: Record<string, Record<string, string[]>>;
+    package_managers?: Record<string, Record<string, string>>;
+    package_manager_candidates?: Record<string, Record<string, string[]>>;
+    models?: Record<string, Record<string, string>>;
+    ollama_cn_aliases?: Record<string, string>;
+  };
+  catalog?: Array<{
+    tool_id: string;
+    display_name: string;
+    version: string;
+    install_strategy: string;
+    official: string;
+    cn_mirror: string;
+    cn_mirrors?: string[];
+    platforms?: Record<string, { url: string; sha256: string }>;
+  }>;
+}
+
+export interface PortalEcosystemCapability {
+  capability_id: string;
+  category: string;
+  display_name: string;
+  description: string;
+  image: string;
+  platforms?: string[];
+  default_resources: {
+    mem_limit_mb: number;
+    cpus: string;
+    min_host_ram_mb?: number;
+  };
+  service_role: string;
+  container_port?: number | null;
+  protocol: string;
+  verified_digest?: string | null;
+  profile_affinity?: string[];
+  lightweight_alternative?: string | null;
+  host_arch_verified?: string[];
+}
+
+export interface PortalEcosystemCatalogPayload {
+  schema_version?: string;
+  updated_at?: string;
+  capabilities?: PortalEcosystemCapability[];
+}
+
+export async function fetchRegistryBundle(
+  apiBase: string,
+  signal?: AbortSignal
+): Promise<PortalRegistryBundleResp> {
+  return apiRequest<PortalRegistryBundleResp>(apiBase, "/v1/meta/registry/bundle", null, {
+    method: "GET",
+    signal,
+  });
+}
+
+export async function fetchRegistryPublicKey(
+  apiBase: string
+): Promise<{ ok: boolean; algorithm: string; key_id: string; public_key_b64: string }> {
+  return apiRequest(apiBase, "/v1/meta/registry-public-key", null, { method: "GET" });
+}
+
+export async function adminReloadRegistry(
+  apiBase: string,
+  auth: AdminCredentials | string
+): Promise<{ ok: boolean; etag: string; key_id: string; public_key_b64: string }> {
+  const token = typeof auth === "string" ? auth.trim() || null : null;
+  const headers = typeof auth === "string" ? undefined : buildAdminHeaders(auth);
+  return apiRequest(apiBase, "/v1/admin/registry/reload", token, {
+    method: "POST",
+    headers,
+  });
 }

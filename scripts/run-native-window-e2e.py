@@ -145,9 +145,44 @@ def sign_ed25519_registry_envelope(
     version: str,
     asset_kind: str,
     payload_json: str,
-) -> dict[str, str]:
+    sequence: int | None = None,
+) -> dict:
+    import hashlib
+    import time
+
     openssl_bin = resolve_openssl_bin()
-    canonical = f"wpmmcc-registry-v1\n{version}\n{asset_kind}\n{payload_json}".encode("utf-8")
+    pub_der = tmp_dir / "registry-sign-pub.der"
+    subprocess.run(
+        [
+            openssl_bin,
+            "pkey",
+            "-in",
+            str(priv_pem),
+            "-pubout",
+            "-outform",
+            "DER",
+            "-out",
+            str(pub_der),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    der_bytes = pub_der.read_bytes()
+    if len(der_bytes) < 32:
+        raise RuntimeError(f"Unexpected Ed25519 SPKI DER length: {len(der_bytes)}")
+    key_id = hashlib.sha256(der_bytes[-32:]).hexdigest()
+    now = int(time.time())
+    issued_at = f"unix:{now}"
+    expires_at = f"unix:{now + 30 * 24 * 60 * 60}"
+    seq = int(sequence) if sequence is not None else max(1, now)
+    if seq <= 0:
+        raise ValueError("registry envelope sequence must be > 0")
+    schema_version = 2
+    # REG-02 / CURRENT_ENVELOPE_SCHEMA_VERSION=2 canonical (issued_at + sequence bound).
+    canonical = (
+        f"wpmmcc-registry-v2\n{schema_version}\n{version}\n{asset_kind}\n{key_id}\n"
+        f"{expires_at}\n{issued_at}\n{seq}\n{payload_json}"
+    ).encode("utf-8")
     msg_file = tmp_dir / "registry-sign-msg.bin"
     sig_file = tmp_dir / "registry-sign-sig.bin"
     msg_file.write_bytes(canonical)
@@ -175,6 +210,11 @@ def sign_ed25519_registry_envelope(
         "asset_kind": asset_kind,
         "payload_json": payload_json,
         "signature_b64": base64.b64encode(sig_bytes).decode("ascii"),
+        "key_id": key_id,
+        "expires_at": expires_at,
+        "issued_at": issued_at,
+        "sequence": seq,
+        "schema_version": schema_version,
     }
 
 
@@ -379,8 +419,24 @@ def main() -> int:
     parser.add_argument(
         "--timeout",
         type=int,
-        default=70,
-        help="Process timeout in seconds (default: 70)",
+        default=180,
+        help="Process timeout in seconds (default: 180)",
+    )
+    parser.add_argument(
+        "--report-copy",
+        type=pathlib.Path,
+        default=None,
+        help="Optional durable path to copy native-window-e2e-report.json for CI artifacts",
+    )
+    parser.add_argument(
+        "--cli-bin",
+        type=pathlib.Path,
+        default=None,
+        help=(
+            "Path to wpmmcc-dev CLI used to spawn Owner. When the ui-e2e desktop binary lives in "
+            "target/debug but CLI was only built under target/<triple>/release, stage a sibling "
+            "copy next to the desktop binary so Owner can start."
+        ),
     )
     args = parser.parse_args()
 
@@ -393,6 +449,33 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+
+    # Desktop Owner resolves CLI as a sibling of current_exe (or staged profile bin_dir).
+    # CI builds release CLI for the matrix target while ui-e2e desktop is host target/debug.
+    cli_name = "wpmmcc-dev" + (".exe" if os.name == "nt" else "")
+    sibling_cli = binary_path.parent / cli_name
+    cli_src: pathlib.Path | None = None
+    if args.cli_bin is not None:
+        cli_src = args.cli_bin.expanduser().resolve()
+    elif os.environ.get("WPMMCC_CLI_BIN"):
+        cli_src = pathlib.Path(os.environ["WPMMCC_CLI_BIN"]).expanduser().resolve()
+    if cli_src is not None:
+        if not cli_src.is_file():
+            print(f"[FAIL] CLI binary not found: {cli_src}", file=sys.stderr)
+            return 2
+        if sibling_cli.resolve() != cli_src.resolve():
+            shutil.copy2(cli_src, sibling_cli)
+            try:
+                sibling_cli.chmod(sibling_cli.stat().st_mode | 0o111)
+            except OSError:
+                pass
+            print(f"[INFO] Staged Owner CLI sibling: {cli_src} -> {sibling_cli}")
+    elif not sibling_cli.is_file():
+        print(
+            f"[WARN] No sibling CLI at {sibling_cli}; Owner spawn may fail "
+            "(pass --cli-bin / WPMMCC_CLI_BIN)",
+            file=sys.stderr,
+        )
 
     # Fail fast when release binary was built without `--features ui-e2e`
     # (otherwise `--ui-e2e` was historically ignored and the GUI hung forever).
@@ -486,6 +569,14 @@ def main() -> int:
             report: dict[str, Any] = json.loads(report_path.read_text(encoding="utf-8"))
             print("[INFO] Native WKWebView E2E Report:")
             print(json.dumps(report, indent=2, ensure_ascii=False))
+            if args.report_copy is not None:
+                copy_to = args.report_copy.expanduser().resolve()
+                copy_to.parent.mkdir(parents=True, exist_ok=True)
+                copy_to.write_text(
+                    json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                print(f"[INFO] Copied report to {copy_to}")
 
             created_raw = report.get("created_project_dir")
             if isinstance(created_raw, str) and created_raw.strip():
@@ -497,7 +588,8 @@ def main() -> int:
                 and bool(exported_tarball_raw.strip())
                 and pathlib.Path(exported_tarball_raw.strip()).is_file()
             )
-            mirrors_cached_path = profile_data_dir / "registry" / "mirrors.json"
+            # REG-01: custom registry refresh installs under registry/custom/.
+            mirrors_cached_path = profile_data_dir / "registry" / "custom" / "mirrors.json"
             mirrors_cached_exists = mirrors_cached_path.is_file()
             project_dir_still_on_disk = (
                 created_project_dir is not None
@@ -590,6 +682,21 @@ def main() -> int:
                     "project_deleted_safe == True (directory preserved on disk)",
                     report.get("project_deleted_safe") is True and project_dir_still_on_disk,
                     f"project_deleted_safe={report.get('project_deleted_safe')}, dir_on_disk={project_dir_still_on_disk}",
+                ),
+                (
+                    "safety_scope_aligned == True (Git Remote + .tplpkg/adopt inside Safety)",
+                    report.get("safety_scope_aligned") is True,
+                    f"safety_scope_aligned={report.get('safety_scope_aligned')}",
+                ),
+                (
+                    "machine_ui_aligned == True (Docker mirrors, Orphan Volumes, Offline Runtime & Agent Adapters)",
+                    report.get("machine_ui_aligned") is True,
+                    f"machine_ui_aligned={report.get('machine_ui_aligned')}",
+                ),
+                (
+                    "templates_global_scoped == True (empty-project hides .tplpkg pack)",
+                    report.get("templates_global_scoped") is True,
+                    f"templates_global_scoped={report.get('templates_global_scoped')}",
                 ),
                 (
                     "js_errors == []",

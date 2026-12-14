@@ -36,8 +36,9 @@ use crate::{
         next_ledger_id,
     },
     templates::{
-        NewTemplateRecord, NewTemplateVersionRecord, TemplateCatalogItem, TemplateListFilters,
-        TemplateVersionTarget,
+        NewTemplateRecord, NewTemplateVersionRecord, PromoteGrayVersionResult, TemplateCatalogItem,
+        TemplateListFilters, TemplateVersionTarget, ensure_semver_not_downgrade,
+        semver_without_build,
     },
 };
 
@@ -65,6 +66,19 @@ pub const PG_MIGRATION_0012: &str =
     include_str!("../migrations/0012_relay_reservation_instance_claim.sql");
 pub const PG_MIGRATION_0013: &str =
     include_str!("../migrations/0013_security_collab_and_relay_fencing.sql");
+pub const PG_MIGRATION_0014: &str =
+    include_str!("../migrations/0014_template_two_tier_categories.sql");
+pub const PG_MIGRATION_0015: &str =
+    include_str!("../migrations/0015_author_delist_prior_status.sql");
+pub const PG_MIGRATION_0016: &str =
+    include_str!("../migrations/0016_stab06_banned_and_max_uses.sql");
+pub const PG_MIGRATION_0017: &str =
+    include_str!("../migrations/0017_perf02_template_list_keyset.sql");
+pub const PG_MIGRATION_0018: &str =
+    include_str!("../migrations/0018_pub09_cdn_download_nonces.sql");
+pub const PG_MIGRATION_0019: &str =
+    include_str!("../migrations/0019_disable_template_invite_code.sql");
+pub const PG_MIGRATION_0020: &str = include_str!("../migrations/0020_organizations.sql");
 
 pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0001", PG_INIT_SQL),
@@ -80,7 +94,18 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("0011", PG_MIGRATION_0011),
     ("0012", PG_MIGRATION_0012),
     ("0013", PG_MIGRATION_0013),
+    ("0014", PG_MIGRATION_0014),
+    ("0015", PG_MIGRATION_0015),
+    ("0016", PG_MIGRATION_0016),
+    ("0017", PG_MIGRATION_0017),
+    ("0018", PG_MIGRATION_0018),
+    ("0019", PG_MIGRATION_0019),
+    ("0020", PG_MIGRATION_0020),
 ];
+
+const TEMPLATE_VERSION_EXISTS_SQL: &str =
+    "SELECT EXISTS(SELECT 1 FROM template_versions
+     WHERE template_id = $1 AND split_part(version, '+', 1) = $2)";
 
 /// PostgreSQL transactional advisory lock SQL statements (ISS-17 / N-41).
 pub const PG_LOCK_USER_PROJECTS_SQL: &str =
@@ -118,6 +143,7 @@ pub const EXPECTED_TABLES: &[&str] = &[
     "template_grants",
     "template_invite_codes",
     "grant_webhook_nonces",
+    "cdn_download_nonces",
     "shared_projects",
     "shared_project_members",
     "shared_project_invitations",
@@ -429,7 +455,7 @@ impl PgMirrorStore {
         .await
         .map_err(|e| map_pg_err("统计会员授权批次失败", e))?;
         let included_bytes = if grant_count > 0 {
-            let now = Utc::now();
+            let now = membership_now(&self.pool).await?;
             let g_rows = sqlx::query(
                 "SELECT grant_id,
                         to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
@@ -1769,8 +1795,6 @@ impl PgMirrorStore {
         expected_amount_cents: Option<i64>,
         expected_currency: Option<&str>,
     ) -> Result<bool, CloudError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
         let clean_trade_no = provider_trade_no.map(str::trim).filter(|s| !s.is_empty());
 
         let mut tx = self.begin_tx().await?;
@@ -1877,6 +1901,7 @@ impl PgMirrorStore {
         }
 
         if sku == "membership_annual_15usd" {
+            let now = membership_now(&mut *tx).await?;
             Self::ensure_legacy_membership_backfilled_tx(&mut tx, &user_id, now).await?;
             let grant_id = next_ledger_id("mgr");
             sqlx::query(
@@ -1888,13 +1913,14 @@ impl PgMirrorStore {
             .bind(&user_id)
             .bind(order_id)
             .bind(ONE_TB_BYTES)
-            .bind(&now_str)
+            .bind(now.to_rfc3339())
             .execute(&mut *tx)
             .await
             .map_err(|e| map_pg_err("写入订单级会员授权批次失败", e))?;
 
             Self::recompute_membership_from_grants_tx(&mut tx, &user_id, now).await?;
         } else if sku == "relay_topup_1tb_3usd" {
+            let now_str = Utc::now().to_rfc3339();
             Self::ensure_legacy_topup_backfilled_tx(&mut tx, &user_id, &now_str).await?;
             let batch_id = next_ledger_id("bat");
             sqlx::query(
@@ -2099,7 +2125,6 @@ impl PgMirrorStore {
         refund_channel_status: Option<&str>,
         refund_provider_id: Option<&str>,
     ) -> Result<bool, CloudError> {
-        let now = Utc::now();
         let clean_req_id = refund_request_id.map(str::trim).filter(|s| !s.is_empty());
         let clean_chan_status = refund_channel_status
             .map(str::trim)
@@ -2263,6 +2288,7 @@ impl PgMirrorStore {
                 .map_err(|e| map_pg_err("检查会员授权台账失败", e))?;
 
                 if ledger_count > 0 {
+                    let now = membership_now(&mut **tx).await?;
                     Self::recompute_membership_from_grants_tx(tx, &user_id, now).await?;
                 } else {
                     sqlx::query(
@@ -2484,6 +2510,7 @@ impl PgMirrorStore {
             Self::lock_user_ledger_tx(&mut tx, uid).await?;
         }
 
+        let now = membership_now(&mut *tx).await?;
         for rep in reports {
             if rep.bytes < 0 || (rep.bytes == 0 && !rep.finalize) {
                 continue;
@@ -2539,7 +2566,6 @@ impl PgMirrorStore {
                 .map_err(|e| map_pg_err("查询会员授权批次数量失败", e))?;
 
                 let (from_inc, new_inc) = if grant_count > 0 {
-                    let now = Utc::now();
                     let g_rows = sqlx::query(
                         "SELECT grant_id,
                                 to_char(granted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
@@ -2743,12 +2769,17 @@ impl PgMirrorStore {
         &self,
         user_id: Option<&str>,
         filters: &TemplateListFilters,
-    ) -> Result<Vec<TemplateCatalogItem>, CloudError> {
+    ) -> Result<crate::templates::TemplateListPage, CloudError> {
+        let fetch_limit = i64::from(filters.limit.saturating_add(1));
+        let (c_off, c_at, c_id) = match &filters.cursor {
+            Some(c) => (Some(c.is_official), Some(c.created_at.as_str()), Some(c.id.as_str())),
+            None => (None, None, None),
+        };
         let rows = sqlx::query(
             "SELECT t.id, t.owner_user_id, t.slug, t.name, t.profile, t.visibility,
                     t.latest_version, t.status, t.description,
                     to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    t.is_official, t.category, t.tags_json, t.license, t.upstream_url
+                    t.is_official, t.primary_category, t.category, t.tags_json, t.license, t.upstream_url
              FROM templates t
              WHERE t.status = 'active'
                AND (
@@ -2762,31 +2793,51 @@ impl PgMirrorStore {
                  ))
                )
                AND ($2::text IS NULL OR t.profile = $2)
-               AND ($3::text IS NULL OR t.category = $3)
-               AND ($4::boolean IS NULL OR t.is_official = $4)
-               AND ($5::text IS NULL OR t.visibility = $5)
-               AND ($6::text IS NULL OR (
-                    t.name ILIKE $6 ESCAPE '\\'
-                    OR t.slug ILIKE $6 ESCAPE '\\'
-                    OR t.description ILIKE $6 ESCAPE '\\'
-                    OR t.tags_json ILIKE $6 ESCAPE '\\'
+               AND ($3::text IS NULL OR t.primary_category = $3)
+               AND ($4::text IS NULL OR t.category = $4 OR t.primary_category = $4)
+               AND ($5::boolean IS NULL OR t.is_official = $5)
+               AND ($6::text IS NULL OR t.visibility = $6)
+               AND ($7::text IS NULL OR (
+                    t.name ILIKE $7 ESCAPE '\\'
+                    OR t.slug ILIKE $7 ESCAPE '\\'
+                    OR t.description ILIKE $7 ESCAPE '\\'
+                    OR t.tags_json ILIKE $7 ESCAPE '\\'
                ))
-             ORDER BY t.is_official DESC, t.created_at DESC",
+               AND (
+                 $8::boolean IS NULL OR
+                 (t.is_official < $8) OR
+                 (t.is_official = $8 AND to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') < $9) OR
+                 (t.is_official = $8 AND to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') = $9 AND t.id < $10)
+               )
+             ORDER BY t.is_official DESC, t.created_at DESC, t.id DESC
+             LIMIT $11",
         )
         .bind(user_id)
         .bind(filters.profile.as_deref())
+        .bind(filters.primary_category.as_deref())
         .bind(filters.category.as_deref())
         .bind(filters.is_official)
         .bind(filters.visibility.as_deref())
         .bind(filters.q_like.as_deref())
+        .bind(c_off)
+        .bind(c_at)
+        .bind(c_id)
+        .bind(fetch_limit)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| map_pg_err("查询模板目录失败", e))?;
 
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
-            let tags_json = r.try_get::<String, _>(12).map_err(map_row_err)?;
+            let tags_json = r.try_get::<String, _>(13).map_err(map_row_err)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let category = r.try_get::<String, _>(12).map_err(map_row_err)?;
+            let raw_primary = r.try_get::<String, _>(11).map_err(map_row_err)?;
+            let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+                wpmmcc_protocol::infer_primary_category(&category).to_string()
+            } else {
+                raw_primary
+            };
             out.push(TemplateCatalogItem {
                 id: r.try_get::<String, _>(0).map_err(map_row_err)?,
                 owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
@@ -2799,13 +2850,14 @@ impl PgMirrorStore {
                 description: r.try_get::<String, _>(8).map_err(map_row_err)?,
                 created_at: r.try_get::<String, _>(9).map_err(map_row_err)?,
                 is_official: r.try_get::<bool, _>(10).map_err(map_row_err)?,
-                category: r.try_get::<String, _>(11).map_err(map_row_err)?,
+                primary_category,
+                category,
                 tags,
-                license: r.try_get::<String, _>(13).map_err(map_row_err)?,
-                upstream_url: r.try_get::<String, _>(14).map_err(map_row_err)?,
+                license: r.try_get::<String, _>(14).map_err(map_row_err)?,
+                upstream_url: r.try_get::<String, _>(15).map_err(map_row_err)?,
             });
         }
-        Ok(out)
+        Ok(crate::templates::paginate_template_rows(out, filters.limit))
     }
 
     pub async fn check_can_publish_template(&self, user_id: &str) -> Result<(), CloudError> {
@@ -2858,8 +2910,8 @@ impl PgMirrorStore {
             }
         }
         sqlx::query(
-            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, category, tags_json, license, upstream_url, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19::timestamptz)",
+            "INSERT INTO templates (id, owner_user_id, slug, name, profile, visibility, latest_version, status, file_path, package_sha256, description, review_status, security_scan_json, rejection_reason, is_official, primary_category, category, tags_json, license, upstream_url, org_id, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, '', $14, $15, $16, $17, $18, $19, $20, $21::timestamptz)",
         )
         .bind(rec.tpl_id)
         .bind(rec.owner_user_id)
@@ -2875,10 +2927,12 @@ impl PgMirrorStore {
         .bind(rec.review_status)
         .bind(rec.security_scan_json)
         .bind(rec.is_official)
+        .bind(rec.primary_category)
         .bind(rec.category)
         .bind(rec.tags_json)
         .bind(rec.license)
         .bind(rec.upstream_url)
+        .bind(rec.org_id)
         .bind(rec.created_at)
         .execute(&mut *tx)
         .await
@@ -2914,6 +2968,7 @@ impl PgMirrorStore {
                     "slug": rec.slug,
                     "profile": rec.profile,
                     "version": rec.version,
+                    "primary_category": rec.primary_category,
                     "category": rec.category,
                     "license": rec.license,
                     "upstream_url": rec.upstream_url,
@@ -2934,7 +2989,7 @@ impl PgMirrorStore {
         tpl_id: &str,
     ) -> Result<Option<TemplateVersionTarget>, CloudError> {
         let row = sqlx::query(
-            "SELECT id, owner_user_id, profile, visibility, is_official, category, tags_json, latest_version, status
+            "SELECT id, owner_user_id, profile, visibility, is_official, primary_category, category, tags_json, latest_version, status
              FROM templates
              WHERE id = $1 AND status != 'deleted'",
         )
@@ -2946,18 +3001,26 @@ impl PgMirrorStore {
         let Some(r) = row else {
             return Ok(None);
         };
-        let tags_json = r.try_get::<String, _>(6).map_err(map_row_err)?;
+        let tags_json = r.try_get::<String, _>(7).map_err(map_row_err)?;
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let category = r.try_get::<String, _>(6).map_err(map_row_err)?;
+        let raw_primary = r.try_get::<String, _>(5).map_err(map_row_err)?;
+        let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+            wpmmcc_protocol::infer_primary_category(&category).to_string()
+        } else {
+            raw_primary
+        };
         Ok(Some(TemplateVersionTarget {
             id: r.try_get::<String, _>(0).map_err(map_row_err)?,
             owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
             profile: r.try_get::<String, _>(2).map_err(map_row_err)?,
             visibility: r.try_get::<String, _>(3).map_err(map_row_err)?,
             is_official: r.try_get::<bool, _>(4).map_err(map_row_err)?,
-            category: r.try_get::<String, _>(5).map_err(map_row_err)?,
+            primary_category,
+            category,
             tags,
-            latest_version: r.try_get::<String, _>(7).map_err(map_row_err)?,
-            status: r.try_get::<String, _>(8).map_err(map_row_err)?,
+            latest_version: r.try_get::<String, _>(8).map_err(map_row_err)?,
+            status: r.try_get::<String, _>(9).map_err(map_row_err)?,
         }))
     }
 
@@ -2966,15 +3029,12 @@ impl PgMirrorStore {
         tpl_id: &str,
         version: &str,
     ) -> Result<bool, CloudError> {
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM template_versions WHERE template_id = $1 AND version = $2)",
-        )
-        .bind(tpl_id)
-        .bind(version)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| map_pg_err("校验模板版本号唯一性失败", e))?;
-        Ok(exists)
+        sqlx::query_scalar(TEMPLATE_VERSION_EXISTS_SQL)
+            .bind(tpl_id)
+            .bind(semver_without_build(version))
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("校验模板版本号唯一性失败", e))
     }
 
     pub async fn publish_template_version(
@@ -2982,14 +3042,14 @@ impl PgMirrorStore {
         rec: &NewTemplateVersionRecord<'_>,
     ) -> Result<(), CloudError> {
         let mut tx = self.begin_tx().await?;
-        let cur_status: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        let target: Option<(String, String)> = sqlx::query_as(
+            "SELECT status, latest_version FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
         )
         .bind(rec.tpl_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| map_pg_err("锁定目标模板状态失败", e))?;
-        let Some(cur_status) = cur_status else {
+        let Some((cur_status, latest)) = target else {
             return Err(CloudError::NotFound("模板不存在".to_string()));
         };
         if rec.admin_actor.is_none() && matches!(cur_status.as_str(), "suspended" | "banned") {
@@ -2997,6 +3057,18 @@ impl PgMirrorStore {
                 "该模板已被平台管理员下架封禁，作者无法通过发布新版本自行恢复，请联系管理员申诉解封。"
                     .to_string(),
             ));
+        }
+
+        // Recheck under the template row lock: a concurrent upload may have committed since scan.
+        ensure_semver_not_downgrade(&latest, rec.version)?;
+        let exists: bool = sqlx::query_scalar(TEMPLATE_VERSION_EXISTS_SQL)
+            .bind(rec.tpl_id)
+            .bind(semver_without_build(rec.version))
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("校验模板版本号唯一性失败", e))?;
+        if exists {
+            return Err(CloudError::Conflict(format!("模板版本 `{}` 已存在", rec.version)));
         }
 
         sqlx::query(
@@ -3021,28 +3093,43 @@ impl PgMirrorStore {
         })?;
 
         let is_admin_update = rec.admin_actor.is_some();
-        let res = sqlx::query(
-            "UPDATE templates
-             SET latest_version = $2,
-                 file_path = $3,
-                 package_sha256 = $4,
-                 security_scan_json = $5,
-                 status = CASE WHEN $8 THEN $6 WHEN status IN ('suspended', 'banned') THEN status ELSE $6 END,
-                 review_status = $7,
-                 rejection_reason = ''
-             WHERE id = $1 AND ($8 OR status NOT IN ('suspended', 'banned'))",
-        )
-        .bind(rec.tpl_id)
-        .bind(rec.version)
-        .bind(rec.file_path)
-        .bind(rec.package_sha256)
-        .bind(rec.security_scan_json)
-        .bind(rec.status)
-        .bind(rec.review_status)
-        .bind(is_admin_update)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| map_pg_err("更新模板最新版本信息失败", e))?;
+        let res = if rec.promote_latest {
+            sqlx::query(
+                "UPDATE templates
+                 SET latest_version = $2,
+                     file_path = $3,
+                     package_sha256 = $4,
+                     security_scan_json = $5,
+                     status = CASE WHEN $8 THEN $6 WHEN status IN ('suspended', 'banned') THEN status ELSE $6 END,
+                     review_status = $7,
+                     rejection_reason = ''
+                 WHERE id = $1 AND ($8 OR status NOT IN ('suspended', 'banned'))",
+            )
+            .bind(rec.tpl_id)
+            .bind(rec.version)
+            .bind(rec.file_path)
+            .bind(rec.package_sha256)
+            .bind(rec.security_scan_json)
+            .bind(rec.status)
+            .bind(rec.review_status)
+            .bind(is_admin_update)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("更新模板最新版本信息失败", e))?
+        } else {
+            // PUB-07 gray: keep prior latest_version so authorized users are not auto-pushed.
+            sqlx::query(
+                "UPDATE templates
+                 SET security_scan_json = $2
+                 WHERE id = $1 AND ($3 OR status NOT IN ('suspended', 'banned'))",
+            )
+            .bind(rec.tpl_id)
+            .bind(rec.security_scan_json)
+            .bind(is_admin_update)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("写入灰度版本扫描报告失败", e))?
+        };
 
         if res.rows_affected() == 0 {
             return Err(CloudError::ForbiddenQuota(
@@ -3071,11 +3158,99 @@ impl PgMirrorStore {
         Ok(())
     }
 
+    /// PUB-07: promote an existing version row to `templates.latest_version` (sqlite twin).
+    pub async fn promote_template_version_to_latest(
+        &self,
+        tpl_id: &str,
+        version: &str,
+    ) -> Result<PromoteGrayVersionResult, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        let latest: Option<String> = sqlx::query_scalar(
+            "SELECT latest_version FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("锁定模板以提升版本失败", e))?;
+        let Some(previous_latest) = latest else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+
+        let ver_row: Option<(String, String, String)> = sqlx::query_as(
+            "SELECT version, file_path, package_sha256 FROM template_versions
+             WHERE template_id = $1 AND split_part(version, '+', 1) = $2
+             LIMIT 1",
+        )
+        .bind(tpl_id)
+        .bind(semver_without_build(version))
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询待提升模板版本失败", e))?;
+        let Some((stored_version, file_path, package_sha256)) = ver_row else {
+            return Err(CloudError::NotFound(format!(
+                "模板版本 `{version}` 不存在"
+            )));
+        };
+
+        ensure_semver_not_downgrade(&previous_latest, &stored_version)?;
+
+        let res = sqlx::query(
+            "UPDATE templates
+             SET latest_version = $2,
+                 file_path = $3,
+                 package_sha256 = $4
+             WHERE id = $1 AND status != 'deleted'",
+        )
+        .bind(tpl_id)
+        .bind(&stored_version)
+        .bind(&file_path)
+        .bind(&package_sha256)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("提升模板 latest_version 失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        }
+
+        let grantee_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT grantee_user_id FROM template_grants
+             WHERE template_id = $1 AND revoked_at IS NULL
+             ORDER BY grantee_user_id",
+        )
+        .bind(tpl_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("列举模板授权用户失败", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交模板版本提升事务失败", e))?;
+
+        Ok(PromoteGrayVersionResult {
+            template_id: tpl_id.to_string(),
+            version: stored_version.clone(),
+            previous_latest_version: previous_latest,
+            latest_version: stored_version,
+            grantee_ids,
+        })
+    }
+
     pub async fn grant_csv(
         &self,
         tpl_id: &str,
         owner_id: &str,
         csv_text: &str,
+    ) -> Result<(u32, u32, u32), CloudError> {
+        let tokens = crate::templates::parse_csv_grant_tokens(csv_text);
+        self.grant_csv_tokens(tpl_id, owner_id, &tokens).await
+    }
+
+    /// PERF-03: set-based CSV grant resolution (chunked IN queries + batch upsert).
+    pub async fn grant_csv_tokens(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+        tokens: &[String],
     ) -> Result<(u32, u32, u32), CloudError> {
         let mut tx = self.begin_tx().await?;
         Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
@@ -3084,56 +3259,71 @@ impl PgMirrorStore {
         let mut skipped_unregistered = 0u32;
         let mut skipped_unpaid = 0u32;
 
-        for raw_line in csv_text.lines() {
-            let token = raw_line
-                .split([',', ';'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches('"');
-            if token.is_empty()
-                || token.eq_ignore_ascii_case("email")
-                || token.eq_ignore_ascii_case("user_id")
-            {
-                continue;
-            }
-            let target_uid: Option<String> = if token.contains('@') {
-                sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
-                    .bind(token.to_ascii_lowercase())
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| map_pg_err("按邮箱查找被授权用户失败", e))?
-            } else {
-                sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
-                    .bind(token)
-                    .fetch_optional(&mut *tx)
-                    .await
-                    .map_err(|e| map_pg_err("按 ID 查找被授权用户失败", e))?
-            };
+        for chunk in tokens.chunks(crate::templates::CSV_GRANT_CHUNK_SIZE) {
+            let emails: Vec<String> = chunk
+                .iter()
+                .filter(|t| t.contains('@'))
+                .cloned()
+                .collect();
+            let ids: Vec<String> = chunk
+                .iter()
+                .filter(|t| !t.contains('@'))
+                .cloned()
+                .collect();
+            let mut pending: std::collections::HashSet<String> =
+                chunk.iter().cloned().collect();
+            let mut resolved_uids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
 
-            let Some(uid) = target_uid else {
-                skipped_unregistered = skipped_unregistered.saturating_add(1);
-                continue;
-            };
-            if !Self::is_active_paid_member_tx(&mut tx, &uid).await? {
-                skipped_unpaid = skipped_unpaid.saturating_add(1);
-                continue;
+            if !emails.is_empty() {
+                let rows = sqlx::query("SELECT id, email FROM users WHERE email = ANY($1)")
+                    .bind(&emails)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("按邮箱批量查找被授权用户失败", e))?;
+                for r in rows {
+                    let uid: String = r.try_get(0).map_err(map_row_err)?;
+                    let email: String = r.try_get(1).map_err(map_row_err)?;
+                    pending.remove(&email);
+                    resolved_uids.insert(uid);
+                }
+            }
+            if !ids.is_empty() {
+                let rows = sqlx::query("SELECT id FROM users WHERE id = ANY($1)")
+                    .bind(&ids)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .map_err(|e| map_pg_err("按 ID 批量查找被授权用户失败", e))?;
+                for r in rows {
+                    let uid: String = r.try_get(0).map_err(map_row_err)?;
+                    pending.remove(&uid);
+                    resolved_uids.insert(uid);
+                }
             }
 
-            sqlx::query(
-                "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
-                 VALUES ($1, $2, 'csv_batch', NOW(), NULL)
-                 ON CONFLICT (template_id, grantee_user_id) DO UPDATE SET
-                   grant_source = 'csv_batch',
-                   granted_at = NOW(),
-                   revoked_at = NULL",
-            )
-            .bind(tpl_id)
-            .bind(&uid)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| map_pg_err("写入模板 CSV 授权失败", e))?;
-            granted_count = granted_count.saturating_add(1);
+            skipped_unregistered =
+                skipped_unregistered.saturating_add(pending.len() as u32);
+
+            for uid in resolved_uids {
+                if !Self::is_active_paid_member_tx(&mut tx, &uid).await? {
+                    skipped_unpaid = skipped_unpaid.saturating_add(1);
+                    continue;
+                }
+                sqlx::query(
+                    "INSERT INTO template_grants (template_id, grantee_user_id, grant_source, granted_at, revoked_at)
+                     VALUES ($1, $2, 'csv_batch', NOW(), NULL)
+                     ON CONFLICT (template_id, grantee_user_id) DO UPDATE SET
+                       grant_source = 'csv_batch',
+                       granted_at = NOW(),
+                       revoked_at = NULL",
+                )
+                .bind(tpl_id)
+                .bind(&uid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("写入模板 CSV 授权失败", e))?;
+                granted_count = granted_count.saturating_add(1);
+            }
         }
 
         tx.commit()
@@ -3154,7 +3344,10 @@ impl PgMirrorStore {
         let mut tx = self.begin_tx().await?;
         Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
 
-        let max_uses_i32 = i32::try_from(max_uses).unwrap_or(i32::MAX);
+        // STAB-06: app validates 1..=10000; PG INT + CHECK match (no silent i32::MAX clamp).
+        let max_uses_i32 = i32::try_from(max_uses).map_err(|_| {
+            CloudError::BadRequest("max_uses 超出 PostgreSQL INT 可表示范围".to_string())
+        })?;
         sqlx::query(
             "INSERT INTO template_invite_codes (code_hash, template_id, max_uses, used_count, expires_at, created_at)
              VALUES ($1, $2, $3, 0, $4::timestamptz, $5::timestamptz)",
@@ -3166,12 +3359,42 @@ impl PgMirrorStore {
         .bind(now_str)
         .execute(&mut *tx)
         .await
-        .map_err(|e| map_pg_err("创建模板邀请兑换码失败", e))?;
+        .map_err(|e| {
+            // PUB-04: unique code_hash → 409 Conflict (not 500).
+            map_pg_unique_or_internal(
+                "创建模板邀请兑换码失败",
+                "兑换码冲突，请更换后重试",
+                e,
+            )
+        })?;
 
         tx.commit()
             .await
             .map_err(|e| map_pg_err("提交创建邀请码事务失败", e))?;
         Ok(())
+    }
+
+    pub async fn deactivate_invite_code(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+        code_hash: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+        let res = sqlx::query(
+            "UPDATE template_invite_codes SET disabled_at = COALESCE(disabled_at, NOW())
+             WHERE template_id = $1 AND code_hash = $2",
+        )
+        .bind(tpl_id)
+        .bind(code_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("停用模板兑换码失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::NotFound("兑换码无效".to_string()));
+        }
+        tx.commit().await.map_err(|e| map_pg_err("提交停用邀请码事务失败", e))
     }
 
     pub async fn redeem_invite_code(
@@ -3189,7 +3412,7 @@ impl PgMirrorStore {
         let row = sqlx::query(
             "SELECT template_id, max_uses::BIGINT, used_count::BIGINT,
                     (expires_at IS NOT NULL AND expires_at < NOW())
-             FROM template_invite_codes WHERE code_hash = $1 FOR UPDATE",
+             FROM template_invite_codes WHERE code_hash = $1 AND disabled_at IS NULL FOR UPDATE",
         )
         .bind(code_hash)
         .fetch_optional(&mut *tx)
@@ -3206,6 +3429,23 @@ impl PgMirrorStore {
 
         if expired {
             return Err(CloudError::BadRequest("兑换码已过期".to_string()));
+        }
+
+        // H05 thin visibility guard: delisted/suspended templates refuse redeem (reuse status).
+        let tpl_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM templates WHERE id = $1")
+                .bind(&tpl_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("查询兑换码关联模板状态失败", e))?;
+        match tpl_status.as_deref() {
+            Some("active") => {}
+            Some(_) => {
+                return Err(CloudError::ForbiddenQuota(
+                    "该模板已被下架或处于不可兑换状态".to_string(),
+                ));
+            }
+            None => return Err(CloudError::NotFound("兑换码无效".to_string())),
         }
 
         // K02: Idempotent redemption — return already_granted=true without incrementing used_count
@@ -3296,7 +3536,46 @@ impl PgMirrorStore {
     }
 
     pub async fn grant_webhook(&self, tpl_id: &str, target: &str) -> Result<String, CloudError> {
+        // Compat wrapper: nonce-less path retained for internal callers; PUB-09-TX uses
+        // `grant_webhook_with_nonce` so failure never burns a webhook nonce.
+        self.grant_webhook_with_nonce("", tpl_id, target, 0, 0).await
+    }
+
+    /// PUB-09-TX: record webhook nonce and grant in the same transaction.
+    /// Empty `nonce` skips nonce insert (compat for nonce-less internal callers).
+    pub async fn grant_webhook_with_nonce(
+        &self,
+        nonce: &str,
+        tpl_id: &str,
+        target: &str,
+        now_unix: i64,
+        nonce_expires_at: i64,
+    ) -> Result<String, CloudError> {
         let mut tx = self.begin_tx().await?;
+        if !nonce.is_empty() {
+            sqlx::query("DELETE FROM grant_webhook_nonces WHERE expires_at <= $1")
+                .bind(now_unix)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("清理过期 Grant Webhook Nonce 失败", e))?;
+            let res = sqlx::query(
+                "INSERT INTO grant_webhook_nonces (nonce, template_id, expires_at, created_at)
+                 VALUES ($1, $2, $3, NOW())
+                 ON CONFLICT (nonce) DO NOTHING",
+            )
+            .bind(nonce)
+            .bind(tpl_id)
+            .bind(nonce_expires_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("记录 Grant Webhook Nonce 失败", e))?;
+            if res.rows_affected() == 0 {
+                return Err(CloudError::Conflict(
+                    "Webhook Nonce 已被使用（检测到重放请求）".to_string(),
+                ));
+            }
+        }
+
         let tpl_exists: Option<String> = sqlx::query_scalar(
             "SELECT id FROM templates WHERE id = $1 AND status != 'deleted'",
         )
@@ -3345,13 +3624,92 @@ impl PgMirrorStore {
         Ok(uid)
     }
 
+    /// PUB-09-CDN: persist a one-time CDN download nonce issued at acquire time.
+    pub async fn issue_cdn_download_nonce(
+        &self,
+        nonce: &str,
+        tpl_id: &str,
+        version: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<(), CloudError> {
+        sqlx::query(
+            "INSERT INTO cdn_download_nonces (nonce, template_id, version, user_id, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, NOW())",
+        )
+        .bind(nonce)
+        .bind(tpl_id)
+        .bind(version)
+        .bind(user_id)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("记录 CDN 下载 Nonce 失败", e))?;
+        Ok(())
+    }
+
+    /// PUB-09-CDN: consume a one-time CDN nonce (must be unconsumed and unexpired).
+    pub async fn consume_cdn_download_nonce(
+        &self,
+        nonce: &str,
+        tpl_id: &str,
+        version: &str,
+        user_id: &str,
+        now_unix: i64,
+    ) -> Result<(), CloudError> {
+        let res = sqlx::query(
+            "UPDATE cdn_download_nonces
+             SET consumed_at = NOW()
+             WHERE nonce = $1
+               AND template_id = $2
+               AND version = $3
+               AND user_id = $4
+               AND expires_at > $5
+               AND consumed_at IS NULL",
+        )
+        .bind(nonce)
+        .bind(tpl_id)
+        .bind(version)
+        .bind(user_id)
+        .bind(now_unix)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("消费 CDN 下载 Nonce 失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CloudError::Unauthorized(
+                "CDN 下载 Nonce 无效、已使用或已过期".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// PUB-09-CDN: invalidate outstanding (unconsumed) CDN URLs for a revoked grant.
+    pub async fn invalidate_cdn_nonces_for_grant(
+        &self,
+        tpl_id: &str,
+        user_id: &str,
+    ) -> Result<u64, CloudError> {
+        let res = sqlx::query(
+            "DELETE FROM cdn_download_nonces
+             WHERE template_id = $1 AND user_id = $2 AND consumed_at IS NULL",
+        )
+        .bind(tpl_id)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("撤销后清理 CDN Nonce 失败", e))?;
+        Ok(res.rows_affected())
+    }
+
+    /// Returns `(owner_id, visibility, version, pkg_sha, file_path, is_official, primary_category, category)`.
     pub async fn acquire_template(
         &self,
         tpl_id: &str,
         user_id: Option<&str>,
-    ) -> Result<(String, String, String), CloudError> {
+    ) -> Result<(String, String, String, String, String, bool, String, String), CloudError> {
         let row = sqlx::query(
-            "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path
+            "SELECT owner_user_id, visibility, latest_version, status, package_sha256, file_path,
+                    is_official, primary_category, category
              FROM templates WHERE id = $1",
         )
         .bind(tpl_id)
@@ -3368,6 +3726,14 @@ impl PgMirrorStore {
         let status = r.try_get::<String, _>(3).map_err(map_row_err)?;
         let pkg_sha = r.try_get::<String, _>(4).map_err(map_row_err)?;
         let file_path = r.try_get::<String, _>(5).map_err(map_row_err)?;
+        let is_official = r.try_get::<bool, _>(6).map_err(map_row_err)?;
+        let raw_primary = r.try_get::<String, _>(7).map_err(map_row_err)?;
+        let category = r.try_get::<String, _>(8).map_err(map_row_err)?;
+        let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+            wpmmcc_protocol::infer_primary_category(&category).to_string()
+        } else {
+            raw_primary
+        };
 
         if status != "active" {
             return Err(CloudError::ForbiddenQuota(
@@ -3401,16 +3767,27 @@ impl PgMirrorStore {
             }
         }
 
-        Ok((version, pkg_sha, file_path))
+        Ok((
+            owner_id,
+            visibility,
+            version,
+            pkg_sha,
+            file_path,
+            is_official,
+            primary_category,
+            category,
+        ))
     }
 
+    /// Returns `(status, file_path, pkg_sha, is_official, owner_id, visibility)`.
     pub async fn get_template_download_info(
         &self,
         tpl_id: &str,
         version: &str,
-    ) -> Result<(String, String, String), CloudError> {
+    ) -> Result<(String, String, String, bool, String, String), CloudError> {
         let versioned = sqlx::query(
-            "SELECT t.status, tv.file_path, tv.package_sha256
+            "SELECT t.status, tv.file_path, tv.package_sha256, t.is_official,
+                    t.owner_user_id, t.visibility
              FROM template_versions tv
              JOIN templates t ON t.id = tv.template_id
              WHERE tv.template_id = $1 AND tv.version = $2",
@@ -3424,7 +3801,8 @@ impl PgMirrorStore {
         let row = match versioned {
             Some(r) => Some(r),
             None => sqlx::query(
-                "SELECT status, file_path, package_sha256 FROM templates WHERE id = $1 AND latest_version = $2",
+                "SELECT status, file_path, package_sha256, is_official, owner_user_id, visibility
+                 FROM templates WHERE id = $1 AND latest_version = $2",
             )
             .bind(tpl_id)
             .bind(version)
@@ -3440,6 +3818,9 @@ impl PgMirrorStore {
             r.try_get::<String, _>(0).map_err(map_row_err)?,
             r.try_get::<String, _>(1).map_err(map_row_err)?,
             r.try_get::<String, _>(2).map_err(map_row_err)?,
+            r.try_get::<bool, _>(3).map_err(map_row_err)?,
+            r.try_get::<String, _>(4).map_err(map_row_err)?,
+            r.try_get::<String, _>(5).map_err(map_row_err)?,
         ))
     }
 
@@ -3462,6 +3843,194 @@ impl PgMirrorStore {
             return Err(CloudError::Unauthorized("仅模板发布者可执行授权操作".to_string()));
         }
         Ok(())
+    }
+
+    /// H05 / PUB-03: author delist via `status='suspended'`, remembering prior status/review.
+    pub async fn author_delist_template(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+    ) -> Result<String, CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+        let row = sqlx::query(
+            "SELECT status, review_status FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询模板状态失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        let cur = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let review_status = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        if cur != "suspended" {
+            sqlx::query(
+                "UPDATE templates
+                 SET status = 'suspended',
+                     review_status = 'suspended',
+                     author_delist_prior_status = $2,
+                     author_delist_prior_review_status = $3
+                 WHERE id = $1 AND status != 'deleted'",
+            )
+            .bind(tpl_id)
+            .bind(&cur)
+            .bind(&review_status)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| map_pg_err("作者下架模板失败", e))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交作者下架事务失败", e))?;
+        Ok("suspended".to_string())
+    }
+
+    /// H05 / PUB-03: author re-list — restore pre-delist status/review (never auto-approves).
+    pub async fn author_relist_template(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+    ) -> Result<(String, String), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+        let row = sqlx::query(
+            "SELECT status, review_status,
+                    author_delist_prior_status, author_delist_prior_review_status
+             FROM templates WHERE id = $1 AND status != 'deleted' FOR UPDATE",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("查询模板状态失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("模板不存在".to_string()));
+        };
+        let cur = r.try_get::<String, _>(0).map_err(map_row_err)?;
+        let review_status = r.try_get::<String, _>(1).map_err(map_row_err)?;
+        let prior_status: Option<String> = r.try_get(2).map_err(map_row_err)?;
+        let prior_review: Option<String> = r.try_get(3).map_err(map_row_err)?;
+        Self::refuse_author_relist_if_admin_hold_tx(&mut tx, tpl_id, &review_status).await?;
+        if cur != "suspended" {
+            if matches!(cur.as_str(), "active" | "pending_review") {
+                tx.commit()
+                    .await
+                    .map_err(|e| map_pg_err("提交作者复架事务失败", e))?;
+                return Ok((cur, review_status));
+            }
+            return Err(CloudError::BadRequest(format!(
+                "当前状态 `{cur}` 不可作者复架"
+            )));
+        }
+        let (restore_status, restore_review) = crate::templates::author_relist_restore_targets(
+            prior_status.as_deref(),
+            prior_review.as_deref(),
+        );
+        sqlx::query(
+            "UPDATE templates
+             SET status = $2,
+                 review_status = $3,
+                 author_delist_prior_status = NULL,
+                 author_delist_prior_review_status = NULL
+             WHERE id = $1 AND status = 'suspended'",
+        )
+        .bind(tpl_id)
+        .bind(&restore_status)
+        .bind(&restore_review)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("作者复架模板失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交作者复架事务失败", e))?;
+        Ok((restore_status, restore_review))
+    }
+
+    async fn refuse_author_relist_if_admin_hold_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        tpl_id: &str,
+        review_status: &str,
+    ) -> Result<(), CloudError> {
+        if review_status == "rejected" {
+            return Err(CloudError::Forbidden(
+                "模板已被平台审核拒绝，作者无法自行复架，请联系管理员".to_string(),
+            ));
+        }
+        let last_admin: Option<String> = sqlx::query_scalar(
+            "SELECT action FROM admin_audit_logs
+             WHERE target_id = $1
+               AND action IN (
+                 'template.suspend',
+                 'template.review.suspend',
+                 'template.review.reject',
+                 'template.review.approve',
+                 'admin.template.unsuspend'
+               )
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )
+        .bind(tpl_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| map_pg_err("查询管理员下架审计失败", e))?;
+        if let Some(action) = last_admin
+            && action != "admin.template.unsuspend"
+            && action != "template.review.approve"
+        {
+            return Err(CloudError::Forbidden(
+                "模板已被平台管理员下架封禁，作者无法自行复架，请联系管理员申诉解封"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// H05 / PUB-03: author revoke — set existing `template_grants.revoked_at`.
+    pub async fn author_revoke_template_grant(
+        &self,
+        tpl_id: &str,
+        owner_id: &str,
+        grantee_token: &str,
+    ) -> Result<(String, String), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        Self::ensure_template_owner_tx(&mut tx, tpl_id, owner_id).await?;
+
+        let grantee_uid: Option<String> = if grantee_token.contains('@') {
+            sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+                .bind(grantee_token.to_ascii_lowercase())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("按邮箱查找被授权用户失败", e))?
+        } else {
+            sqlx::query_scalar("SELECT id FROM users WHERE id = $1")
+                .bind(grantee_token)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| map_pg_err("按 ID 查找被授权用户失败", e))?
+        };
+        let Some(grantee_uid) = grantee_uid else {
+            return Err(CloudError::NotFound("目标用户不存在".to_string()));
+        };
+
+        let revoked_at: Option<String> = sqlx::query_scalar(
+            "UPDATE template_grants SET revoked_at = NOW()
+             WHERE template_id = $1 AND grantee_user_id = $2 AND revoked_at IS NULL
+             RETURNING to_char(revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
+        )
+        .bind(tpl_id)
+        .bind(&grantee_uid)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("撤销模板授权失败", e))?;
+        let Some(revoked_at) = revoked_at else {
+            return Err(CloudError::NotFound("未找到有效授权记录".to_string()));
+        };
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交撤销授权事务失败", e))?;
+        Ok((grantee_uid, revoked_at))
     }
 
     // =========================================================================
@@ -3537,7 +4106,7 @@ impl PgMirrorStore {
         let rows = sqlx::query(
             "SELECT sp.id, sp.owner_user_id, sp.name,
                     to_char(sp.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    spm.role, sp.key_epoch::BIGINT
+                    spm.role, sp.key_epoch::BIGINT, sp.org_id
              FROM shared_projects sp
              JOIN shared_project_members spm ON spm.shared_project_id = sp.id
              WHERE spm.user_id = $1
@@ -3556,7 +4125,8 @@ impl PgMirrorStore {
                 "name": r.try_get::<String, _>(2).map_err(map_row_err)?,
                 "created_at": r.try_get::<String, _>(3).map_err(map_row_err)?,
                 "my_role": r.try_get::<String, _>(4).map_err(map_row_err)?,
-                "key_epoch": r.try_get::<i64, _>(5).map_err(map_row_err)?
+                "key_epoch": r.try_get::<i64, _>(5).map_err(map_row_err)?,
+                "org_id": r.try_get::<Option<String>, _>(6).map_err(map_row_err)?
             }));
         }
         Ok(projects)
@@ -4600,7 +5170,8 @@ impl PgMirrorStore {
         .await
         .map_err(|e| map_pg_err("统计会员授权批次失败", e))?;
         if has_grants > 0 {
-            Self::recompute_membership_from_grants_tx(&mut tx, user_id, now).await?;
+            let membership_time = membership_now(&mut *tx).await?;
+            Self::recompute_membership_from_grants_tx(&mut tx, user_id, membership_time).await?;
         }
         if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
             return Err(CloudError::ForbiddenQuota(
@@ -5046,7 +5617,7 @@ impl PgMirrorStore {
                         t.latest_version, t.status, t.review_status, t.security_scan_json,
                         t.rejection_reason, t.package_sha256, t.description,
                         to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                        t.is_official, t.category, t.tags_json
+                        t.is_official, t.primary_category, t.category, t.tags_json
                  FROM templates t
                  JOIN users u ON u.id = t.owner_user_id
                  WHERE t.status = $1 OR t.review_status = $1
@@ -5062,7 +5633,7 @@ impl PgMirrorStore {
                         t.latest_version, t.status, t.review_status, t.security_scan_json,
                         t.rejection_reason, t.package_sha256, t.description,
                         to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                        t.is_official, t.category, t.tags_json
+                        t.is_official, t.primary_category, t.category, t.tags_json
                  FROM templates t
                  JOIN users u ON u.id = t.owner_user_id
                  ORDER BY t.created_at DESC",
@@ -5124,7 +5695,7 @@ impl PgMirrorStore {
                     t.latest_version, t.status, t.review_status, t.security_scan_json,
                     t.rejection_reason, t.package_sha256, t.description,
                     to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    t.is_official, t.category, t.tags_json
+                    t.is_official, t.primary_category, t.category, t.tags_json
              FROM templates t
              JOIN users u ON u.id = t.owner_user_id
              WHERE t.id = $1",
@@ -5264,8 +5835,6 @@ impl PgMirrorStore {
         reason: &str,
         actor: &str,
     ) -> Result<String, CloudError> {
-        let now = Utc::now();
-        let now_str = now.to_rfc3339();
         let mut tx = self.begin_tx().await?;
         Self::lock_user_ledger_tx(&mut tx, user_id).await?;
 
@@ -5278,6 +5847,7 @@ impl PgMirrorStore {
             return Err(CloudError::NotFound("用户不存在".to_string()));
         }
 
+        let now = membership_now(&mut *tx).await?;
         Self::ensure_legacy_membership_backfilled_tx(&mut tx, user_id, now).await?;
         let days_i32 = i32::try_from(days)
             .map_err(|_| CloudError::BadRequest("赠送会员天数超出允许范围".to_string()))?;
@@ -5290,7 +5860,7 @@ impl PgMirrorStore {
         .bind(user_id)
         .bind(days_i32)
         .bind(ONE_TB_BYTES)
-        .bind(&now_str)
+        .bind(now.to_rfc3339())
         .execute(&mut *tx)
         .await
         .map_err(|e| map_pg_err("写入管理员人工补偿会员授权批次失败", e))?;
@@ -6459,6 +7029,769 @@ impl PgMirrorStore {
             .await
             .map_err(|e| map_pg_err("开启 PostgreSQL 事务失败", e))
     }
+
+    // =========================================================================
+    // Organizations (seat-gated; $0 org container)
+    // =========================================================================
+
+    pub async fn create_organization(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        slug: &str,
+        name: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "创建或加入组织需要有效付费席位（$15/年/人）".to_string(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO organizations (id, slug, name, owner_user_id, created_at)
+             VALUES ($1, $2, $3, $4, $5::timestamptz)",
+        )
+        .bind(org_id)
+        .bind(slug)
+        .bind(name)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_unique_or_internal("创建组织失败", "组织 slug 已存在", e))?;
+        sqlx::query(
+            "INSERT INTO org_members (org_id, user_id, role, joined_at)
+             VALUES ($1, $2, 'owner', $3::timestamptz)",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入组织所有者失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交创建组织事务失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_organizations(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<crate::orgs::OrgItem>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT o.id, o.slug, o.name, o.owner_user_id, om.role,
+                    to_char(o.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    (SELECT COUNT(*)::BIGINT FROM org_members m WHERE m.org_id = o.id)
+             FROM organizations o
+             JOIN org_members om ON om.org_id = o.id
+             WHERE om.user_id = $1
+             ORDER BY o.created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织列表失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(crate::orgs::OrgItem {
+                org_id: r.try_get(0).map_err(map_row_err)?,
+                slug: r.try_get(1).map_err(map_row_err)?,
+                name: r.try_get(2).map_err(map_row_err)?,
+                owner_user_id: r.try_get(3).map_err(map_row_err)?,
+                my_role: r.try_get(4).map_err(map_row_err)?,
+                created_at: r.try_get(5).map_err(map_row_err)?,
+                member_count: r.try_get(6).map_err(map_row_err)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_org_members(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let rows = sqlx::query(
+            "SELECT om.user_id, u.email, om.role,
+                    to_char(om.joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_members om
+             JOIN users u ON u.id = om.user_id
+             WHERE om.org_id = $1 AND u.status = 'active'
+             ORDER BY CASE om.role
+               WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
+               u.email ASC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织成员失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "user_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "email": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "role": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "joined_at": r.try_get::<String, _>(3).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn ensure_org_member(&self, user_id: &str, org_id: &str) -> Result<String, CloudError> {
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验组织成员失败", e))?;
+        role.ok_or_else(|| CloudError::ForbiddenQuota("您不是该组织成员".to_string()))
+    }
+
+    async fn ensure_org_admin(&self, user_id: &str, org_id: &str) -> Result<String, CloudError> {
+        let role = self.ensure_org_member(user_id, org_id).await?;
+        if !matches!(role.as_str(), "owner" | "admin") {
+            return Err(CloudError::ForbiddenQuota(
+                "需要组织 owner 或 admin 权限".to_string(),
+            ));
+        }
+        Ok(role)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_org_invitation(
+        &self,
+        inviter_user_id: &str,
+        org_id: &str,
+        target: &str,
+        role: &str,
+        inv_id: &str,
+        token_hash: &str,
+        expires_at: &str,
+        created_at: &str,
+    ) -> Result<OrgInviteCreateResult, CloudError> {
+        if !self.is_active_paid_member(inviter_user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "创建或加入组织需要有效付费席位（$15/年/人）".to_string(),
+            ));
+        }
+        self.ensure_org_admin(inviter_user_id, org_id).await?;
+        let soft = "若该邮箱已注册并持有有效席位，将收到组织邀请".to_string();
+        let row = sqlx::query(
+            "SELECT id, email, status FROM users WHERE id = $1 OR lower(email) = lower($1)",
+        )
+        .bind(target)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查找邀请对象失败", e))?;
+        let Some(r) = row else {
+            return Ok(OrgInviteCreateResult {
+                created: false,
+                message: soft,
+            });
+        };
+        let invitee_id: String = r.try_get(0).map_err(map_row_err)?;
+        let invitee_email: String = r.try_get(1).map_err(map_row_err)?;
+        let status: String = r.try_get(2).map_err(map_row_err)?;
+        if status != "active" || !self.is_active_paid_member(&invitee_id).await? {
+            return Ok(OrgInviteCreateResult {
+                created: false,
+                message: soft,
+            });
+        }
+        let already: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(&invitee_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("检查组织成员失败", e))?;
+        if already.is_some() {
+            return Err(CloudError::BadRequest("对方已是组织成员".to_string()));
+        }
+        sqlx::query(
+            "INSERT INTO org_invitations
+             (id, org_id, inviter_user_id, invitee_user_id, invitee_email, role, token_hash, status, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8::timestamptz, $9::timestamptz)",
+        )
+        .bind(inv_id)
+        .bind(org_id)
+        .bind(inviter_user_id)
+        .bind(&invitee_id)
+        .bind(&invitee_email)
+        .bind(role)
+        .bind(token_hash)
+        .bind(expires_at)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("写入组织邀请失败", e))?;
+        Ok(OrgInviteCreateResult {
+            created: true,
+            message: format!("已向 {invitee_email} 发送邀请"),
+        })
+    }
+
+    pub async fn list_my_org_invitations(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        let rows = sqlx::query(
+            "SELECT i.id, i.org_id, o.name, i.inviter_user_id, u.email, i.role, i.status,
+                    to_char(i.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
+                    to_char(i.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_invitations i
+             JOIN organizations o ON o.id = i.org_id
+             JOIN users u ON u.id = i.inviter_user_id
+             WHERE i.invitee_user_id = $1 AND i.status = 'pending' AND i.expires_at > NOW()
+             ORDER BY i.created_at DESC",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织邀请失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "invitation_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "org_id": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "org_name": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "inviter_user_id": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "inviter_email": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "role": r.try_get::<String, _>(5).map_err(map_row_err)?,
+                "status": r.try_get::<String, _>(6).map_err(map_row_err)?,
+                "expires_at": r.try_get::<String, _>(7).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(8).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn accept_org_invitation(
+        &self,
+        user_id: &str,
+        invitation_id: Option<&str>,
+        invite_token: Option<&str>,
+        now_str: &str,
+    ) -> Result<OrgAcceptResult, CloudError> {
+        if !self.is_active_paid_member(user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "创建或加入组织需要有效付费席位（$15/年/人）".to_string(),
+            ));
+        }
+        let row = if let Some(token) = invite_token {
+            let th = crate::storage::sha256_hex(token.as_bytes());
+            sqlx::query(
+                "SELECT id, org_id, invitee_user_id, role FROM org_invitations
+                 WHERE token_hash = $1 AND status = 'pending' AND expires_at > NOW()",
+            )
+            .bind(th)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按 token 查找组织邀请失败", e))?
+        } else if let Some(id) = invitation_id {
+            sqlx::query(
+                "SELECT id, org_id, invitee_user_id, role FROM org_invitations
+                 WHERE id = $1 AND status = 'pending' AND expires_at > NOW()",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("按 id 查找组织邀请失败", e))?
+        } else {
+            return Err(CloudError::BadRequest(
+                "需要 invitation_id 或 invite_token".to_string(),
+            ));
+        };
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("邀请不存在或已失效".to_string()));
+        };
+        let inv_id: String = r.try_get(0).map_err(map_row_err)?;
+        let org_id: String = r.try_get(1).map_err(map_row_err)?;
+        let invitee: String = r.try_get(2).map_err(map_row_err)?;
+        let role: String = r.try_get(3).map_err(map_row_err)?;
+        if invitee != user_id {
+            return Err(CloudError::ForbiddenQuota(
+                "只能接受发给自己的邀请".to_string(),
+            ));
+        }
+        let mut tx = self.begin_tx().await?;
+        sqlx::query(
+            "UPDATE org_invitations SET status = 'accepted', responded_at = $1::timestamptz WHERE id = $2",
+        )
+        .bind(now_str)
+        .bind(&inv_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("接受组织邀请失败", e))?;
+        sqlx::query(
+            "INSERT INTO org_members (org_id, user_id, role, joined_at)
+             VALUES ($1, $2, $3, $4::timestamptz)
+             ON CONFLICT (org_id, user_id) DO NOTHING",
+        )
+        .bind(&org_id)
+        .bind(user_id)
+        .bind(&role)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("加入组织失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交接受组织邀请失败", e))?;
+        Ok(OrgAcceptResult {
+            invitation_id: inv_id,
+            org_id,
+            role,
+        })
+    }
+
+    pub async fn decline_org_invitation(
+        &self,
+        user_id: &str,
+        invitation_id: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let invitee: Option<String> = sqlx::query_scalar(
+            "SELECT invitee_user_id FROM org_invitations WHERE id = $1 AND status = 'pending'",
+        )
+        .bind(invitation_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查找组织邀请失败", e))?;
+        let Some(invitee) = invitee else {
+            return Err(CloudError::NotFound("邀请不存在或已处理".to_string()));
+        };
+        if invitee != user_id {
+            return Err(CloudError::ForbiddenQuota(
+                "只能拒绝发给自己的邀请".to_string(),
+            ));
+        }
+        sqlx::query(
+            "UPDATE org_invitations SET status = 'declined', responded_at = $1::timestamptz WHERE id = $2",
+        )
+        .bind(now_str)
+        .bind(invitation_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("拒绝组织邀请失败", e))?;
+        Ok(())
+    }
+
+    pub async fn leave_organization(&self, user_id: &str, org_id: &str) -> Result<(), CloudError> {
+        let role = self.ensure_org_member(user_id, org_id).await?;
+        if role == "owner" {
+            return Err(CloudError::BadRequest(
+                "owner 不能直接离开，请先转让组织所有权".to_string(),
+            ));
+        }
+        sqlx::query("DELETE FROM org_members WHERE org_id = $1 AND user_id = $2")
+            .bind(org_id)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_pg_err("离开组织失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_org_skills(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let rows = sqlx::query(
+            "SELECT id, slug, name, description, version, package_sha256, signature_b64, publisher_user_id,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_skills WHERE org_id = $1 AND status = 'active'
+             ORDER BY created_at DESC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织 Skill 失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "skill_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "slug": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "description": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "version": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "package_sha256": r.try_get::<String, _>(5).map_err(map_row_err)?,
+                "signature_b64": r.try_get::<String, _>(6).map_err(map_row_err)?,
+                "publisher_user_id": r.try_get::<String, _>(7).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(8).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_org_skill(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        skill_id: &str,
+        slug: &str,
+        name: &str,
+        description: &str,
+        version: &str,
+        sha: &str,
+        signature_b64: &str,
+        rel_path: &str,
+        now_str: &str,
+        raw: &[u8],
+    ) -> Result<(), CloudError> {
+        self.ensure_org_admin(user_id, org_id).await?;
+        // Persist bytes beside DB metadata via local path convention; object store can wrap later.
+        let abs = std::env::temp_dir()
+            .join("wpmmcc-org-skills")
+            .join(org_id)
+            .join(format!("{skill_id}.skillpkg"));
+        if let Some(parent) = abs.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&abs, raw)?;
+        let path = abs.to_string_lossy().to_string();
+        let _ = rel_path;
+        sqlx::query(
+            "INSERT INTO org_skills
+             (id, org_id, slug, name, description, version, package_sha256, signature_b64, file_path, publisher_user_id, status, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11::timestamptz)",
+        )
+        .bind(skill_id)
+        .bind(org_id)
+        .bind(slug)
+        .bind(name)
+        .bind(description)
+        .bind(version)
+        .bind(sha)
+        .bind(signature_b64)
+        .bind(path)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("发布组织 Skill 失败", e))?;
+        Ok(())
+    }
+
+    pub async fn download_org_skill(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        skill_id: &str,
+    ) -> Result<(Vec<u8>, String), CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let row = sqlx::query(
+            "SELECT file_path, package_sha256 FROM org_skills
+             WHERE id = $1 AND org_id = $2 AND status = 'active'",
+        )
+        .bind(skill_id)
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织 Skill 失败", e))?;
+        let Some(r) = row else {
+            return Err(CloudError::NotFound("组织 Skill 不存在".to_string()));
+        };
+        let path: String = r.try_get(0).map_err(map_row_err)?;
+        let sha: String = r.try_get(1).map_err(map_row_err)?;
+        let bytes = std::fs::read(&path)
+            .map_err(|e| CloudError::Internal(format!("读取 Skill 包失败: {e}")))?;
+        Ok((bytes, sha))
+    }
+
+    pub async fn list_org_env_bindings(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let rows = sqlx::query(
+            "SELECT id, name, env_type, connection_hint, keyring_key_names_json, created_by,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_env_bindings WHERE org_id = $1 ORDER BY name ASC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织环境绑定失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let keys_json: String = r.try_get(4).map_err(map_row_err)?;
+            let keys: serde_json::Value =
+                serde_json::from_str(&keys_json).unwrap_or_else(|_| serde_json::json!([]));
+            out.push(serde_json::json!({
+                "binding_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "env_type": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "connection_hint": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "keyring_key_names": keys,
+                "created_by": r.try_get::<String, _>(5).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(6).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_org_env_binding(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        id: &str,
+        name: &str,
+        env_type: &str,
+        connection_hint: &str,
+        keys_json: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        self.ensure_org_admin(user_id, org_id).await?;
+        sqlx::query(
+            "INSERT INTO org_env_bindings
+             (id, org_id, name, env_type, connection_hint, keyring_key_names_json, created_by, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)",
+        )
+        .bind(id)
+        .bind(org_id)
+        .bind(name)
+        .bind(env_type)
+        .bind(connection_hint)
+        .bind(keys_json)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建组织环境绑定失败", e))?;
+        Ok(())
+    }
+
+    pub async fn list_org_remote_targets(
+        &self,
+        user_id: &str,
+        org_id: &str,
+    ) -> Result<Vec<serde_json::Value>, CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let rows = sqlx::query(
+            "SELECT id, name, host_hint, broker_endpoint, notes, created_by,
+                    to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')
+             FROM org_remote_targets WHERE org_id = $1 ORDER BY name ASC",
+        )
+        .bind(org_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("查询组织 Staging 目标失败", e))?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push(serde_json::json!({
+                "target_id": r.try_get::<String, _>(0).map_err(map_row_err)?,
+                "name": r.try_get::<String, _>(1).map_err(map_row_err)?,
+                "host_hint": r.try_get::<String, _>(2).map_err(map_row_err)?,
+                "broker_endpoint": r.try_get::<String, _>(3).map_err(map_row_err)?,
+                "notes": r.try_get::<String, _>(4).map_err(map_row_err)?,
+                "created_by": r.try_get::<String, _>(5).map_err(map_row_err)?,
+                "created_at": r.try_get::<String, _>(6).map_err(map_row_err)?
+            }));
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_org_remote_target(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        id: &str,
+        name: &str,
+        host_hint: &str,
+        broker_endpoint: &str,
+        notes: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        self.ensure_org_admin(user_id, org_id).await?;
+        sqlx::query(
+            "INSERT INTO org_remote_targets
+             (id, org_id, name, host_hint, broker_endpoint, notes, created_by, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)",
+        )
+        .bind(id)
+        .bind(org_id)
+        .bind(name)
+        .bind(host_hint)
+        .bind(broker_endpoint)
+        .bind(notes)
+        .bind(user_id)
+        .bind(now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建组织 Staging 目标失败", e))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_org_p2p_expose(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        shared_project_id: &str,
+        service_name: &str,
+        id: &str,
+        expires_at: &str,
+        created_at: &str,
+    ) -> Result<(), CloudError> {
+        self.ensure_org_member(user_id, org_id).await?;
+        let belongs: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM shared_projects WHERE id = $1 AND org_id = $2",
+        )
+        .bind(shared_project_id)
+        .bind(org_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验共享项目归属失败", e))?;
+        if belongs.is_none() {
+            return Err(CloudError::BadRequest(
+                "共享项目不属于该组织".to_string(),
+            ));
+        }
+        let is_member: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM shared_project_members WHERE shared_project_id = $1 AND user_id = $2",
+        )
+        .bind(shared_project_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("校验共享项目成员失败", e))?;
+        if is_member.is_none() {
+            return Err(CloudError::ForbiddenQuota(
+                "须为共享项目成员才能暴露服务".to_string(),
+            ));
+        }
+        sqlx::query(
+            "INSERT INTO org_p2p_expose_tickets
+             (id, org_id, shared_project_id, service_name, created_by, expires_at, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6::timestamptz, $7::timestamptz)",
+        )
+        .bind(id)
+        .bind(org_id)
+        .bind(shared_project_id)
+        .bind(service_name)
+        .bind(user_id)
+        .bind(expires_at)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("创建 P2P 暴露票据失败", e))?;
+        Ok(())
+    }
+
+    pub async fn revoke_org_p2p_expose(
+        &self,
+        user_id: &str,
+        org_id: &str,
+        ticket_id: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        self.ensure_org_admin(user_id, org_id).await?;
+        let n = sqlx::query(
+            "UPDATE org_p2p_expose_tickets SET revoked_at = $1::timestamptz
+             WHERE id = $2 AND org_id = $3 AND revoked_at IS NULL",
+        )
+        .bind(now_str)
+        .bind(ticket_id)
+        .bind(org_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| map_pg_err("撤销 P2P 暴露票据失败", e))?;
+        if n.rows_affected() == 0 {
+            return Err(CloudError::NotFound("暴露票据不存在或已撤销".to_string()));
+        }
+        Ok(())
+    }
+
+    pub async fn create_shared_project_in_org(
+        &self,
+        user_id: &str,
+        proj_id: &str,
+        name: &str,
+        org_id: &str,
+        now_str: &str,
+    ) -> Result<(), CloudError> {
+        let mut tx = self.begin_tx().await?;
+        if !Self::is_active_paid_member_tx(&mut tx, user_id).await? {
+            return Err(CloudError::ForbiddenQuota(
+                "共享项目协同为付费席位权益".to_string(),
+            ));
+        }
+        let role: Option<String> = sqlx::query_scalar(
+            "SELECT role FROM org_members WHERE org_id = $1 AND user_id = $2",
+        )
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("校验组织成员失败", e))?;
+        if role.is_none() {
+            return Err(CloudError::ForbiddenQuota(
+                "您不是该组织成员".to_string(),
+            ));
+        }
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM shared_projects WHERE org_id = $1",
+        )
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("统计组织共享项目失败", e))?;
+        if count >= crate::db::MAX_SHARED_PROJECTS_PER_ORG {
+            return Err(CloudError::ForbiddenQuota(format!(
+                "组织共享项目已达上限 {}",
+                crate::db::MAX_SHARED_PROJECTS_PER_ORG
+            )));
+        }
+        sqlx::query(
+            "INSERT INTO shared_projects (id, owner_user_id, name, org_id, created_at)
+             VALUES ($1, $2, $3, $4, $5::timestamptz)",
+        )
+        .bind(proj_id)
+        .bind(user_id)
+        .bind(name)
+        .bind(org_id)
+        .bind(now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("创建组织共享项目失败", e))?;
+        sqlx::query(
+            "INSERT INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+             VALUES ($1, $2, 'owner', '', '[]', NULL)",
+        )
+        .bind(proj_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| map_pg_err("写入共享项目所有者失败", e))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_err("提交组织共享项目失败", e))?;
+        Ok(())
+    }
+}
+
+pub struct OrgInviteCreateResult {
+    pub created: bool,
+    pub message: String,
+}
+
+pub struct OrgAcceptResult {
+    pub invitation_id: String,
+    pub org_id: String,
+    pub role: String,
 }
 
 fn map_pg_invitation_rows(
@@ -6486,8 +7819,15 @@ fn map_pg_invitation_rows(
 fn map_pg_admin_template_row(
     r: &sqlx::postgres::PgRow,
 ) -> Result<AdminTemplateItem, CloudError> {
-    let tags_json = r.try_get::<String, _>(17).map_err(map_row_err)?;
+    let tags_json = r.try_get::<String, _>(18).map_err(map_row_err)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let category = r.try_get::<String, _>(17).map_err(map_row_err)?;
+    let raw_primary = r.try_get::<String, _>(16).map_err(map_row_err)?;
+    let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+        wpmmcc_protocol::infer_primary_category(&category).to_string()
+    } else {
+        raw_primary
+    };
     Ok(AdminTemplateItem {
         id: r.try_get::<String, _>(0).map_err(map_row_err)?,
         owner_user_id: r.try_get::<String, _>(1).map_err(map_row_err)?,
@@ -6505,9 +7845,23 @@ fn map_pg_admin_template_row(
         description: r.try_get::<String, _>(13).map_err(map_row_err)?,
         created_at: r.try_get::<String, _>(14).map_err(map_row_err)?,
         is_official: r.try_get::<bool, _>(15).map_err(map_row_err)?,
-        category: r.try_get::<String, _>(16).map_err(map_row_err)?,
+        primary_category,
+        category,
         tags,
     })
+}
+
+// Compare grant windows against the clock that timestamps PostgreSQL backfills.
+async fn membership_now<'e>(
+    executor: impl sqlx::Executor<'e, Database = Postgres>,
+) -> Result<DateTime<Utc>, CloudError> {
+    let micros: i64 =
+        sqlx::query_scalar("SELECT (EXTRACT(EPOCH FROM statement_timestamp()) * 1000000)::BIGINT")
+            .fetch_one(executor)
+            .await
+            .map_err(|e| map_pg_err("读取会员授权时钟失败", e))?;
+    DateTime::from_timestamp_micros(micros)
+        .ok_or_else(|| CloudError::Internal("会员授权时钟超出时间戳范围".to_string()))
 }
 
 fn map_pg_err(context: &str, err: sqlx::Error) -> CloudError {
@@ -6569,12 +7923,10 @@ pub fn parse_pg_migration_statements(sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Offline parity validation checking that migrations `0001` through `0013`
+/// Offline parity validation checking that the registered migrations
 /// define all core tables/columns and avoid SQLite-only `PRAGMA` statements.
 pub fn validate_pg_schema_parity() -> Result<Vec<String>, String> {
-    let combined = format!(
-        "{PG_INIT_SQL}\n{PG_MIGRATION_0002}\n{PG_MIGRATION_0003}\n{PG_MIGRATION_0004}\n{PG_MIGRATION_0005}\n{PG_MIGRATION_0006}\n{PG_MIGRATION_0007}\n{PG_MIGRATION_0008}\n{PG_MIGRATION_0009}\n{PG_MIGRATION_0010}\n{PG_MIGRATION_0011}\n{PG_MIGRATION_0012}\n{PG_MIGRATION_0013}"
-    );
+    let combined = MIGRATIONS.iter().map(|(_, sql)| *sql).collect::<Vec<_>>().join("\n");
     let upper = combined.to_ascii_uppercase();
     if upper.contains("PRAGMA ") {
         return Err("PostgreSQL 迁移文件不得包含 SQLite PRAGMA 语法".to_string());
@@ -6766,7 +8118,7 @@ mod tests {
     fn validates_postgres_migration_schema_parity_offline() {
         let tables = validate_pg_schema_parity().expect("postgres parity check should pass");
         assert_eq!(tables.len(), EXPECTED_TABLES.len());
-        assert_eq!(MIGRATIONS.len(), 13);
+        assert_eq!(MIGRATIONS.len(), 20);
         for (ver, sql) in MIGRATIONS {
             let stmts = parse_pg_migration_statements(sql);
             assert!(!stmts.is_empty(), "migration {ver} must contain statements");

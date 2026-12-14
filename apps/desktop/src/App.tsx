@@ -19,6 +19,8 @@ import {
   subscribeCloudAuthCallback,
   subscribeDeeplinkAuth,
   subscribeOwnerStatus,
+  syncMirrorPresetFromBackend,
+  syncOfficialRegistry,
   unwatchProject,
   watchProject,
   type BusEvent,
@@ -29,6 +31,8 @@ import {
   type ProfileRuntimeInfo,
   type RunningServiceSummaryDto,
   type SearchHitDto,
+  type SetupCheckReportDto,
+  type WizardTemplatePrefill,
 } from "./services/bridge";
 import OverviewTab from "./components/OverviewTab";
 import ConfirmL3Modal from "./components/ConfirmL3Modal";
@@ -45,7 +49,12 @@ import TopBar from "./shell/TopBar";
 import CommandPalette from "./shell/CommandPalette";
 import HomeView from "./views/HomeView";
 import TemplatesView from "./views/TemplatesView";
-import MachineView from "./views/MachineView";
+import SkillsView from "./views/SkillsView";
+import MachineView, { type MachineSubTab } from "./views/MachineView";
+import ContainersView from "./views/ContainersView";
+import ServersView from "./views/ServersView";
+import AgentsView from "./views/AgentsView";
+import CliView from "./views/CliView";
 import AccountView from "./views/AccountView";
 import SettingsView from "./views/SettingsView";
 import ProjectViews from "./views/ProjectViews";
@@ -53,6 +62,11 @@ import { joinOsPath } from "./utils/paths";
 
 const PURE_READ_COMMAND_IDS = new Set([
   "hw.doctor",
+  "hw.setup_check",
+  "host.profile.get",
+  "host.fit.policy.get",
+  "host.fit.evaluate",
+  "skill.catalog",
   "runtime.mirror_race",
   "adapter.scan",
   "brief.get",
@@ -73,6 +87,7 @@ const PURE_READ_COMMAND_IDS = new Set([
   "cloud.session.status",
   "cloud.invitation.list",
   "p2p.identity",
+  "p2p.env_check",
   "p2p.sync.diff",
   "runtime.catalog.list",
   "template.catalog.official",
@@ -80,6 +95,7 @@ const PURE_READ_COMMAND_IDS = new Set([
   "hw.serial.read",
   "worktree.list",
   "cloud.templates.list",
+  "cloud.template.preview",
   "cloud.shared_projects.list",
   "p2p.sync.inbox",
   "audit.log.list",
@@ -87,6 +103,9 @@ const PURE_READ_COMMAND_IDS = new Set([
   "env.services.running",
   "agent.adapter.preview",
   "schemas.export",
+  "container.capabilities.list",
+  "container.images.list",
+  "container.rules.synthesize",
 ]);
 
 export interface PendingCloudAuthConfirm {
@@ -140,7 +159,14 @@ export function handleBusEvent(
 ): void {
   const detailText = formatBusEventDetail(evt.detail);
   actions.setLastBusEvent(detailText ? `${evt.event}: ${detailText}` : evt.event);
-  if (evt.event === "hw.storage_migrated") {
+  if (
+    evt.event === "hw.storage_migrated" ||
+    evt.event === "hw.docker.assisted" ||
+    evt.event === "container.images.pruned" ||
+    evt.event === "runtime.installed" ||
+    evt.event === "registry.refreshed" ||
+    evt.event === "mirror.preset_changed"
+  ) {
     actions.refreshProfileInfo?.();
   }
   if (!shouldRefreshOnBusEvent(evt)) {
@@ -205,6 +231,7 @@ export default function App() {
   const { toggleLocale, t } = useI18n();
   const [location, setLocation] = useState<ShellLocation>({ kind: "global", view: "home" });
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardPrefill, setWizardPrefill] = useState<WizardTemplatePrefill | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [l3PendingCount, setL3PendingCount] = useState(0);
   const [projectL3PendingCount, setProjectL3PendingCount] = useState(0);
@@ -213,6 +240,10 @@ export default function App() {
   const [projectDir, setProjectDir] = useState<string>("");
   const [profileInfo, setProfileInfo] = useState<ProfileRuntimeInfo | null>(null);
   const [hwReport, setHwReport] = useState<HardwareReport_Serialize | null>(null);
+  const [setupCheck, setSetupCheck] = useState<SetupCheckReportDto | null>(null);
+  const [setupCheckLoading, setSetupCheckLoading] = useState(false);
+  const [mirrorProbing, setMirrorProbing] = useState(false);
+  const [machineTab, setMachineTab] = useState<MachineSubTab>("hardware");
   const [projects, setProjects] = useState<IndexedProjectDto[]>([]);
   const [refreshToken, setRefreshToken] = useState(0);
   const [searchQuery, setSearchQuery] = useState("");
@@ -226,6 +257,7 @@ export default function App() {
   const [runningServices, setRunningServices] = useState<RunningServiceSummaryDto[]>([]);
   const [stoppingAllServices, setStoppingAllServices] = useState(false);
   const [servicesNotice, setServicesNotice] = useState<string | null>(null);
+  const [servicesError, setServicesError] = useState<string | null>(null);
   const [pendingAuthConfirm, setPendingAuthConfirm] = useState<PendingCloudAuthConfirm | null>(null);
   const [authNonOfficialConfirmed, setAuthNonOfficialConfirmed] = useState(false);
   const [authConfirmBusy, setAuthConfirmBusy] = useState(false);
@@ -326,10 +358,68 @@ export default function App() {
     };
   }, [projectDir, refreshToken]);
 
+  const loadSetupCheck = async (probeMirrors = false) => {
+    if (probeMirrors) {
+      setMirrorProbing(true);
+    } else {
+      setSetupCheckLoading(true);
+    }
+    try {
+      const res = await dispatch(null, {
+        command: "hw_setup_check",
+        params: { probe_mirrors: probeMirrors },
+      });
+      if (res.ok && res.data && typeof res.data === "object") {
+        setSetupCheck(res.data as SetupCheckReportDto);
+      }
+    } catch {
+      // ignore transient setup check failure
+    } finally {
+      if (probeMirrors) {
+        setMirrorProbing(false);
+      } else {
+        setSetupCheckLoading(false);
+      }
+    }
+  };
+
+  const navigateSetupAction = (action: string) => {
+    if (action === "machine:docker") {
+      setMachineTab("docker");
+      setLocation({ kind: "global", view: "machine" });
+      return;
+    }
+    if (action === "machine:catalog") {
+      setMachineTab("catalog");
+      setLocation({ kind: "global", view: "machine" });
+      return;
+    }
+    if (action === "machine:runtimes") {
+      setMachineTab("runtimes");
+      setLocation({ kind: "global", view: "machine" });
+      return;
+    }
+    if (action === "agents") {
+      setLocation({ kind: "global", view: "agents" });
+      return;
+    }
+    setMachineTab("hardware");
+    setLocation({ kind: "global", view: "machine" });
+  };
+
   const refreshProfileInfo = async () => {
     try {
-      const fresh = await getProfileInfo();
-      setProfileInfo(fresh);
+      const [fresh, freshHw] = await Promise.allSettled([
+        getProfileInfo(),
+        runHardwareDoctor(),
+        loadSetupCheck(false),
+      ]);
+      if (fresh.status === "fulfilled") {
+        setProfileInfo(fresh.value);
+      }
+      if (freshHw.status === "fulfilled" && freshHw.value) {
+        setHwReport(freshHw.value);
+      }
     } catch {
       // ignore transient errors
     }
@@ -347,6 +437,9 @@ export default function App() {
     if (res.ok && res.data && typeof res.data === "object" && "services" in res.data) {
       const list = (res.data as { services: RunningServiceSummaryDto[] }).services;
       setRunningServices(Array.isArray(list) ? list : []);
+      setServicesError(res.advisory_warnings?.map((w) => w.message).join("; ") || null);
+    } else {
+      setServicesError(res.error?.message ?? t("ownerErrorBannerPrefix"));
     }
   };
 
@@ -385,6 +478,7 @@ export default function App() {
         getOwnerHandshake(),
         loadProjects(),
         loadRunningServices(),
+        loadSetupCheck(false),
       ]);
       if (pInfoRes.status === "fulfilled") {
         setProfileInfo(pInfoRes.value);
@@ -483,7 +577,23 @@ export default function App() {
       unlistenOwner = fn;
     });
 
+    void syncMirrorPresetFromBackend();
+    const bgSyncTimer = window.setTimeout(() => {
+      void syncOfficialRegistry(null, false)
+        .then((res) => {
+          if (res?.ok && res.data && typeof res.data === "object") {
+            const updated = (res.data as { updated_assets?: unknown[] }).updated_assets;
+            if (Array.isArray(updated) && updated.length > 0) {
+              void refreshProfileInfo();
+              setRefreshToken((n) => n + 1);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+
     return () => {
+      window.clearTimeout(bgSyncTimer);
       if (unlistenBus) unlistenBus();
       if (unlistenDeep) unlistenDeep();
       if (unlistenCloudCb) unlistenCloudCb();
@@ -540,17 +650,21 @@ export default function App() {
 
   const handleStopAllRunningServices = async () => {
     setStoppingAllServices(true);
+    setServicesNotice(null);
     try {
       const res = await dispatch(null, { command: "running_services_stop_all" });
       if (res.ok) {
         setDiagReport(null);
         setServicesNotice(t("runningServicesStoppedMsg"));
         setDiagMessage(t("runningServicesStoppedMsg"));
-        await loadRunningServices();
-        setRefreshToken((n) => n + 1);
-      } else {
-        setDiagMessage(res.error?.message ?? t("ownerErrorBannerPrefix"));
       }
+      await loadRunningServices();
+      if (!res.ok) {
+        const message = res.error?.message ?? t("ownerErrorBannerPrefix");
+        setServicesError(message);
+        setDiagMessage(message);
+      }
+      setRefreshToken((n) => n + 1);
     } finally {
       setStoppingAllServices(false);
     }
@@ -565,6 +679,8 @@ export default function App() {
         params: {
           project_id: activeProject.project_id,
           trusted: true,
+          // IMP-06-NARROW: human trust confirm also releases quarantined auto-run hooks.
+          release_quarantine: true,
         },
       });
       if (res.ok) {
@@ -813,7 +929,7 @@ export default function App() {
           }
           setLocation({ kind: "global", view: "home" });
         }}
-        onToggleRunningServices={() => setLocation({ kind: "global", view: "machine" })}
+        onToggleRunningServices={() => setLocation({ kind: "global", view: "containers" })}
         onToggleLocale={toggleLocale}
         sidePanel={
           location.kind === "global" ? (
@@ -1002,6 +1118,12 @@ export default function App() {
                 hasActiveProject={Boolean(projectDir.trim())}
                 searchHits={searchHits ?? []}
                 searchAttempted={searchAttempted}
+                setupCheck={setupCheck}
+                setupCheckLoading={setupCheckLoading}
+                mirrorProbing={mirrorProbing}
+                onRefreshSetupCheck={() => void loadSetupCheck(false)}
+                onProbeMirrors={() => void loadSetupCheck(true)}
+                onNavigateSetupAction={navigateSetupAction}
                 onClearSearch={() => {
                   setSearchHits(null);
                   setSearchAttempted(false);
@@ -1021,8 +1143,24 @@ export default function App() {
                 profileInfo={profileInfo}
                 onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
                 onProjectsChanged={() => void loadProjects()}
-                onOpenWizard={() => setWizardOpen(true)}
+                onOpenWizard={() => {
+                  setWizardPrefill(null);
+                  setWizardOpen(true);
+                }}
+                onUseTemplateInWizard={(prefill) => {
+                  setWizardPrefill(prefill);
+                  setWizardOpen(true);
+                }}
+                onNavigateToSafety={() => {
+                  if (projectDir.trim()) {
+                    setLocation({ kind: "project", view: "safety" });
+                  }
+                }}
               />
+            )}
+
+            {location.view === "skills" && (
+              <SkillsView projectDir={projectDir} refreshToken={refreshToken} />
             )}
 
             {location.view === "machine" && (
@@ -1030,15 +1168,45 @@ export default function App() {
                 refreshToken={refreshToken}
                 profileInfo={profileInfo}
                 hwReport={hwReport}
+                setupCheck={setupCheck}
+                setupCheckLoading={setupCheckLoading}
+                mirrorProbing={mirrorProbing}
+                activeTab={machineTab}
+                onTabChange={setMachineTab}
+                onRefreshSetupCheck={() => void loadSetupCheck(false)}
+                onProbeMirrors={() => void loadSetupCheck(true)}
+                onNavigateSetupAction={navigateSetupAction}
                 runningServices={runningServices}
                 stoppingServices={stoppingAllServices}
                 servicesNotice={servicesNotice}
+                servicesError={servicesError}
                 onStopAllServices={() => void handleStopAllRunningServices()}
                 onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
                 onProjectsChanged={() => void loadProjects()}
                 onProfileChanged={() => void refreshProfileInfo()}
               />
             )}
+
+            {location.view === "containers" && (
+              <ContainersView
+                runningServices={runningServices}
+                stoppingServices={stoppingAllServices}
+                servicesNotice={servicesNotice}
+                servicesError={servicesError}
+                onStopAllServices={() => void handleStopAllRunningServices()}
+                onSelectProjectDir={(dir) => openProjectDir(dir, "environment")}
+              />
+            )}
+
+            {location.view === "servers" && (
+              <ServersView projectDir={projectDir} refreshToken={refreshToken} />
+            )}
+
+            {location.view === "agents" && (
+              <AgentsView projectDir={projectDir} refreshToken={refreshToken} />
+            )}
+
+            {location.view === "cli" && <CliView />}
 
             {location.view === "account" && (
               <AccountView
@@ -1073,11 +1241,13 @@ export default function App() {
             profileInfo={profileInfo}
             hwReport={hwReport}
             runningServices={runningServices}
+            servicesError={servicesError}
             onSelectProjectDir={(dir) => openProjectDir(dir, "overview")}
             onProjectsChanged={() => void loadProjects()}
             onProfileChanged={() => void refreshProfileInfo()}
             onNavigateView={(view) => setLocation({ kind: "project", view })}
             onGoMachine={() => setLocation({ kind: "global", view: "machine" })}
+            onGoGlobal={(view) => setLocation({ kind: "global", view })}
             onOpenWizard={() => setWizardOpen(true)}
             onOpenTrustModal={() => setTrustModalOpen(true)}
             onBackToHome={() => setLocation({ kind: "global", view: "home" })}
@@ -1098,7 +1268,10 @@ export default function App() {
           data-testid="wizard-modal"
           className="fixed inset-0 z-40 flex items-center justify-center bg-ink-950/50 p-4 backdrop-blur-[1px]"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setWizardOpen(false);
+            if (e.target === e.currentTarget) {
+              setWizardOpen(false);
+              setWizardPrefill(null);
+            }
           }}
         >
           <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-ink-200 bg-white shadow-2xl animate-soft-in">
@@ -1111,7 +1284,10 @@ export default function App() {
               </div>
               <button
                 type="button"
-                onClick={() => setWizardOpen(false)}
+                onClick={() => {
+                  setWizardOpen(false);
+                  setWizardPrefill(null);
+                }}
                 aria-label={t("close")}
                 className="rounded-lg p-1.5 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
               >
@@ -1125,8 +1301,10 @@ export default function App() {
                 refreshToken={refreshToken}
                 profileInfo={profileInfo}
                 hwReport={hwReport}
+                wizardPrefill={wizardPrefill}
                 onSelectProjectDir={(dir) => {
                   setWizardOpen(false);
+                  setWizardPrefill(null);
                   openProjectDir(dir, "overview");
                 }}
                 onProjectsChanged={() => void loadProjects()}

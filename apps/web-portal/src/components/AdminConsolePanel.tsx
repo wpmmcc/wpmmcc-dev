@@ -21,18 +21,19 @@ import {
 } from "lucide-react";
 import {
   adminRefundOrder,
+  adminReloadRegistry,
   adminUnsuspendTemplate,
   adminUploadOfficialTemplate,
   apiRequest,
   buildAdminHeaders,
   describeAdminRefundOutcome,
-  encodeHeaderValue,
   extractRevenueByCurrency,
   formatBytes,
   formatMoney,
   normalizeApiBase,
-  normalizeTemplateTags,
-  TEMPLATE_CATEGORIES,
+  readTemplateValidationBundle,
+  TEMPLATE_PACKAGE_MAX_BYTES,
+  TEMPLATE_PACKAGE_MAX_MIB,
   TEMPLATE_PROFILES,
   type AdminAuditLogItem,
   type AdminCredentials,
@@ -43,17 +44,16 @@ import {
   type AdminTemplateItem,
   type AdminUnsuspendTemplateResp,
   type AdminUserItem,
-  type PublishTemplateResp,
   type TemplateReviewAction,
 } from "../api";
+import { getPrimaryGroup, TEMPLATE_CATEGORY_TAXONOMY } from "../templateTaxonomy";
+import { TemplateValidationFile } from "./TemplateValidationFile";
 
 interface Props {
   apiBase: string;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
   onRefreshTemplates?: () => Promise<void>;
 }
-
-const MAX_PACKAGE_BYTES = 25 * 1024 * 1024;
 
 type AdminTab = "overview" | "templates" | "users" | "orders" | "audit";
 type AdminAuthMode = "bootstrap" | "session";
@@ -258,6 +258,7 @@ export default function AdminConsolePanel({
 
   // Official template upload form
   const [officialProfile, setOfficialProfile] = useState<string>("web");
+  const [officialPrimaryCategory, setOfficialPrimaryCategory] = useState<string>("app-backend");
   const [officialCategory, setOfficialCategory] = useState<string>("fullstack");
   const [officialSlug, setOfficialSlug] = useState("");
   const [officialName, setOfficialName] = useState("");
@@ -267,6 +268,7 @@ export default function AdminConsolePanel({
   const [officialUpstreamUrl, setOfficialUpstreamUrl] = useState("");
   const [officialDescription, setOfficialDescription] = useState("");
   const [officialFile, setOfficialFile] = useState<File | null>(null);
+  const [officialEvidence, setOfficialEvidence] = useState<File | null>(null);
   const [officialFileKey, setOfficialFileKey] = useState(0);
   const [busyOfficialUpload, setBusyOfficialUpload] = useState(false);
 
@@ -506,9 +508,9 @@ export default function AdminConsolePanel({
       setOfficialFile(null);
       return;
     }
-    if (file.size > MAX_PACKAGE_BYTES) {
+    if (file.size > TEMPLATE_PACKAGE_MAX_BYTES) {
       onNotify(
-        `官方模板包 ${file.name} (${formatBytes(file.size)}) 超过 25 MB 上限，请精简后再上传。`,
+        `官方模板包 ${file.name} (${formatBytes(file.size)}) 超过 ${TEMPLATE_PACKAGE_MAX_MIB} MiB 上限，请精简后再上传。`,
         "error"
       );
       setOfficialFile(null);
@@ -544,75 +546,25 @@ export default function AdminConsolePanel({
     }
     setBusyOfficialUpload(true);
     try {
-      let resp: PublishTemplateResp;
-      if (authMode === "session" && sessionToken) {
-        const bodyBuffer = await officialFile.arrayBuffer();
-        const headers: Record<string, string> = {
-          "Content-Type": "application/octet-stream",
-          "X-Template-Slug": encodeHeaderValue(officialSlug.trim()),
-          "X-Template-Name": encodeHeaderValue(officialName.trim()),
-          "X-Template-Profile": encodeHeaderValue(officialProfile),
-          "X-Template-Version": encodeHeaderValue(officialVersion.trim()),
-          "X-Template-Description": encodeHeaderValue(
-            officialDescription.trim()
-          ),
-          "X-Template-Category": encodeHeaderValue(officialCategory),
-          Authorization: `Bearer ${sessionToken}`,
-        };
-        const normalizedTags = normalizeTemplateTags(officialTags.trim());
-        if (normalizedTags) {
-          headers["X-Template-Tags"] = encodeHeaderValue(normalizedTags);
-        }
-        if (officialLicense.trim()) {
-          headers["X-Template-License"] = encodeHeaderValue(
-            officialLicense.trim()
-          );
-        }
-        if (officialUpstreamUrl.trim()) {
-          headers["X-Template-Upstream-Url"] = encodeHeaderValue(
-            officialUpstreamUrl.trim()
-          );
-        }
-        const rawResp = await fetch(
-          `${normalizeApiBase(apiBase)}/v1/admin/templates/upload`,
-          {
-            method: "POST",
-            headers,
-            body: bodyBuffer,
-          }
-        );
-        const text = await rawResp.text();
-        let data: Record<string, unknown> = {};
-        if (text) {
-          try {
-            data = JSON.parse(text) as Record<string, unknown>;
-          } catch {
-            throw new Error(`HTTP ${rawResp.status}: ${text.slice(0, 200)}`);
-          }
-        }
-        if (!rawResp.ok || data.ok === false) {
-          const msg =
-            typeof data.error === "string" && data.error.trim()
-              ? data.error
-              : `HTTP ${rawResp.status}`;
-          throw new Error(`${rawResp.status} ${msg}`);
-        }
-        resp = data as unknown as PublishTemplateResp;
-      } else {
-        resp = await adminUploadOfficialTemplate(apiBase, currentCreds, {
+      const validationBundle = await readTemplateValidationBundle(officialEvidence, officialVersion, "env_live");
+      const resp = await adminUploadOfficialTemplate(
+        apiBase, authMode === "session" && sessionToken ? sessionToken : currentCreds, {
           slug: officialSlug.trim(),
           name: officialName.trim(),
           profile: officialProfile,
           version: officialVersion.trim(),
           description: officialDescription.trim() || undefined,
+          primary_category: officialPrimaryCategory,
           category: officialCategory,
           tags: officialTags.trim() || undefined,
           license: officialLicense.trim() || undefined,
           upstream_url: officialUpstreamUrl.trim() || undefined,
+          validationBundle,
           data: officialFile,
-        });
-      }
+        }
+      );
       setOfficialFile(null);
+      setOfficialEvidence(null);
       setOfficialFileKey((k) => k + 1);
       await loadAllAdminData(activeAuthContext(), true);
       if (onRefreshTemplates) {
@@ -1157,9 +1109,37 @@ export default function AdminConsolePanel({
               )}
 
               {overview && (
-                <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-                  <div className="mb-2 font-semibold text-slate-900">
-                    云端控制面原始概览指标 (/v1/admin/overview)
+                <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-900">
+                      云端控制面原始概览指标 (/v1/admin/overview)
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="admin-reload-registry-btn"
+                      onClick={() => {
+                        const ctx = activeAuthContext();
+                        const authArg = ctx.mode === "session" ? ctx.token ?? "" : ctx.creds;
+                        void adminReloadRegistry(apiBase, authArg)
+                          .then((res) => {
+                            onNotify(
+                              `已重载官网 Track-B 注册表签名缓存 (ETag: ${res.etag})`,
+                              "success"
+                            );
+                            return loadAllAdminData(activeAuthContext(), true);
+                          })
+                          .catch((err) => {
+                            onNotify(
+                              err instanceof Error ? err.message : "重载 Track-B 缓存失败",
+                              "error"
+                            );
+                          });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-900 hover:bg-emerald-100"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      重载 Track-B 注册表签名缓存
+                    </button>
                   </div>
                   <pre className="max-h-72 overflow-auto rounded-xl bg-slate-950 p-3 font-mono text-[11px] text-emerald-300">
                     {JSON.stringify(overview, null, 2)}
@@ -1203,14 +1183,33 @@ export default function AdminConsolePanel({
                     ))}
                   </select>
                   <select
+                    value={officialPrimaryCategory}
+                    onChange={(e) => {
+                      const nextPrimary = e.target.value;
+                      setOfficialPrimaryCategory(nextPrimary);
+                      const subs = getPrimaryGroup(nextPrimary).subcategories;
+                      if (!subs.some((s) => s.id === officialCategory)) {
+                        setOfficialCategory(subs[0]?.id ?? "general");
+                      }
+                    }}
+                    aria-label="官方模板一级分类"
+                    className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
+                  >
+                    {TEMPLATE_CATEGORY_TAXONOMY.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        一级：{g.label}
+                      </option>
+                    ))}
+                  </select>
+                  <select
                     value={officialCategory}
                     onChange={(e) => setOfficialCategory(e.target.value)}
                     aria-label="官方模板分类 Category"
                     className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5"
                   >
-                    {TEMPLATE_CATEGORIES.map((c) => (
-                      <option key={c} value={c}>
-                        分类：{c}
+                    {getPrimaryGroup(officialPrimaryCategory).subcategories.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        子类：{c.label}
                       </option>
                     ))}
                   </select>
@@ -1262,13 +1261,18 @@ export default function AdminConsolePanel({
                   className="w-full rounded-lg border border-slate-200 px-3 py-1.5"
                 />
 
+                <TemplateValidationFile
+                  key={officialFileKey}
+                  label="官方模板验证 JSON（L-C）"
+                  onChange={setOfficialEvidence}
+                />
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-sky-300 bg-sky-50/50 p-3">
                   <label className="flex cursor-pointer items-center gap-2 font-medium text-slate-700">
                     <FileArchive className="h-4 w-4 text-sky-600" />
                     <span>
                       {officialFile
                         ? `${officialFile.name} (${formatBytes(officialFile.size)})`
-                        : "选择官方 .tplpkg / .tar.zst 模板包（≤ 25 MB）"}
+                        : `选择官方 .tplpkg / .tar.zst 模板包（≤ ${TEMPLATE_PACKAGE_MAX_MIB} MiB）`}
                     </span>
                     <input
                       key={officialFileKey}

@@ -10,13 +10,29 @@ use wpmmcc_protocol::{ProfileRuntimeInfo, StorageMigrationReport};
 
 const STORAGE_OVERRIDE_FILE: &str = "storage-override.json";
 const ACTIVE_MEMBERSHIP_FILE: &str = "active-membership.json";
+const MIRROR_PRESET_FILE: &str = "mirror-preset.json";
+const PROJECTS_DIR_OVERRIDE_FILE: &str = "projects-dir-override.json";
 /// Offline / guest membership key used before cloud sign-in.
 pub const LOCAL_MEMBERSHIP_KEY: &str = "local";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MirrorPresetOverride {
+    preset: String,
+    #[serde(default)]
+    updated_at: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct StorageOverride {
     runtimes_dir: String,
     models_cache_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectsDirOverride {
+    default_projects_dir: String,
+    #[serde(default)]
+    updated_at: String,
 }
 
 /// Outcome of staging bundled CLI & MCP sidecar binaries into `bin_dir`.
@@ -66,8 +82,11 @@ pub struct ProfileConfig {
     pub index_db_file: PathBuf,
     pub control_db_file: PathBuf,
     pub owner_lock_file: PathBuf,
+    /// Builtin (profile-derived) default projects root. Prefer `effective_projects_dir()`.
     pub projects_dir: PathBuf,
     live_runtimes_dir: Arc<RwLock<PathBuf>>,
+    live_mirror_preset: Arc<RwLock<String>>,
+    live_projects_dir: Arc<RwLock<PathBuf>>,
 }
 
 impl ProfileConfig {
@@ -105,9 +124,14 @@ impl ProfileConfig {
         let index_db_file = data_dir.join("index.sqlite");
         let control_db_file = data_dir.join("control.sqlite");
         let owner_lock_file = data_dir.join("owner.lock");
-        let projects_dir = home.join(projects_folder);
+        let builtin_projects_dir = home.join(projects_folder);
+        let projects_dir =
+            read_projects_dir_override(&data_dir).unwrap_or_else(|| builtin_projects_dir.clone());
 
         let live_runtimes_dir = Arc::new(RwLock::new(runtimes_dir.clone()));
+        let mirror_preset = read_mirror_preset_override(&data_dir);
+        let live_mirror_preset = Arc::new(RwLock::new(mirror_preset));
+        let live_projects_dir = Arc::new(RwLock::new(projects_dir.clone()));
 
         Self {
             profile_name,
@@ -121,9 +145,156 @@ impl ProfileConfig {
             index_db_file,
             control_db_file,
             owner_lock_file,
-            projects_dir,
+            projects_dir: builtin_projects_dir,
             live_runtimes_dir,
+            live_mirror_preset,
+            live_projects_dir,
         }
+    }
+
+    /// Return the `<data_dir>/registry` root (holds `official/` + `custom/` children).
+    pub fn registry_dir(&self) -> PathBuf {
+        self.data_dir.join("registry")
+    }
+
+    /// Official Track-B sync state + assets (`registry.sync_official` → `registry/official/`).
+    ///
+    /// REG-01: kept separate from [`Self::custom_registry_dir`] so a custom refresh
+    /// cannot freeze official anti-rollback / ETag state. Official keys never override
+    /// custom-signed content (disagreements doc); isolation is by directory only.
+    pub fn official_registry_dir(&self) -> PathBuf {
+        wpmmcc_runtime_mgr::signed_registry::official_registry_dir(&self.registry_dir())
+    }
+
+    /// Custom signed Track-B refresh state + assets (`registry.refresh` → `registry/custom/`).
+    pub fn custom_registry_dir(&self) -> PathBuf {
+        wpmmcc_runtime_mgr::signed_registry::custom_registry_dir(&self.registry_dir())
+    }
+
+    /// Prefer custom overlay, then `official/`, then legacy flat `registry/<file>` (pre-migrate).
+    pub fn resolve_registry_asset(&self, filename: &str) -> PathBuf {
+        let custom = self.custom_registry_dir().join(filename);
+        if custom.is_file() {
+            return custom;
+        }
+        let official = self.official_registry_dir().join(filename);
+        if official.is_file() {
+            return official;
+        }
+        // Legacy flat layout until [`wpmmcc_runtime_mgr::signed_registry::migrate_legacy_flat_registry_into_official`].
+        self.registry_dir().join(filename)
+    }
+
+    /// Directory used by synthesizers that load sibling Track-B files from one folder.
+    pub fn effective_registry_dir(&self) -> PathBuf {
+        let custom = self.custom_registry_dir();
+        if custom.join("mirrors.json").is_file()
+            || custom.join("capability-catalog.json").is_file()
+            || custom.join("agent-adapters.json").is_file()
+        {
+            return custom;
+        }
+        let official = self.official_registry_dir();
+        if official.join("mirrors.json").is_file()
+            || official.join("capability-catalog.json").is_file()
+            || official.join("agent-adapters.json").is_file()
+        {
+            return official;
+        }
+        // Pre-migration flat root (treated as official once migrate runs).
+        self.registry_dir()
+    }
+
+    /// Return effective `mirrors.json` path (custom overlay wins when present).
+    pub fn mirrors_override_path(&self) -> PathBuf {
+        self.resolve_registry_asset("mirrors.json")
+    }
+
+    /// Return the active network mirror region preset (`"auto" | "china_mainland" | "global"`).
+    pub fn effective_mirror_preset(&self) -> String {
+        self.live_mirror_preset
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return the live default projects directory for *new* projects (may differ from builtin).
+    pub fn effective_projects_dir(&self) -> PathBuf {
+        self.live_projects_dir
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Persist a new default projects directory without relocating existing projects (T07 / A07).
+    ///
+    /// Only writes `projects-dir-override.json` and updates the live value. Never moves files,
+    /// rewrites indexes, or touches remote Git remotes.
+    pub fn set_default_projects_dir(&self, raw_dir: &str) -> Result<(PathBuf, PathBuf), String> {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            return Err("默认项目目录不能为空".to_string());
+        }
+        let expanded = expand_user_path(trimmed);
+        if !expanded.is_absolute() {
+            return Err(format!(
+                "默认项目目录必须是绝对路径（收到: {}）",
+                expanded.display()
+            ));
+        }
+        // Reject path traversal / empty components after normalization attempt.
+        let clean = normalize_absolute_dir(&expanded)?;
+        fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("创建 profile 数据目录失败: {e}"))?;
+        // Create the *new* default root if missing so subsequent init can land there.
+        fs::create_dir_all(&clean)
+            .map_err(|e| format!("创建默认项目目录失败: {e}"))?;
+        let previous = self.effective_projects_dir();
+        let path = self.data_dir.join(PROJECTS_DIR_OVERRIDE_FILE);
+        let payload = ProjectsDirOverride {
+            default_projects_dir: clean.to_string_lossy().to_string(),
+            updated_at: chrono_like_now(),
+        };
+        let opts = AtomicWriteOptions {
+            mode: Some(0o600),
+            inherit_existing_mode: false,
+            symlink_policy: SymlinkPolicy::RejectSymlink,
+            sync_all: true,
+        };
+        atomic_write_json_with_options(&path, &payload, &opts)
+            .map_err(|e| format!("原子写入 projects-dir-override.json 失败: {e}"))?;
+        let mut guard = self
+            .live_projects_dir
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = clean.clone();
+        Ok((previous, clean))
+    }
+
+    /// Atomically persist the active mirror region preset (`mirror-preset.json`) and update live state.
+    pub fn set_mirror_preset(&self, raw_preset: &str) -> Result<String, String> {
+        let normalized = wpmmcc_runtime_mgr::normalize_mirror_preset(raw_preset).to_string();
+        fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("创建 profile 数据目录失败: {e}"))?;
+        let path = self.data_dir.join(MIRROR_PRESET_FILE);
+        let payload = MirrorPresetOverride {
+            preset: normalized.clone(),
+            updated_at: chrono_like_now(),
+        };
+        let opts = AtomicWriteOptions {
+            mode: Some(0o600),
+            inherit_existing_mode: false,
+            symlink_policy: SymlinkPolicy::RejectSymlink,
+            sync_all: true,
+        };
+        atomic_write_json_with_options(&path, &payload, &opts)
+            .map_err(|e| format!("原子写入 mirror-preset.json 失败: {e}"))?;
+        let mut guard = self
+            .live_mirror_preset
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = normalized.clone();
+        Ok(normalized)
     }
 
     /// Return the live effective runtimes directory, reflecting in-process storage migrations (`K26`).
@@ -132,6 +303,11 @@ impl ProfileConfig {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Return `true` when the user has configured an explicit storage override (`storage-override.json`).
+    pub fn has_storage_override(&self) -> bool {
+        self.data_dir.join(STORAGE_OVERRIDE_FILE).is_file()
     }
 
     /// Update the live effective runtimes directory shared across all cloned handles of this profile (`K26`).
@@ -465,6 +641,13 @@ impl ProfileConfig {
         ] {
             fs::create_dir_all(dir)?;
         }
+        // REG-01: create official/ + custom/ and adopt legacy flat registry assets once.
+        let registry_root = self.registry_dir();
+        if let Err(e) =
+            wpmmcc_runtime_mgr::signed_registry::ensure_registry_namespace_layout(&registry_root)
+        {
+            return Err(std::io::Error::other(e.to_string()));
+        }
         // Always ensure the active (or default local) membership tree exists.
         let key = self.read_active_membership_key();
         self.ensure_membership_dirs(&key)?;
@@ -543,12 +726,8 @@ impl ProfileConfig {
             symlink_policy: SymlinkPolicy::RejectSymlink,
             sync_all: true,
         };
-        atomic_write_json_with_options(&path, &payload, &atomic_opts).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("写入 active-membership.json 失败: {e}"),
-            )
-        })?;
+        atomic_write_json_with_options(&path, &payload, &atomic_opts)
+            .map_err(|e| std::io::Error::other(format!("写入 active-membership.json 失败: {e}")))?;
         Ok(key)
     }
 
@@ -707,7 +886,7 @@ impl ProfileConfig {
             logs_dir: self.logs_dir.to_string_lossy().to_string(),
             daemon_file: self.daemon_file.to_string_lossy().to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            default_projects_dir: self.projects_dir.to_string_lossy().to_string(),
+            default_projects_dir: self.effective_projects_dir().to_string_lossy().to_string(),
             membership_key: key,
             membership_dir: membership_dir.to_string_lossy().to_string(),
             plugins_dir: plugins_dir.to_string_lossy().to_string(),
@@ -755,6 +934,62 @@ fn read_storage_override(data_dir: &Path) -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(trimmed))
     }
+}
+
+fn read_mirror_preset_override(data_dir: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(data_dir.join(MIRROR_PRESET_FILE)) else {
+        return "auto".to_string();
+    };
+    let Ok(parsed) = serde_json::from_str::<MirrorPresetOverride>(&raw) else {
+        return "auto".to_string();
+    };
+    wpmmcc_runtime_mgr::normalize_mirror_preset(&parsed.preset).to_string()
+}
+
+fn read_projects_dir_override(data_dir: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(data_dir.join(PROJECTS_DIR_OVERRIDE_FILE)).ok()?;
+    let parsed: ProjectsDirOverride = serde_json::from_str(&raw).ok()?;
+    let trimmed = parsed.default_projects_dir.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+fn expand_user_path(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+fn normalize_absolute_dir(path: &Path) -> Result<PathBuf, String> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return Err("默认项目目录包含非法的 `..` 路径段".to_string());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if !out.is_absolute() {
+        return Err(format!(
+            "默认项目目录必须是绝对路径（收到: {}）",
+            out.display()
+        ));
+    }
+    Ok(out)
 }
 
 fn is_in_tree_relative_symlink(
@@ -907,6 +1142,86 @@ fn is_cargo_hashed_binary(fname: &str, suffix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reg_01_official_and_custom_registry_dirs_are_separated() {
+        let home = std::env::temp_dir().join(format!(
+            "wpmmcc-reg01-prof-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&home, Some("reg01"));
+        cfg.ensure_dirs().unwrap();
+
+        assert_eq!(
+            cfg.official_registry_dir(),
+            cfg.registry_dir().join("official")
+        );
+        assert_eq!(
+            cfg.custom_registry_dir(),
+            cfg.registry_dir().join("custom")
+        );
+        assert_ne!(cfg.official_registry_dir(), cfg.custom_registry_dir());
+        assert!(cfg.official_registry_dir().is_dir());
+        assert!(cfg.custom_registry_dir().is_dir());
+
+        // Without assets, resolve still points at official path (create-on-write).
+        assert_eq!(
+            cfg.resolve_registry_asset("mirrors.json"),
+            cfg.registry_dir().join("mirrors.json") // flat fallback until official file exists
+        );
+
+        // Official asset resolves under official/.
+        let official_mirrors = cfg.official_registry_dir().join("mirrors.json");
+        fs::write(&official_mirrors, b"{\"schema_version\":\"2.0\",\"catalog\":[]}\n").unwrap();
+        assert_eq!(cfg.resolve_registry_asset("mirrors.json"), official_mirrors);
+        assert_eq!(cfg.effective_registry_dir(), cfg.official_registry_dir());
+
+        // Custom overlay wins when present.
+        let custom_mirrors = cfg.custom_registry_dir().join("mirrors.json");
+        fs::write(&custom_mirrors, b"{\"schema_version\":\"2.0\",\"catalog\":[]}\n").unwrap();
+        assert_eq!(cfg.resolve_registry_asset("mirrors.json"), custom_mirrors);
+        assert_eq!(cfg.effective_registry_dir(), cfg.custom_registry_dir());
+        assert_eq!(cfg.mirrors_override_path(), custom_mirrors);
+
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn reg_01_ensure_dirs_migrates_flat_registry_into_official() {
+        let home = std::env::temp_dir().join(format!(
+            "wpmmcc-reg01-mig-prof-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&home, Some("reg01mig"));
+        // Seed legacy flat before ensure_dirs.
+        fs::create_dir_all(cfg.registry_dir()).unwrap();
+        fs::write(
+            cfg.registry_dir().join("mirrors.json"),
+            b"{\"schema_version\":\"2.0\",\"flat\":true}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(cfg.custom_registry_dir()).unwrap();
+        fs::write(
+            cfg.custom_registry_dir().join("mirrors.json"),
+            b"{\"schema_version\":\"2.0\",\"custom\":true}\n",
+        )
+        .unwrap();
+
+        cfg.ensure_dirs().unwrap();
+        assert!(cfg.official_registry_dir().join("mirrors.json").is_file());
+        assert!(!cfg.registry_dir().join("mirrors.json").is_file());
+        assert_eq!(
+            fs::read_to_string(cfg.custom_registry_dir().join("mirrors.json")).unwrap(),
+            "{\"schema_version\":\"2.0\",\"custom\":true}\n"
+        );
+        // resolve prefers custom overlay.
+        assert_eq!(
+            cfg.resolve_registry_asset("mirrors.json"),
+            cfg.custom_registry_dir().join("mirrors.json")
+        );
+
+        let _ = fs::remove_dir_all(home);
+    }
 
     #[test]
     fn membership_dirs_isolate_accounts_under_app_data() {
@@ -1288,6 +1603,26 @@ mod tests {
             fs::read(cfg_bundle.mcp_binary_path()).unwrap(),
             b"triple-mcp-sidecar"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mirror_preset_persistence_updates_live_clones_and_reloads_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-preset-prof-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cfg = ProfileConfig::resolve_with_home(&root, Some("preset-test"));
+        let cloned = cfg.clone();
+        assert_eq!(cfg.effective_mirror_preset(), "auto");
+
+        let saved = cfg.set_mirror_preset("china_mainland").unwrap();
+        assert_eq!(saved, "china_mainland");
+        assert_eq!(cloned.effective_mirror_preset(), "china_mainland");
+
+        let reloaded = ProfileConfig::resolve_with_home(&root, Some("preset-test"));
+        assert_eq!(reloaded.effective_mirror_preset(), "china_mainland");
 
         let _ = fs::remove_dir_all(&root);
     }

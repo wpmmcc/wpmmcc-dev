@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import QRCode from "qrcode";
 import {
   Check,
   Copy,
@@ -24,19 +25,33 @@ import {
 interface Props {
   apiBase: string;
   token: string | null;
-  onRefreshPortal: () => Promise<void>;
+  onRefreshPortal: () => Promise<boolean | void>;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
 
-const PROVIDERS: Array<{ id: PaymentProvider; label: string; desc: string }> = [
+const LIVE_PROVIDERS: Array<{ id: PaymentProvider; label: string; desc: string }> = [
   { id: "stripe", label: "Stripe", desc: "国际信用卡 / Apple Pay" },
   { id: "alipay", label: "支付宝 Alipay", desc: "扫码 / 网页收银台" },
   { id: "wechat_pay", label: "微信支付 WeChat Pay", desc: "Native 二维码支付" },
-  { id: "sandbox", label: "本地沙箱 / 演示通道", desc: "本地开发与 E2E 联调（不走真实收银台）" },
 ];
 
+const SANDBOX_PROVIDER: { id: PaymentProvider; label: string; desc: string } = {
+  id: "sandbox",
+  label: "本地沙箱 / 演示通道",
+  desc: "本地开发与 E2E 联调（不走真实收银台）",
+};
+
+function allowSandboxProvider(apiBase: string): boolean {
+  try {
+    const host = new URL(apiBase).hostname;
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
 function skuTitle(sku: string): string {
-  if (sku === "membership_annual_15usd") return "专业会员 Pro（年费）";
+  if (sku === "membership_annual_15usd") return "付费席位（年费 · 约 $15/人）";
   if (sku === "relay_topup_1tb_3usd") return "官方中转流量包（1 TB）";
   return sku;
 }
@@ -85,7 +100,17 @@ export default function BillingPanel({
   onRefreshPortal,
   onNotify,
 }: Props) {
+  const providers = useMemo(() => {
+    return allowSandboxProvider(apiBase)
+      ? [...LIVE_PROVIDERS, SANDBOX_PROVIDER]
+      : LIVE_PROVIDERS;
+  }, [apiBase]);
   const [provider, setProvider] = useState<PaymentProvider>("stripe");
+  useEffect(() => {
+    if (!providers.some((p) => p.id === provider)) {
+      setProvider("stripe");
+    }
+  }, [providers, provider]);
   const [busySku, setBusySku] = useState<BillingSku | null>(null);
   const [checkoutModal, setCheckoutModal] = useState<CheckoutResponse | null>(null);
   const [orders, setOrders] = useState<BillingOrderItem[]>([]);
@@ -94,11 +119,12 @@ export default function BillingPanel({
   const [activeReceipt, setActiveReceipt] = useState<BillingReceipt | null>(null);
   const [loadingReceiptId, setLoadingReceiptId] = useState<string | null>(null);
   const [copiedUri, setCopiedUri] = useState(false);
+  const [localQrDataUrl, setLocalQrDataUrl] = useState<string | null>(null);
 
-  const loadOrders = async (activeTok: string | null = token) => {
+  const loadOrders = async (activeTok: string | null = token): Promise<boolean> => {
     if (!activeTok) {
       setOrders([]);
-      return;
+      return true;
     }
     setLoadingOrders(true);
     try {
@@ -108,15 +134,41 @@ export default function BillingPanel({
         activeTok
       );
       setOrders(Array.isArray(resp.orders) ? resp.orders : []);
+      return true;
     } catch (err) {
       onNotify(
         err instanceof Error ? `加载订单列表失败：${err.message}` : "加载订单列表失败",
         "error"
       );
+      return false;
     } finally {
       setLoadingOrders(false);
     }
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    const uri = checkoutModal?.qr_code_url?.trim() || "";
+    if (!uri || isImageUrl(uri)) {
+      setLocalQrDataUrl(null);
+      return;
+    }
+    void QRCode.toDataURL(uri, { width: 200, margin: 1 })
+      .then((url) => {
+        if (!cancelled) setLocalQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setLocalQrDataUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [checkoutModal?.qr_code_url]);
+
+  const checkoutOrderStatus = useMemo(() => {
+    if (!checkoutModal?.order_id) return null;
+    return orders.find((o) => o.order_id === checkoutModal.order_id)?.status ?? null;
+  }, [checkoutModal?.order_id, orders]);
 
   useEffect(() => {
     if (token) {
@@ -130,7 +182,7 @@ export default function BillingPanel({
 
   const handleCheckout = async (sku: BillingSku) => {
     if (!token) {
-      onNotify("请先登录账号再下单购买会员或中转流量包。", "error");
+      onNotify("请先登录账号再下单购买席位或中转流量包。", "error");
       return;
     }
     setBusySku(sku);
@@ -214,8 +266,33 @@ export default function BillingPanel({
   };
 
   const handleRefreshPaymentStatus = async () => {
-    await Promise.all([loadOrders(token), onRefreshPortal()]);
-    onNotify("已同步最新订单状态与账户配额。", "info");
+    let portalOk = false;
+    try {
+      const result = await onRefreshPortal();
+      // Support both void and boolean-returning refresh helpers (F02/F03).
+      portalOk = result === undefined ? true : Boolean(result);
+    } catch {
+      portalOk = false;
+    }
+    const ordersOk = await loadOrders(token);
+    if (ordersOk && portalOk) {
+      onNotify("已同步最新订单状态与账户配额。", "success");
+    } else if (!ordersOk && !portalOk) {
+      onNotify(
+        "同步失败：订单与账户状态均未取得新响应；当前仍显示上次数据。",
+        "error"
+      );
+    } else if (!ordersOk) {
+      onNotify(
+        "账户状态可能已刷新，但订单列表未更新；当前订单仍为上次数据。",
+        "error"
+      );
+    } else {
+      onNotify(
+        "订单列表已刷新，但账户配额未取得新响应；配额可能仍为上次数据。",
+        "error"
+      );
+    }
   };
 
   const isCnyProvider = provider === "alipay" || provider === "wechat_pay";
@@ -245,7 +322,7 @@ export default function BillingPanel({
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="mr-1 font-medium text-slate-600">支付通道：</span>
-            {PROVIDERS.map((p) => (
+            {providers.map((p) => (
               <button
                 key={p.id}
                 type="button"
@@ -284,23 +361,23 @@ export default function BillingPanel({
 
           <div className="flex flex-col rounded-2xl border-2 border-slate-900 bg-white p-5 shadow-sm">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-900">专业会员（Pro）</span>
+              <span className="text-xs font-semibold text-slate-900">付费席位</span>
               <span className="rounded-full bg-slate-900 px-2.5 py-0.5 text-[10px] font-semibold text-white">
                 {activeCurrency} 计价
               </span>
             </div>
             <div className="mt-1 text-2xl font-bold text-slate-900">
-              {membershipPriceLabel} / 年
+              {membershipPriceLabel} / 年 / 人
             </div>
             <ul className="mt-3 flex-1 space-y-2 text-xs text-slate-600">
               <li className="flex items-center gap-1.5">
-                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 发布 100 模板 · 单模板万级+ 指定付费 ACL
+                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 可创建/加入组织（组织本身 $0）
               </li>
               <li className="flex items-center gap-1.5">
-                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 100 共享项目 × 5 成员（P2P 直连不限速）
+                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 组织共享项目 / 模板 / Skill 库
               </li>
               <li className="flex items-center gap-1.5">
-                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 官方中转默认赠送 1 TB（10 Mbps 限速保护）
+                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" /> 每席默认 1 TB 中转（10 Mbps；可配组织池）
               </li>
             </ul>
             <button
@@ -556,13 +633,24 @@ export default function BillingPanel({
                   <QrCode className="h-4 w-4 text-emerald-600" />
                   <span>扫码 / Pay URI 支付凭据（qr_code_url）</span>
                 </div>
-                {isImageUrl(checkoutModal.qr_code_url) && (
+                {(isImageUrl(checkoutModal.qr_code_url) || localQrDataUrl) && (
                   <div className="flex justify-center rounded-lg border border-slate-100 bg-white p-3">
                     <img
-                      src={checkoutModal.qr_code_url}
+                      src={
+                        isImageUrl(checkoutModal.qr_code_url)
+                          ? checkoutModal.qr_code_url
+                          : localQrDataUrl || ""
+                      }
                       alt="支付二维码"
                       className="h-40 w-40 object-contain"
                     />
+                  </div>
+                )}
+                {checkoutOrderStatus && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700">
+                    当前订单状态：
+                    <span className="ml-1 font-semibold">{checkoutOrderStatus}</span>
+                    （刷新后无需关闭弹窗即可核对是否已支付）
                   </div>
                 )}
                 <div className="break-all rounded-lg bg-slate-900 p-2.5 font-mono text-[11px] text-emerald-300">

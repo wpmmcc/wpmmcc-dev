@@ -21,7 +21,7 @@
 
 | 数据库文件 | 权威 `user_version` | 负责模块 | 核心表与演进摘要 |
 |---|---|---|---|
-| **`index.sqlite`** | **v5** | `crates/pm-engine/src/index.rs` | 可重建衍生查询索引（`projects`、`search_fts` FTS5）；v3→v4 拆出控制面表前执行一次性的安全备份并支持崩溃断点续迁；**v4→v5** 补齐 B3 本地独占信任元数据列（`origin` / `exec_trusted_by_human`，**绝不写入项目工作区文件**） |
+| **`index.sqlite`** | **v6** | `crates/pm-engine/src/index.rs` | 可重建衍生查询索引（`projects`、`search_fts` FTS5）；v3→v4 拆出控制面表前执行一次性的安全备份并支持崩溃断点续迁；**v4→v5** 补齐 B3 本地独占信任元数据列（`origin` / `exec_trusted_by_human`，**绝不写入项目工作区文件**）；**v5→v6** H02 增加 `trusted_root_path` / `trusted_at`，执行信任绑定规范化根路径 |
 | **`control.sqlite`** | **v5** | `crates/pm-engine/src/index.rs`<br/>`crates/core-bus/src/owner.rs` | 权威控制面状态库：`port_leases`、`l3_ui_tickets`、`l3_pending_requests`、`command_audit_logs`、`agent_runs`（按 `(session_id, card_id, issue_id)` 隔离），以及 **v5 `operations` 表**（将 `project_scope` 与 `request_fingerprint` 原子合入 SQLite 同事务提交，彻底废弃旧版 4096 条侧车 JSON） |
 
 > 云端 `apps/cloud-api` 维护 SQLite 与 PostgreSQL 16 双后端迁移（`apps/cloud-api/migrations/0001_*.sql` 起顺序编号），任何表结构变更须双后端同步推进并保持 `PRAGMA`-free 的纯标准 PostgreSQL SQL。
@@ -33,6 +33,7 @@
 | **`<project>/wpmmcc.json`** | `"1.0"` | `crates/protocol`<br/>`crates/core-bus` | 加载时校验版本；遇到未知未来版本（如 `"99.0"`）直接 Fail-Closed 拒绝，严禁降级覆盖 |
 | **`<project>/run.json`** | `"1.0"` | `crates/protocol`<br/>`crates/pm-engine`<br/>`crates/preview-proxy` | 共用严格解析器 `parse_and_validate_run_manifest`；仅接受白名单字段 + 可选 `extensions`，拒绝旧废弃字段（如 `kind`）与未知未来版本 |
 | **`<project>/workspace.toml`** | `"1.0"` | `crates/env-providers` | 严格白名单解析；拒绝未知顶级键、非法 `provider` 及不支持的 `schema_version` |
+| **`<profile>/host-admission.json`** | `"1.0"` | `crates/core-bus` | 可选宿主启动门槛；已存在但损坏、版本不符或为符号链接时拒绝重型启动，不覆盖文件 |
 | **`<project>/.wpmmcc-dev/env-schema.json`** | `"1.0"` | `crates/pm-engine/src/secrets.rs` | 仅存密钥**键名与修订元信息**（永不存明文值）；原子写入 |
 | **`<profile>/secrets-vault.json`** *(及历史 `secrets-fallback.json`)* | `"1.0"` | `crates/pm-engine/src/secrets.rs` | 受 Profile 级 `fs2` 串行锁与 `0600` 权限保护；兼容读取旧版扁平键值映射并在写入时无损升级为版本化信封；**文件损坏时严格 Fail-Closed，绝不视为空表 `{}` 静默覆写（`K16`）** |
 | **`<profile>/trusted-template-registries.json`** | `"1.0"` | `crates/core-bus/src/lib.rs` | 模板注册表 Ed25519 公钥固定存储；非普通文件/符号链接/空文件/JSON 损坏/空条目均立即返回 **`ErrorCode::CorruptTrustStore`** 并阻断安装，绝不回退静默 TOFU；仅允许人类 L3 执行 `wpmmcc-dev template trust-reset` 先备份 `.corrupt-*` 再重置 |
@@ -57,7 +58,7 @@
 
 面对**损坏文件**或**更高版本写入的文件（`file_version > CURRENT_VERSION`）**，内核统一执行以下不可违背红线：
 
-1. **未来版本只拒不写**：检测到高于当前二进制支持范围的 `schema_version` 或 `PRAGMA user_version` 时，立即返回明确错误（如 `UnsupportedProtocolVersion` / `ValidationFailed`）提示用户升级客户端；**绝不允许以旧结构重新序列化并截断未知字段**。
+1. **未来版本只拒不写**：检测到高于当前二进制支持范围的 `schema_version` 或 `PRAGMA user_version` 时，立即返回明确错误（如 `UnsupportedProtocolVersion` / `ValidationFailed`）提示用户升级客户端；**在任何迁移或业务写之前**同时校验 `index.sqlite` 与 `control.sqlite`（R02）；**绝不允许以旧结构重新序列化并截断未知字段**。
 2. **损坏文件原样保留、Fail-Closed 阻断**：
    - **信任库防护（`CorruptTrustStore`）**：`trusted-template-registries.json` 若被截断、格式错误、为空或被替换为符号链接，一律返回 `ErrorCode::CorruptTrustStore` 阻断模板安装，绝不静默清空并回退到自动 TOFU。
    - **密钥库防护（`secrets-vault.json`，`K16`）**：读取 `secrets-vault.json`（或 `secrets-fallback.json`）遇 JSON 解析失败或 I/O 损坏时，必须直接返回错误并保留原始损坏文件；**严禁回退为 `BTreeMap::new()`**，避免下一次 `set_secret` 覆写抹除全部已有密钥。

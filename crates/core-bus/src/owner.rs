@@ -26,10 +26,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use wpmmcc_protocol::{
-    BusEvent, CommandEnvelope, CommandError, CommandRequest, ErrorCode, EventsPollResponse,
-    IdempotencyMode, MIN_SUPPORTED_PROTOCOL_VERSION, OperationRecord, OperationState,
-    PROTOCOL_VERSION, PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, ProtocolHandshake,
-    ResponseMeta, RunTargetDef, validate_protocol_version,
+    BusEvent, CommandEnvelope, CommandError, CommandRequest, EnvAction, ErrorCode,
+    EventsPollResponse, IdempotencyMode, MIN_SUPPORTED_PROTOCOL_VERSION, OperationRecord,
+    OperationState, PROTOCOL_VERSION, PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent,
+    ProtocolHandshake, ResponseMeta, RunTargetDef, validate_protocol_version,
 };
 
 use crate::daemon::{
@@ -37,7 +37,8 @@ use crate::daemon::{
     write_daemon_info_atomic,
 };
 use crate::{
-    CallerContext, CommandBus, L3PendingRequest, ProfileConfig, WorkspaceServiceSummary,
+    record_execution_index_result, CallerContext, CommandBus, L3PendingRequest, ProfileConfig,
+    WorkspaceServiceSummary,
     caller_audit_identity, canonical_project_scope, canonical_request_sha256,
     requires_l3_human_approval,
 };
@@ -111,9 +112,9 @@ impl OwnerLockGuard {
             #[cfg(target_os = "macos")]
             opts.custom_flags(0x0100); // O_NOFOLLOW
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            opts.custom_flags(0x20000); // O_NOFOLLOW
+            opts.custom_flags(0o400000); // O_NOFOLLOW (0x20000)
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            opts.custom_flags(0x10000); // O_NOFOLLOW
+            opts.custom_flags(0o100000); // O_NOFOLLOW (0x8000; 0x10000 on arm64 is O_DIRECT!)
         }
 
         let mut file = opts.open(path).map_err(|e| {
@@ -368,6 +369,11 @@ pub(crate) fn is_zero_side_effect_error_code(code: ErrorCode) -> bool {
             | ErrorCode::KeyringUnavailable
             | ErrorCode::InvalidParams
             | ErrorCode::ValidationFailed
+            | ErrorCode::RemoteHostKeyMismatch
+            | ErrorCode::RemoteAuthFailed
+            | ErrorCode::RemoteDockerMissing
+            | ErrorCode::PanelIpWhitelistBlocked
+            | ErrorCode::TopologyCycleDetected
     )
 }
 
@@ -387,6 +393,21 @@ fn compute_idempotency_project_scope(
     project_id
         .map(ToString::to_string)
         .unwrap_or_else(|| canonical_project_scope(project_dir))
+}
+
+/// T02: EnvControl Up/Prepare reconnects join an in-flight op by project+service+action fingerprint.
+fn is_env_up_or_prepare(request: &CommandRequest) -> bool {
+    matches!(
+        request,
+        CommandRequest::EnvControl {
+            action: EnvAction::Up | EnvAction::Prepare,
+            ..
+        }
+    )
+}
+
+fn is_engine_unknown_blocked_error(err: &CommandError) -> bool {
+    matches!(err.code, ErrorCode::EnvUnavailable | ErrorCode::OwnerUnavailable)
 }
 
 #[derive(Clone)]
@@ -719,14 +740,20 @@ fn reconcile_startup_orphans(bus: &CommandBus, current_owner_instance_id: &str, 
             for exec in execs {
                 if let Some(pid) = exec.pid {
                     let alive = sys.process(Pid::from_u32(pid)).is_some();
-                    if !alive {
-                        let _ = bus.index().update_execution(
+                    if !alive
+                        && let Some(w) = record_execution_index_result(bus.index().update_execution(
                             &exec.execution_id,
                             OperationState::Unknown,
                             None,
                             None,
                             None,
                             Some(Utc::now().timestamp_millis()),
+                        ))
+                    {
+                        tracing::warn!(
+                            code = %w.code,
+                            message = %w.message,
+                            "execution history index update failed on startup orphan reconcile"
                         );
                     }
                 }
@@ -1091,7 +1118,9 @@ async fn handle_dispatch(
 
     let operation_id = format!("op_{}", Uuid::new_v4().simple());
     let (caller_kind, caller_id) = caller_audit_identity(&payload.caller);
-    let idem_binding = if clean_idem_key.is_some() {
+    let env_inflight_join = is_env_up_or_prepare(&payload.request);
+    let needs_request_fingerprint = clean_idem_key.is_some() || env_inflight_join;
+    let (request_fingerprint, project_scope_fp) = if needs_request_fingerprint {
         let request_fingerprint = match canonical_request_sha256(&payload.request) {
             Ok(fp) => fp,
             Err(err) => {
@@ -1117,12 +1146,17 @@ async fn handle_dispatch(
             project_path.as_deref(),
             project_id.as_deref(),
         );
+        (Some(request_fingerprint), Some(project_scope))
+    } else {
+        (None, None)
+    };
+    let idem_binding = if clean_idem_key.is_some() {
         Some(IdempotencyBinding {
             caller_kind: caller_kind.to_string(),
             caller_id: caller_id.clone(),
             command_id: command_id.to_string(),
-            project_scope,
-            request_fingerprint,
+            project_scope: project_scope_fp.clone().unwrap_or_default(),
+            request_fingerprint: request_fingerprint.clone().unwrap_or_default(),
         })
     } else {
         None
@@ -1133,6 +1167,9 @@ async fn handle_dispatch(
         && let Ok(Some(existing)) = state.bus.index().get_operation_by_idempotency_key(key)
     {
         if requires_l3_human_approval(&payload.request)
+            && !state
+                .bus
+                .has_valid_staging_lease_for_cli(project_path.as_deref(), &payload.request)
             && matches!(
                 payload.caller,
                 CallerContext::LocalCli {
@@ -1168,6 +1205,25 @@ async fn handle_dispatch(
             .await;
     }
 
+    // T02: Same project+service+action fingerprint while Up/Prepare is in-flight → join, don't start a second stack.
+    if env_inflight_join
+        && !state.bus.has_storage_init_error()
+        && let (Some(fp), Some(scope)) = (request_fingerprint.as_deref(), project_scope_fp.as_deref())
+        && let Ok(Some(existing)) = state
+            .bus
+            .index()
+            .find_active_operation_by_fingerprint(command_id, scope, fp)
+    {
+        return in_flight_env_join_response(
+            &state,
+            &existing,
+            command_id,
+            &project_id,
+            bounded_wait_ms,
+        )
+        .await;
+    }
+
     let now_ms = Utc::now().timestamp_millis();
     let persist_op = !state.bus.has_storage_init_error();
     let op_rec = OperationRecord {
@@ -1185,8 +1241,8 @@ async fn handle_dispatch(
         error: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
-        project_scope: idem_binding.as_ref().map(|b| b.project_scope.clone()),
-        request_fingerprint: idem_binding.as_ref().map(|b| b.request_fingerprint.clone()),
+        project_scope: project_scope_fp.clone(),
+        request_fingerprint: request_fingerprint.clone(),
     };
 
     // N-04 / E-02: Atomically commit operation record + (project_scope, request_fingerprint) inside control.sqlite.
@@ -1225,28 +1281,17 @@ async fn handle_dispatch(
             .into_response();
     }
 
-    // K22: Release any active file watcher before purging a project's directory on disk.
-    if let CommandRequest::ProjectDelete {
-        project_id: ref del_pid,
-        purge_files: true,
-        delete_volumes: false,
-    } = payload.request
-        && let Ok(Some(proj)) = state.bus.index().get_project(del_pid)
-    {
-        let _ = stop_watcher_for_project_dir(&state.watchers, Path::new(&proj.root_path));
-    }
-
     let is_pure_read = payload.request.permission_level() == PermissionLevel::L0Read
         && payload.request.descriptor().idempotency_mode == IdempotencyMode::PureRead;
     let is_manage_op = matches!(payload.request, CommandRequest::ManageOperation { .. });
-    let is_checkpoint_restore = command_id == "vcs.checkpoint.restore";
-    let project_drain_key = project_id
-        .clone()
-        .unwrap_or_else(|| canonical_project_scope(project_path.as_deref()));
+    let project_exclusive = matches!(command_id, "vcs.checkpoint.restore" | "project.delete");
+    let project_drain_key = match &payload.request {
+        CommandRequest::ProjectDelete { project_id, .. } => project_id.trim().to_string(),
+        _ => project_id.clone().unwrap_or_else(|| canonical_project_scope(project_path.as_deref())),
+    };
 
-    // A7: vcs.checkpoint.restore is project-exclusive: fail immediately with ResourceBusy if ANY
-    // active operation holds ANY scope for the same project, and block new operations until restore completes!
-    let exclusive_project_guard = if is_checkpoint_restore {
+    // Restore and delete are exclusive across the main environment and its worktrees.
+    let exclusive_project_guard = if project_exclusive {
         let proj_rw = state.bus.acquire_project_drain_lock(&project_drain_key).await;
         match proj_rw.try_write_owned() {
             Ok(guard) => Some(guard),
@@ -1254,9 +1299,9 @@ async fn handle_dispatch(
                 let busy_err = CommandError {
                     code: ErrorCode::ResourceBusy,
                     message: format!(
-                        "项目 `{project_drain_key}` 当前存在运行中的其他操作，拒绝并发执行检查点恢复"
+                        "项目 `{project_drain_key}` 当前存在运行中的其他操作，无法执行 {command_id}"
                     ),
-                    hint: "请等待或取消该项目当前活跃操作后再重试检查点恢复。".to_string(),
+                    hint: "请等待或取消该项目当前活跃操作后重试。".to_string(),
                     retryable: true,
                 };
                 let env = CommandEnvelope::<serde_json::Value>::failure(
@@ -1318,7 +1363,7 @@ async fn handle_dispatch(
         let mut cancel_rx = cancel_rx;
         let _exclusive_guard = exclusive_project_guard;
 
-        let (_proj_read_guard, _write_guard) = if is_pure_read || is_manage_op || is_checkpoint_restore
+        let (_proj_read_guard, _write_guard) = if is_pure_read || is_manage_op || project_exclusive
         {
             (None, None)
         } else {
@@ -1465,6 +1510,12 @@ async fn handle_dispatch(
             );
         }
 
+        // K22: Release the watcher only after taking exclusive ownership of the project.
+        if let CommandRequest::ProjectDelete { project_id, purge_files: true, .. } = &bg_request
+            && let Ok(Some(project)) = bg_state.bus.index().get_project(project_id.trim())
+        {
+            stop_watcher_for_project_dir(&bg_state.watchers, Path::new(&project.root_path));
+        }
         let mut env = bg_state
             .bus
             .dispatch_with_cancel(
@@ -1509,10 +1560,17 @@ async fn handle_dispatch(
                 );
             }
 
+            // T02: Engine/Owner unavailable mid-flight → Unknown (blocked, retryable), never claim success.
             let final_state = if was_cancelled {
                 OperationState::Cancelled
             } else if env.ok {
                 OperationState::Succeeded
+            } else if env
+                .error
+                .as_ref()
+                .is_some_and(is_engine_unknown_blocked_error)
+            {
+                OperationState::Unknown
             } else {
                 OperationState::Failed
             };
@@ -1555,6 +1613,7 @@ async fn handle_dispatch(
             let evt_name = match final_state {
                 OperationState::Cancelled => "operation.cancelled",
                 OperationState::Succeeded => "operation.completed",
+                OperationState::Unknown => "operation.unknown",
                 _ => "operation.failed",
             };
             let _ = bg_state.bus.emit_scoped(
@@ -1775,6 +1834,87 @@ async fn wait_for_operation_record(
     }
 }
 
+async fn join_existing_operation_response(
+    state: &OwnerState,
+    existing: &OperationRecord,
+    bounded_wait_ms: Option<u32>,
+) -> Response {
+    let current = if !existing.state.is_terminal()
+        && let Some(wait_ms) = bounded_wait_ms
+    {
+        wait_for_operation_record(state, &existing.operation_id, wait_ms)
+            .await
+            .unwrap_or_else(|| existing.clone())
+    } else {
+        existing.clone()
+    };
+
+    if !current.state.is_terminal() && bounded_wait_ms.is_some() {
+        let mut resp = (
+            StatusCode::ACCEPTED,
+            Json(OwnerPendingResponse {
+                pending: true,
+                operation_id: current.operation_id.clone(),
+                state: current.state,
+                idempotency_key: current.idempotency_key.clone(),
+                command_id: current.command_id.clone(),
+            }),
+        )
+            .into_response();
+        if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
+            resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+        }
+        return resp;
+    }
+
+    let envelope = reconstruct_envelope_from_operation(&current);
+    let mut resp = Json(OwnerDispatchResponse {
+        operation_id: current.operation_id.clone(),
+        state: current.state,
+        envelope,
+    })
+    .into_response();
+    if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
+        resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
+    }
+    resp
+}
+
+async fn in_flight_env_join_response(
+    state: &OwnerState,
+    existing: &OperationRecord,
+    command_id: &str,
+    project_id: &Option<String>,
+    bounded_wait_ms: Option<u32>,
+) -> Response {
+    if existing.command_id != command_id {
+        let env = CommandEnvelope::<serde_json::Value>::failure(
+            command_id,
+            project_id.clone(),
+            CommandError {
+                code: ErrorCode::InternalError,
+                message: format!(
+                    "in-flight join 命中了非 `{command_id}` 操作 `{}`",
+                    existing.command_id
+                ),
+                hint: "请通过 manage_operation 查询原操作状态后重试。".to_string(),
+                retryable: true,
+            },
+            ResponseMeta::default(),
+        );
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(OwnerDispatchResponse {
+                operation_id: String::new(),
+                state: OperationState::Failed,
+                envelope: env,
+            }),
+        )
+            .into_response();
+    }
+    join_existing_operation_response(state, existing, bounded_wait_ms).await
+}
+
 async fn idempotency_lookup_response(
     state: &OwnerState,
     existing: &OperationRecord,
@@ -1823,45 +1963,7 @@ async fn idempotency_lookup_response(
             .into_response();
     }
 
-    let current = if !existing.state.is_terminal()
-        && let Some(wait_ms) = bounded_wait_ms
-    {
-        wait_for_operation_record(state, &existing.operation_id, wait_ms)
-            .await
-            .unwrap_or_else(|| existing.clone())
-    } else {
-        existing.clone()
-    };
-
-    if !current.state.is_terminal() && bounded_wait_ms.is_some() {
-        let mut resp = (
-            StatusCode::ACCEPTED,
-            Json(OwnerPendingResponse {
-                pending: true,
-                operation_id: current.operation_id.clone(),
-                state: current.state,
-                idempotency_key: current.idempotency_key.clone(),
-                command_id: current.command_id.clone(),
-            }),
-        )
-            .into_response();
-        if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
-            resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
-        }
-        return resp;
-    }
-
-    let envelope = reconstruct_envelope_from_operation(&current);
-    let mut resp = Json(OwnerDispatchResponse {
-        operation_id: current.operation_id.clone(),
-        state: current.state,
-        envelope,
-    })
-    .into_response();
-    if let Ok(hv) = HeaderValue::from_str(&current.operation_id) {
-        resp.headers_mut().insert("X-Wpmmcc-Operation-Id", hv);
-    }
-    resp
+    join_existing_operation_response(state, existing, bounded_wait_ms).await
 }
 
 /// Reconstruct a command envelope from a persisted operation (CLI/MCP A6 wait path).
@@ -2107,14 +2209,20 @@ async fn handle_cancel_operation(
                     let _ =
                         wpmmcc_env_providers::process_mgr::kill_process_group_force(pid).await;
                 }
-                let _ = state.bus.index().update_execution(
+                if let Some(w) = record_execution_index_result(state.bus.index().update_execution(
                     &exec.execution_id,
                     OperationState::Cancelled,
                     None,
                     None,
                     None,
                     Some(now_ms),
-                );
+                )) {
+                    tracing::warn!(
+                        code = %w.code,
+                        message = %w.message,
+                        "execution history index update failed on owner cancel"
+                    );
+                }
             }
         }
         let should_emit_cancel = {
@@ -2138,13 +2246,19 @@ async fn handle_cancel_operation(
                     hint: "操作已收到取消请求并终止关联进程组。".to_string(),
                     retryable: false,
                 };
-                let _ = state.bus.index().update_operation_state(
+                if let Err(e) = state.bus.index().update_operation_state(
                     &id,
                     OperationState::Cancelled,
                     latest.result_json.as_ref(),
                     Some(&cancel_err),
                     now_ms,
-                );
+                ) {
+                    tracing::warn!(
+                        error = %e,
+                        operation_id = %id,
+                        "operation index update failed on owner cancel"
+                    );
+                }
                 cancelled_set.insert(id.clone())
             }
         };
@@ -2407,11 +2521,28 @@ async fn handle_owner_shutdown(State(state): State<OwnerState>, headers: HeaderM
     if let Err(err) = check_bearer_auth(&state, &headers) {
         return err.into_response();
     }
-    let active = state
-        .bus
-        .index()
-        .list_active_operations()
-        .unwrap_or_default();
+    if state.bus.orchestrator.has_live_native_services().await {
+        return (
+            StatusCode::CONFLICT,
+            Json(CommandError {
+                code: ErrorCode::ResourceBusy,
+                message: "当前仍有运行中的原生服务，拒绝关闭 runtime owner".into(),
+                hint: "请先显式停服，再关闭或更换 Owner。".into(),
+                retryable: true,
+            }),
+        )
+            .into_response();
+    }
+    let active = match state.bus.index().list_active_operations() {
+        Ok(active) => active,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(owner_unavailable("无法确认 runtime owner 是否空闲")),
+            )
+                .into_response();
+        }
+    };
     if !active.is_empty() {
         return (
             StatusCode::CONFLICT,
@@ -3647,6 +3778,7 @@ mod tests {
                     id: "run.json".into(),
                     title: "Bad".into(),
                     content: r#"{"schema_version":"1.0","targets":[{"id":"t","label":"T","command":"echo 1","service_idd":"api"}]}"#.into(),
+                    expected_sha256: None,
                 },
             )
             .await
@@ -3692,6 +3824,7 @@ mod tests {
                 }]
             }))
             .unwrap();
+            let run_baseline = crate::sha256_hex_bytes(orig_run_json.as_bytes());
             let upsert_ok = ui_client
                 .dispatch(
                     &CallerContext::HumanUi,
@@ -3701,6 +3834,7 @@ mod tests {
                         id: "run.json".into(),
                         title: "Slow".into(),
                         content: valid_slow_manifest,
+                        expected_sha256: Some(run_baseline),
                     },
                 )
                 .await
@@ -4530,6 +4664,7 @@ mod tests {
         assert!(init.ok);
 
         // Create a checkpoint for A7 restore drain test
+        let project_id = init.project_id.expect("new project ID");
         let cp = client
             .dispatch(
                 &CallerContext::HumanUi,
@@ -4577,6 +4712,21 @@ mod tests {
             assert!(pending.pending);
             assert_eq!(pending.state, OperationState::Running);
 
+            let conflict_delete = client
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectDelete {
+                        project_id: project_id.clone(),
+                        purge_files: false,
+                        delete_volumes: false,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(conflict_delete.error.unwrap().code, ErrorCode::ResourceBusy);
+            assert!(proj.join("wpmmcc.json").is_file());
+
             // A7: Attempting VcsCheckpointRestore while Exec is running on the same project MUST return ResourceBusy!
             let conflict_restore = client
                 .dispatch_with_idempotency(
@@ -4623,6 +4773,170 @@ mod tests {
         }
 
         client.unwatch_project(&proj.to_string_lossy()).await.unwrap();
+        owner.shutdown().await;
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn t02_duplicate_env_up_while_in_flight_joins_same_operation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_home("t02-env-up-join");
+        let proj = home.join("proj");
+        let up_log = home.join("compose-up.log");
+        let profile = ProfileConfig::resolve_with_home(&home, Some("t02join"));
+        let mut owner = OwnerServer::start(profile.clone(), Some("ui-t02".into())).unwrap();
+        let client = OwnerClient::connect_existing(&profile, Some("ui-t02"))
+            .await
+            .unwrap();
+
+        let init = client
+            .dispatch(
+                &CallerContext::HumanUi,
+                None,
+                CommandRequest::ProjectInit {
+                    dir: proj.to_string_lossy().to_string(),
+                    name: "T02 Join".into(),
+                    profile: wpmmcc_protocol::ProjectProfile::Script,
+                    overwrite: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(init.ok, "init failed: {:?}", init.error);
+
+        // Slow compose Up mock in profile.bin_dir (PATH winner for Owner workers).
+        fs::create_dir_all(&profile.bin_dir).unwrap();
+        let docker_bin = profile.bin_dir.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                r#"#!/bin/sh
+echo "ARGS=$*" >> "{log}"
+if [ "$1" = "info" ]; then echo "29.0.0"; exit 0; fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then exit 1; fi
+slug=""
+prev=""
+is_cfg=0
+is_up=0
+for a in "$@"; do
+  if [ "$prev" = "-p" ]; then slug="$a"; fi
+  if [ "$a" = "config" ]; then is_cfg=1; fi
+  if [ "$a" = "up" ]; then is_up=1; fi
+  if [ "$a" = "version" ]; then echo "Docker Compose version v2.29.0"; exit 0; fi
+  prev="$a"
+done
+if [ "$is_cfg" = "1" ]; then
+  printf '{{"name":"%s","services":{{"web":{{"image":"nginx:alpine"}}}}}}\n' "$slug"
+  exit 0
+fi
+if [ "$is_up" = "1" ]; then
+  echo "up-start" >> "{log}"
+  sleep 1.4
+  echo "up-done" >> "{log}"
+  exit 0
+fi
+echo "ok"
+exit 0
+"#,
+                log = up_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(
+            proj.join("docker-compose.yml"),
+            "services:\n  web:\n    image: nginx:alpine\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("workspace.toml"),
+            r#"schema_version = "1.0"
+profile = "script"
+
+[[services]]
+id = "web"
+label = "Web"
+provider = "podman-compose"
+workdir = "."
+compose_file = "docker-compose.yml"
+"#,
+        )
+        .unwrap();
+
+        let up_req = CommandRequest::EnvControl {
+            target_service: Some("web".into()),
+            action: EnvAction::Up,
+            command: None,
+        };
+
+        let first = client
+            .dispatch_with_wait(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                up_req.clone(),
+                None,
+                100,
+            )
+            .await
+            .unwrap();
+        let first_op_id = match first {
+            OwnerDispatchOutcome::Pending(p) => {
+                assert!(p.pending);
+                assert_eq!(p.command_id, "env.control");
+                p.operation_id
+            }
+            OwnerDispatchOutcome::Completed(done) => {
+                panic!(
+                    "expected pending Up (~1.4s), got completed ok={} err={:?}",
+                    done.envelope.ok, done.envelope.error
+                );
+            }
+        };
+
+        // Duplicate Up (no idempotency_key) must join the in-flight fingerprint.
+        let second = client
+            .dispatch_with_wait(
+                &CallerContext::HumanUi,
+                Some(&proj),
+                up_req,
+                None,
+                100,
+            )
+            .await
+            .unwrap();
+        let second_op_id = match second {
+            OwnerDispatchOutcome::Pending(p) => p.operation_id,
+            OwnerDispatchOutcome::Completed(done) => done.operation_id,
+        };
+        assert_eq!(
+            second_op_id, first_op_id,
+            "duplicate in-flight Up must reuse operation_id"
+        );
+
+        let waited = client
+            .wait_operation(&first_op_id, 15_000)
+            .await
+            .unwrap();
+        assert!(waited.completed);
+        assert!(
+            matches!(
+                waited.operation.state,
+                OperationState::Succeeded | OperationState::Unknown | OperationState::Failed
+            ),
+            "unexpected state {:?}",
+            waited.operation.state
+        );
+
+        let log = fs::read_to_string(&up_log).unwrap_or_default();
+        let up_starts = log.matches("up-start").count();
+        assert_eq!(
+            up_starts, 1,
+            "duplicate join must not launch a second compose up; log={log}"
+        );
+
         owner.shutdown().await;
         let _ = fs::remove_dir_all(home);
     }

@@ -54,7 +54,7 @@ flowchart LR
 | **OpenAI Codex CLI** | `codex` CLI、`~/.codex/` | `~/.codex/config.toml` (**TOML 格式**) | `AGENTS.md` + `.codex/skills/` | **`toml_edit`** 保留注释精准插入 `[mcp_servers.wpmmcc-dev]` |
 | **Factory Droid** | `droid` CLI、`~/.factory/` | `~/.factory/mcp.json` (JSON) | `AGENTS.md` + `.factory/skills/` | 自动局部合并 |
 | **OpenCode** | `opencode` CLI、`~/.config/opencode/` | `~/.config/opencode/opencode.json(c)` (**根键 `mcp`，数组命令**) | `AGENTS.md` + `.opencode/` | `jsonc-parser` 注释保留局部注入 |
-| **Cursor / VS Code / Windsurf** | 安装包路径、`~/.cursor/`、`~/.codeium/windsurf/` | Cursor `~/.cursor/mcp.json`；VS Code `.vscode/mcp.json` (`servers`)；Windsurf `mcp_config.json` | `.agents/skills/` / `.cursor/rules/` | 自动局部合并；不支持项目级的客户端自动隐藏开关 |
+| **Cursor / VS Code / Windsurf** | Cursor 的 `cursor-agent` / `cursor`、安装包路径、`~/.cursor/`、`~/.codeium/windsurf/` | Cursor `.cursor/mcp.json`（项目）或 `~/.cursor/mcp.json`（全局）；VS Code `.vscode/mcp.json` (`servers`)；Windsurf `mcp_config.json` | `.agents/skills/` / `.cursor/rules/` | 自动局部合并；不支持项目级的客户端自动隐藏开关 |
 
 ---
 

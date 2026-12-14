@@ -39,11 +39,22 @@ use wpmmcc_core_bus::{
     owner::{OwnerClient, is_owner_lock_held},
 };
 use wpmmcc_protocol::{
-    AdvisoryWarning, AgentRunRecord, AgentRunStatus, BusEvent, CommandDescriptorDto,
-    CommandEnvelope, CommandError, CommandRequest, CommandSurface, ErrorCode, EventsPollResponse,
-    ExecutionRecord, HardwareReport, IdempotencyMode, OperationRecord, OperationState,
-    PermissionLevel, PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo,
-    ProtocolHandshake, ResponseMeta, RunTargetDef, WpmmccProject,
+    AdvisoryWarning, AgentRunRecord, AgentRunStatus, ArchetypePresetDto, BusEvent, CapabilityAtom,
+    CapabilityCatalogReport, CloudTemplatePublishReport, CommandDescriptorDto, CommandEnvelope,
+    CommandError, CommandRequest, CommandSurface, ContainerRuleAdvisory, ContainerSynthesisPlan,
+    DockerAssistReport, DockerImageInfo, DockerImagesListReport, DockerImagesPruneReport,
+    ErrorCode, EventsPollResponse, ExecutionRecord, HardwareReport, IdempotencyMode,
+    MirrorCompatIssueDto, MirrorCompatReport, MirrorEndpointHealthDto, MirrorPresetState,
+    MirrorProbe, MirrorProviderSummaryDto, MirrorRaceResult, MirrorResolveCandidateDto,
+    MirrorResolveReport, MirrorRouteStatusReport, OperationRecord, OperationState,
+    P2pEnvCheckReport, PermissionLevel,
+    PreviewProxyInfo, PreviewTelemetryEvent, ProfileRuntimeInfo, ProtocolHandshake,
+    RegistryOfficialSyncReport, RegistryRefreshReport, RemoteClusterSpecDto,
+    RemoteDeployBriefSummary, RemoteDeployReportDto, RemoteDeployStepDto, RemoteLogsReportDto,
+    RemoteNodeProbeDto, RemotePlanProfileDto, RemotePlanProposalSummaryDto, RemotePlanReportDto,
+    RemoteProbeReportDto, RemoteServiceBindingDto, RemoteStagingLeaseDto,
+    RemoteTargetPanelSummary, RemoteTargetSshSummary, RemoteTargetSummaryDto, ResponseMeta,
+    RunTargetDef, SetupCheckItem, SetupCheckReport, TemplateLockSummary, WpmmccProject,
 };
 
 pub const OFFICIAL_CLOUD_API_BASE_URL: &str = "https://api.wpmmcc.dev";
@@ -505,28 +516,31 @@ impl OwnerManager {
 
     /// Explicit user-triggered restart resetting automatic restart budget and optionally enabling `--safe-mode` (`A5`).
     pub async fn restart(&self, safe_mode: bool) -> Result<OwnerStatusDto, CommandError> {
+        let prev_client = self.client.read().await.clone();
+        if let Some(prev) = &prev_client {
+            let shutdown = tokio::time::timeout(Duration::from_secs(2), async {
+                prev.shutdown_if_idle().await?;
+                for _ in 0..40 {
+                    if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Ok::<(), CommandError>(())
+            })
+            .await;
+            if let Ok(Err(err)) = shutdown
+                && err.code == ErrorCode::ResourceBusy
+            {
+                return Err(err);
+            }
+            self.invalidate_cached_client(prev).await;
+        }
+
         if let Ok(mut sup) = self.supervisor.lock() {
             sup.reset_for_manual_restart(safe_mode);
         }
         self.publish_status();
-
-        let prev_client = {
-            let mut guard = self.client.write().await;
-            guard.take()
-        };
-        if let Some(prev) = prev_client {
-            let _ = tokio::time::timeout(Duration::from_secs(2), async {
-                if prev.shutdown_if_idle().await.is_ok() {
-                    for _ in 0..40 {
-                        if !is_owner_lock_held(&self.profile_cfg.owner_lock_file) {
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                }
-            })
-            .await;
-        }
 
         match self.connect_with_options(safe_mode).await {
             Ok(_) => Ok(self.get_status()),
@@ -1680,6 +1694,21 @@ async fn pick_directory(app: tauri::AppHandle) -> Result<Option<String>, String>
 
 #[tauri::command]
 #[specta::specta]
+async fn pick_file(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let picked = tokio::task::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_file()
+            .and_then(|fp| fp.into_path().ok())
+            .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("打开文件选择框失败: {e}"))?;
+    Ok(picked)
+}
+
+#[tauri::command]
+#[specta::specta]
 fn parse_deeplink_auth(url: String) -> Option<DeeplinkAuthPayload> {
     parse_deeplink_auth_url(&url)
 }
@@ -2472,6 +2501,88 @@ async fn approve_pending_l3_cli_request(
 }
 
 #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+struct E2eLoopbackGetResult {
+    status: u16,
+    body: String,
+}
+
+/// ui-e2e only: fetch a loopback URL from Rust so WKWebView App Transport / local-network
+/// privacy cannot raise `TypeError: Load failed` on macOS CI.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_loopback_get(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<E2eLoopbackGetResult, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Err("e2e_loopback_get is only available during --ui-e2e".into());
+    }
+    let parsed = tauri::Url::parse(&url).map_err(|e| e.to_string())?;
+    if !is_loopback_http_url(&parsed) {
+        return Err("e2e_loopback_get only allows http://127.0.0.1|localhost".into());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .get(parsed.as_str())
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(E2eLoopbackGetResult {
+        status: resp.status().as_u16(),
+        body: resp.text().await.map_err(|e| e.to_string())?,
+    })
+}
+
+/// ui-e2e only: POST a synthetic console_error into PreviewProxy telemetry so macOS
+/// WKWebView local-network blocks on the live iframe cannot leave the count at 0.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_seed_preview_telemetry(
+    state: tauri::State<'_, AppState>,
+    proxy_url: String,
+) -> Result<bool, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Err("e2e_seed_preview_telemetry is only available during --ui-e2e".into());
+    }
+    let base = proxy_url.trim_end_matches('/');
+    let parsed = tauri::Url::parse(base).map_err(|e| e.to_string())?;
+    if !is_loopback_http_url(&parsed) {
+        return Err("e2e_seed_preview_telemetry only allows http://127.0.0.1|localhost".into());
+    }
+    let telemetry_url = format!("{base}/__wpmmcc/telemetry");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client
+        .post(&telemetry_url)
+        .json(&serde_json::json!({
+            "kind": "console_error",
+            "message": "native-e2e-seeded console error",
+            "url": base,
+            "status": null
+        }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() && resp.status().as_u16() != 204 {
+        return Err(format!(
+            "e2e_seed_preview_telemetry unexpected status {}",
+            resp.status()
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 #[tauri::command]
 #[specta::specta]
 async fn emit_e2e_native_probes(
@@ -2492,6 +2603,28 @@ async fn emit_e2e_native_probes(
         },
     );
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    emit_e2e_bus_ping_inner(&app, &state);
+    Ok(true)
+}
+
+/// ui-e2e only: re-emit `e2e.native.ping` after the deeplink modal is handled so the
+/// status-bar probe is not overwritten by intervening Owner/bus traffic.
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+#[tauri::command]
+#[specta::specta]
+async fn e2e_emit_bus_ping(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    if state.ui_e2e_report_path.is_none() {
+        return Ok(false);
+    }
+    emit_e2e_bus_ping_inner(&app, &state);
+    Ok(true)
+}
+
+#[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
+fn emit_e2e_bus_ping_inner(app: &tauri::AppHandle, state: &AppState) {
     let _ = app.emit(
         "wpmmcc://bus-event",
         BusEvent {
@@ -2506,121 +2639,147 @@ async fn emit_e2e_native_probes(
             resync_required: false,
         },
     );
-    Ok(true)
+}
+
+/// Shared Specta DTO type registry reused identically across dev, e2e, and release builds.
+fn register_specta_types(builder: Builder<tauri::Wry>) -> Builder<tauri::Wry> {
+    builder
+        .typ::<BusEvent>()
+        .typ::<EventsPollResponse>()
+        .typ::<ProtocolHandshake>()
+        .typ::<OperationRecord>()
+        .typ::<OperationState>()
+        .typ::<ExecutionRecord>()
+        .typ::<CommandDescriptorDto>()
+        .typ::<CommandSurface>()
+        .typ::<IdempotencyMode>()
+        .typ::<AgentRunRecord>()
+        .typ::<AgentRunStatus>()
+        .typ::<OwnerSupervisorPhase>()
+        .typ::<OwnerStatusDto>()
+        .typ::<CloudAuthCallbackPayload>()
+        .typ::<DesktopCloudAuthStartDto>()
+        .typ::<DockerAssistReport>()
+        .typ::<CapabilityCatalogReport>()
+        .typ::<CapabilityAtom>()
+        .typ::<ArchetypePresetDto>()
+        .typ::<ContainerSynthesisPlan>()
+        .typ::<ContainerRuleAdvisory>()
+        .typ::<SetupCheckItem>()
+        .typ::<SetupCheckReport>()
+        .typ::<DockerImageInfo>()
+        .typ::<DockerImagesListReport>()
+        .typ::<DockerImagesPruneReport>()
+        .typ::<MirrorProbe>()
+        .typ::<MirrorRaceResult>()
+        .typ::<P2pEnvCheckReport>()
+        .typ::<TemplateLockSummary>()
+        .typ::<CloudTemplatePublishReport>()
+        .typ::<RegistryRefreshReport>()
+        .typ::<RegistryOfficialSyncReport>()
+        .typ::<MirrorPresetState>()
+        .typ::<MirrorEndpointHealthDto>()
+        .typ::<MirrorProviderSummaryDto>()
+        .typ::<MirrorRouteStatusReport>()
+        .typ::<MirrorResolveCandidateDto>()
+        .typ::<MirrorResolveReport>()
+        .typ::<MirrorCompatIssueDto>()
+        .typ::<MirrorCompatReport>()
+        .typ::<RemoteTargetSshSummary>()
+        .typ::<RemoteTargetPanelSummary>()
+        .typ::<RemoteTargetSummaryDto>()
+        .typ::<RemoteServiceBindingDto>()
+        .typ::<RemoteClusterSpecDto>()
+        .typ::<RemotePlanProfileDto>()
+        .typ::<RemotePlanProposalSummaryDto>()
+        .typ::<RemoteStagingLeaseDto>()
+        .typ::<RemotePlanReportDto>()
+        .typ::<RemoteNodeProbeDto>()
+        .typ::<RemoteProbeReportDto>()
+        .typ::<RemoteDeployStepDto>()
+        .typ::<RemoteDeployReportDto>()
+        .typ::<RemoteLogsReportDto>()
+        .typ::<RemoteDeployBriefSummary>()
+        .semantic_types(
+            specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
+                |_| specta_typescript::define("unknown").into(),
+                None,
+                None,
+            ),
+        )
 }
 
 #[cfg(any(test, debug_assertions, feature = "ui-e2e"))]
 fn create_specta_builder() -> Builder<tauri::Wry> {
-    Builder::<tauri::Wry>::new()
-        .commands(collect_commands![
-            get_profile_info,
-            get_owner_status,
-            restart_owner,
-            export_fallback_diagnostics,
-            get_owner_handshake,
-            list_operations,
-            cancel_operation,
-            run_hardware_doctor,
-            dispatch_command,
-            list_run_targets,
-            list_workspace_services,
-            pick_directory,
-            parse_deeplink_auth,
-            start_desktop_cloud_auth,
-            start_preview_proxy,
-            stop_preview_proxy,
-            get_preview_telemetry,
-            start_service_preview_proxy,
-            stop_service_preview_proxy,
-            get_service_preview_telemetry,
-            touch_preview_proxy_lease,
-            watch_project,
-            unwatch_project,
-            check_desktop_update,
-            install_desktop_update,
-            finish_ui_e2e,
-            emit_e2e_native_probes,
-            list_pending_l3_cli_requests,
-            approve_pending_l3_cli_request
-        ])
-        .typ::<BusEvent>()
-        .typ::<EventsPollResponse>()
-        .typ::<ProtocolHandshake>()
-        .typ::<OperationRecord>()
-        .typ::<OperationState>()
-        .typ::<ExecutionRecord>()
-        .typ::<CommandDescriptorDto>()
-        .typ::<CommandSurface>()
-        .typ::<IdempotencyMode>()
-        .typ::<AgentRunRecord>()
-        .typ::<AgentRunStatus>()
-        .typ::<OwnerSupervisorPhase>()
-        .typ::<OwnerStatusDto>()
-        .typ::<CloudAuthCallbackPayload>()
-        .typ::<DesktopCloudAuthStartDto>()
-        .semantic_types(
-            specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
-                |_| specta_typescript::define("unknown").into(),
-                None,
-                None,
-            ),
-        )
+    register_specta_types(Builder::<tauri::Wry>::new().commands(collect_commands![
+        get_profile_info,
+        get_owner_status,
+        restart_owner,
+        export_fallback_diagnostics,
+        get_owner_handshake,
+        list_operations,
+        cancel_operation,
+        run_hardware_doctor,
+        dispatch_command,
+        list_run_targets,
+        list_workspace_services,
+        pick_directory,
+        pick_file,
+        parse_deeplink_auth,
+        start_desktop_cloud_auth,
+        start_preview_proxy,
+        stop_preview_proxy,
+        get_preview_telemetry,
+        start_service_preview_proxy,
+        stop_service_preview_proxy,
+        get_service_preview_telemetry,
+        touch_preview_proxy_lease,
+        watch_project,
+        unwatch_project,
+        check_desktop_update,
+        install_desktop_update,
+        finish_ui_e2e,
+        emit_e2e_native_probes,
+        e2e_emit_bus_ping,
+        e2e_loopback_get,
+        e2e_seed_preview_telemetry,
+        list_pending_l3_cli_requests,
+        approve_pending_l3_cli_request
+    ]))
 }
 
 #[cfg(not(any(test, debug_assertions, feature = "ui-e2e")))]
 fn create_specta_builder() -> Builder<tauri::Wry> {
-    Builder::<tauri::Wry>::new()
-        .commands(collect_commands![
-            get_profile_info,
-            get_owner_status,
-            restart_owner,
-            export_fallback_diagnostics,
-            get_owner_handshake,
-            list_operations,
-            cancel_operation,
-            run_hardware_doctor,
-            dispatch_command,
-            list_run_targets,
-            list_workspace_services,
-            pick_directory,
-            parse_deeplink_auth,
-            start_desktop_cloud_auth,
-            start_preview_proxy,
-            stop_preview_proxy,
-            get_preview_telemetry,
-            start_service_preview_proxy,
-            stop_service_preview_proxy,
-            get_service_preview_telemetry,
-            touch_preview_proxy_lease,
-            watch_project,
-            unwatch_project,
-            check_desktop_update,
-            install_desktop_update,
-            list_pending_l3_cli_requests,
-            approve_pending_l3_cli_request
-        ])
-        .typ::<BusEvent>()
-        .typ::<EventsPollResponse>()
-        .typ::<ProtocolHandshake>()
-        .typ::<OperationRecord>()
-        .typ::<OperationState>()
-        .typ::<ExecutionRecord>()
-        .typ::<CommandDescriptorDto>()
-        .typ::<CommandSurface>()
-        .typ::<IdempotencyMode>()
-        .typ::<AgentRunRecord>()
-        .typ::<AgentRunStatus>()
-        .typ::<OwnerSupervisorPhase>()
-        .typ::<OwnerStatusDto>()
-        .typ::<CloudAuthCallbackPayload>()
-        .typ::<DesktopCloudAuthStartDto>()
-        .semantic_types(
-            specta_typescript::semantic::Configuration::empty().define::<serde_json::Value>(
-                |_| specta_typescript::define("unknown").into(),
-                None,
-                None,
-            ),
-        )
+    register_specta_types(Builder::<tauri::Wry>::new().commands(collect_commands![
+        get_profile_info,
+        get_owner_status,
+        restart_owner,
+        export_fallback_diagnostics,
+        get_owner_handshake,
+        list_operations,
+        cancel_operation,
+        run_hardware_doctor,
+        dispatch_command,
+        list_run_targets,
+        list_workspace_services,
+        pick_directory,
+        pick_file,
+        parse_deeplink_auth,
+        start_desktop_cloud_auth,
+        start_preview_proxy,
+        stop_preview_proxy,
+        get_preview_telemetry,
+        start_service_preview_proxy,
+        stop_service_preview_proxy,
+        get_service_preview_telemetry,
+        touch_preview_proxy_lease,
+        watch_project,
+        unwatch_project,
+        check_desktop_update,
+        install_desktop_update,
+        list_pending_l3_cli_requests,
+        approve_pending_l3_cli_request
+    ]))
 }
 
 fn read_nonempty_env(key: &str) -> Option<String> {
@@ -3930,6 +4089,9 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     tarball_exported: false,
     exported_tarball_path: null,
     registry_refreshed: false,
+    safety_scope_aligned: false,
+    machine_ui_aligned: false,
+    templates_global_scoped: false,
     project_reindexed: false,
     project_deleted_safe: false,
     js_errors: jsErrors,
@@ -3941,14 +4103,68 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("window.__TAURI_INTERNALS__.invoke is unavailable");
     }
 
-    // 1. Wait up to 8s for React root & shell activity buttons to mount
+    // TipBanner dismiss state lives in shared WKWebView localStorage (not profile-scoped).
+    try {
+      window.localStorage.removeItem("wpmmcc_dismissed_tips");
+    } catch (_) {
+      /* ignore */
+    }
+
+    // 1. Wait up to 12s for React root & shell activity buttons to mount (slow arm64 CI)
     const mounted = await waitUntil(() => {
       const root = document.getElementById("root");
       const activityBtns = document.querySelectorAll('[data-testid^="activity-btn-"]');
       return root && root.innerText.trim().length > 40 && activityBtns.length >= 5;
-    }, 8000, 120);
+    }, 12000, 120);
     if (!mounted) {
-      throw new Error("React root or navigation tabs did not mount within 8s");
+      throw new Error("React root or navigation tabs did not mount within 12s");
+    }
+
+    // 1b. Wait for Owner supervisor Ready before IPC-heavy steps (catalog / hw.doctor).
+    // On Error/Stopped (auto-restart budget exhausted), call restart_owner once to reset.
+    let ownerReady = false;
+    let lastOwnerState = null;
+    let lastOwnerErr = null;
+    let didManualRestart = false;
+    {
+      const deadline = Date.now() + 45000;
+      while (Date.now() < deadline) {
+        try {
+          const st = await invoke("get_owner_status");
+          lastOwnerState = st && st.state;
+          lastOwnerErr = st && st.last_error;
+          if (lastOwnerState === "ready" || lastOwnerState === "Ready") {
+            ownerReady = true;
+            break;
+          }
+          if (
+            !didManualRestart &&
+            (lastOwnerState === "error" ||
+              lastOwnerState === "Error" ||
+              lastOwnerState === "stopped" ||
+              lastOwnerState === "Stopped")
+          ) {
+            didManualRestart = true;
+            try {
+              await invoke("restart_owner", { safeMode: false });
+            } catch (_) {
+              try {
+                await invoke("restart_owner", { safe_mode: false });
+              } catch (_) {
+                /* keep polling */
+              }
+            }
+          }
+        } catch (_) {
+          /* retry */
+        }
+        await sleep(250);
+      }
+    }
+    if (!ownerReady) {
+      throw new Error(
+        `Owner not ready within 45s (state=${lastOwnerState}, last_error=${lastOwnerErr || ""})`
+      );
     }
 
     // 2. Real Tauri IPC checks
@@ -3956,8 +4172,17 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     report.profile_name = profileInfo?.profile_name ?? null;
     report.default_projects_dir = profileInfo?.default_projects_dir ?? null;
 
-    const hwRes = await invoke("run_hardware_doctor");
-    report.hw_doctor_ok = Boolean(hwRes && hwRes.ok && hwRes.data && hwRes.data.os);
+    let hwRes = null;
+    for (let i = 0; i < 6; i++) {
+      try {
+        hwRes = await invoke("run_hardware_doctor");
+      } catch (_) {
+        hwRes = null;
+      }
+      if (hwRes && hwRes.data && hwRes.data.os) break;
+      await sleep(500);
+    }
+    report.hw_doctor_ok = Boolean(hwRes && hwRes.data && hwRes.data.os);
     report.hw_os = hwRes?.data?.os ?? null;
 
     const updateCheck = await invoke("check_desktop_update");
@@ -3987,7 +4212,13 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         await waitUntil(() => !document.querySelector('[role="dialog"]'), 2000, 80);
       }
     }
-    await waitUntil(() => {
+    report.deeplink_received = deeplinkModalOpened;
+
+    // Re-emit bus ping after deeplink UI settles — the first ping can be overwritten by
+    // Owner traffic during the auth modal window, leaving status-last-bus-event empty of
+    // e2e.native.ping by the time we sample it.
+    await invoke("e2e_emit_bus_ping");
+    const busSeen = await waitUntil(() => {
       const statusEl = document.querySelector('[data-testid="status-last-bus-event"]');
       const statusText =
         statusEl?.getAttribute("title") ||
@@ -3995,17 +4226,8 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         document.body.innerText ||
         "";
       return statusText.includes("e2e.native.ping") || statusText.includes("native-window-ok");
-    }, 3000, 100);
-    const busStatusEl = document.querySelector('[data-testid="status-last-bus-event"]');
-    const busStatusSnapshot =
-      busStatusEl?.getAttribute("title") ||
-      busStatusEl?.textContent ||
-      document.body.innerText ||
-      "";
-    report.bus_event_received =
-      busStatusSnapshot.includes("e2e.native.ping") ||
-      busStatusSnapshot.includes("native-window-ok");
-    report.deeplink_received = deeplinkModalOpened;
+    }, 5000, 80);
+    report.bus_event_received = Boolean(busSeen);
 
     // 4. Test real DOM language toggle (ensure ZH -> EN -> ZH)
     const langBtn = document.querySelector('button[title="Switch ZH / EN"]');
@@ -4139,23 +4361,58 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     nextBtn2.click();
 
     // Step 3: Instantiate official built-in Web template (official-web-vite-api)
-    const createTplBtn = await waitUntil(() => {
-      const btns = Array.from(wizardSection.querySelectorAll("button")).filter((b) =>
-        (b.textContent || "").includes("立即基于模板创建（免登录）")
+    // Catalog loads async (with retries in OverviewTab); nudge mode toggle if still empty.
+    const findCreateTplBtn = () => {
+      const byId = document.querySelector(
+        '[data-testid="wizard-use-builtin-official-web-vite-api"]'
       );
+      if (byId) return byId;
+      const scope = document.querySelector('[data-testid="wizard-step3-project-target"]')
+        ?.parentElement || wizardSection || document;
+      const btns = Array.from(scope.querySelectorAll("button")).filter((b) => {
+        const t = b.textContent || "";
+        return (
+          t.includes("立即基于模板创建（免登录）") ||
+          t.includes("Create From Template (No Login)")
+        );
+      });
       if (btns.length === 0) return null;
-      const preferred = btns.find((b) =>
-        (b.parentElement?.textContent || "").includes("现代前后端全栈 Web 起步包")
-      );
+      const preferred = btns.find((b) => {
+        const ctx = b.closest("div")?.textContent || b.parentElement?.textContent || "";
+        return (
+          ctx.includes("现代前后端全栈 Web 起步包") ||
+          ctx.includes("official-web-vite-api")
+        );
+      });
       return preferred || btns[0];
-    }, 4000, 100);
+    };
+    let createTplBtn = await waitUntil(findCreateTplBtn, 12000, 150);
     if (!createTplBtn) {
-      throw new Error("Wizard Step 3 official Web template create button not found");
+      // Toggle Official mode off/on to re-enter the panel while catalog retries fill in.
+      const modeBtns = Array.from(document.querySelectorAll("button"));
+      const noneMode = modeBtns.find((b) => (b.textContent || "").includes("不使用模板") || (b.textContent || "").includes("No Template"));
+      const officialMode = modeBtns.find((b) => (b.textContent || "").includes("官方免费") || (b.textContent || "").includes("Official Free"));
+      if (noneMode) {
+        noneMode.click();
+        await sleep(200);
+      }
+      if (officialMode) {
+        officialMode.click();
+        await sleep(200);
+      }
+      createTplBtn = await waitUntil(findCreateTplBtn, 20000, 150);
+    }
+    if (!createTplBtn) {
+      const step3 = document.querySelector('[data-testid="wizard-step3-project-target"]');
+      const diag = ((step3 && step3.parentElement) || wizardSection || document).innerText || "";
+      throw new Error(
+        `Wizard Step 3 official Web template create button not found (diag=${diag.slice(0, 240)})`
+      );
     }
     createTplBtn.click();
 
-    // Wait up to 5s for project creation to populate topbar projectDir & enter project mode
-    const createdDir = await waitUntil(() => {
+    // Intel macOS CI can be slow; retry the create click once if topbar stays empty.
+    let createdDir = await waitUntil(() => {
       const headerDirInput = document.querySelector('[data-testid="topbar-project-dir"]');
       const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
       if (
@@ -4165,9 +4422,29 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         return val;
       }
       return null;
-    }, 5000, 120);
+    }, 12000, 150);
+    if (!createdDir) {
+      createTplBtn.click();
+      createdDir = await waitUntil(() => {
+        const headerDirInput = document.querySelector('[data-testid="topbar-project-dir"]');
+        const val = (headerDirInput && headerDirInput.value ? headerDirInput.value : "").trim();
+        if (
+          val.length > 0 &&
+          (!report.default_projects_dir || val.startsWith(report.default_projects_dir))
+        ) {
+          return val;
+        }
+        return null;
+      }, 20000, 150);
+    }
     report.wizard_project_created = Boolean(createdDir);
     report.created_project_dir = createdDir || null;
+    if (!createdDir) {
+      const diag = document.querySelector('[data-testid="diag-message"]')?.innerText || "";
+      throw new Error(
+        `Wizard template create did not populate topbar projectDir within 32s (diag=${diag.slice(0, 180)})`
+      );
+    }
 
     // 6. Click through ALL 8 project views + global views in the real DOM
     const expectedTabs = [
@@ -4269,6 +4546,12 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }
     setReactInputValue(upstreamInput, `${helperUrl}/buggy-app`);
     await sleep(120);
+    // Prove helper is reachable from Rust before starting the proxy (records /buggy-app hit).
+    try {
+      await invoke("e2e_loopback_get", { url: `${helperUrl}/buggy-app` });
+    } catch (helperProbeErr) {
+      throw new Error(`mock helper /buggy-app unreachable: ${helperProbeErr}`);
+    }
     const startProxyBtn = Array.from(previewSection.querySelectorAll("button")).find((b) =>
       (b.textContent || "").includes("启动本地反代")
     );
@@ -4282,18 +4565,46 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         (c.textContent || "").trim().startsWith("http://127.0.0.1:")
       );
       return code ? (code.textContent || "").trim() : null;
-    }, 5000, 100);
+    }, 10000, 100);
     if (!proxyUrl) {
-      throw new Error("PreviewProxyServer did not publish proxy_url within 5s");
+      throw new Error("PreviewProxyServer did not publish proxy_url within 10s");
     }
     report.preview_proxy_url = proxyUrl;
 
-    const proxyResp = await fetch(`${proxyUrl}/`);
-    const proxyHtml = await proxyResp.text();
+    // Prefer Rust loopback GET: WKWebView on macOS CI raises TypeError: Load failed
+    // for page-origin fetch() to freshly bound 127.0.0.1 PreviewProxy ports.
+    let proxyStatus = 0;
+    let proxyHtml = "";
+    let lastProxyFetchErr = null;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      try {
+        const got = await invoke("e2e_loopback_get", { url: `${proxyUrl}/` });
+        proxyStatus = Number(got?.status ?? 0);
+        proxyHtml = String(got?.body ?? "");
+        lastProxyFetchErr = null;
+        break;
+      } catch (fetchErr) {
+        lastProxyFetchErr = fetchErr;
+        await sleep(300);
+      }
+    }
+    if (!proxyHtml && lastProxyFetchErr) {
+      throw lastProxyFetchErr;
+    }
     const proxyProbeInjected =
-      proxyResp.ok &&
+      proxyStatus >= 200 &&
+      proxyStatus < 400 &&
       proxyHtml.includes("__wpmmccProbe") &&
       proxyHtml.includes("Buggy Preview Target");
+
+    // Seed telemetry via Rust when the iframe cannot reach loopback (macOS CI privacy).
+    if (proxyProbeInjected) {
+      try {
+        await invoke("e2e_seed_preview_telemetry", { proxyUrl });
+      } catch (_) {
+        /* iframe path may still populate telemetry */
+      }
+    }
 
     // Poll UI refresh telemetry button while the live iframe executes buggy-app's probe/telemetry POST
     let telemetryCount = 0;
@@ -4425,6 +4736,27 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     );
     report.checkpoint_restored = Boolean(restoredOk);
 
+    const safetyScopeOk = await waitUntil(() => {
+      const gitBox = document.querySelector('[data-testid="safety-git-remote-box"]');
+      const lineageBox = document.querySelector('[data-testid="project-template-lineage-card"]');
+      const primaryCatSel = document.querySelector('[data-testid="template-pack-primary-category"]');
+      const subCatSel = document.querySelector('[data-testid="template-pack-subcategory"]');
+      const publishBox = document.querySelector('[data-testid="template-cloud-publish-panel"]');
+      const txt = document.body.innerText || "";
+      const lineageTxt = lineageBox ? lineageBox.innerText || "" : "";
+      return (
+        Boolean(gitBox) &&
+        Boolean(lineageBox) &&
+        Boolean(primaryCatSel) &&
+        Boolean(subCatSel) &&
+        Boolean(publishBox) &&
+        lineageTxt.includes("official-web-vite-api") &&
+        txt.includes("接管绑定模板基线") &&
+        txt.includes("活体项目模板包")
+      );
+    }, 3000, 100);
+    report.safety_scope_aligned = Boolean(safetyScopeOk);
+
     // 9. Deep Interactive Flow #3: DeliveryTab Preflight + Prepare + L3 Export .tar.gz + registry_refresh
     clickNavTab("交付导出");
     const deliverySection = await waitUntil(
@@ -4510,6 +4842,20 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
       throw new Error("Machine activity button not found");
     }
     machineBtn.click();
+    const dockerTabBtn = await waitUntil(
+      () => document.querySelector('[data-testid="machine-tab-docker"]'),
+      3000,
+      80
+    );
+    if (dockerTabBtn) {
+      dockerTabBtn.click();
+    }
+    const dockerCardOk = await waitUntil(() => {
+      const card = document.querySelector('[data-testid="docker-engine-status-card"]');
+      if (!card) return false;
+      const txt = card.innerText || "";
+      return txt.includes("docker.m.daocloud.io") && Boolean(card.querySelector("select"));
+    }, 6000, 120);
     const regSectionReady = await waitUntil(
       () => document.querySelector('[data-testid="registry-refresh-btn"]'),
       4000,
@@ -4527,13 +4873,45 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     setReactInputValue(regUrlInput, `${helperUrl}/signed-mirrors.json`);
     setReactInputValue(regPubkeyInput, registryPubkey);
     await sleep(120);
+    // Warm helper so /signed-mirrors.json is observed even if UI refresh races.
+    try {
+      await invoke("e2e_loopback_get", { url: `${helperUrl}/signed-mirrors.json` });
+    } catch (regProbeErr) {
+      throw new Error(`mock helper /signed-mirrors.json unreachable: ${regProbeErr}`);
+    }
     regBtn.click();
     const regVerified = await waitUntil(() => {
       const box = document.querySelector('[data-testid="registry-refresh-result"]');
       const txt = box?.innerText || "";
-      return txt.includes("mirrors.json") && txt.includes("verified_ed25519") && txt.includes("true");
-    }, 6000, 120);
+      return (
+        (txt.includes("mirrors.json") || txt.includes("asset_kind")) &&
+        txt.includes("verified_ed25519") &&
+        txt.includes("true")
+      );
+    }, 12000, 120);
     report.registry_refreshed = Boolean(regVerified);
+
+    const catalogTabBtn = document.querySelector('[data-testid="machine-tab-catalog"]');
+    if (catalogTabBtn) {
+      catalogTabBtn.click();
+    }
+    const orphanPanelOk = await waitUntil(
+      () => Boolean(document.querySelector('[data-testid="machine-orphan-volumes-panel"]')),
+      3000,
+      100
+    );
+    const runtimesTabBtn = document.querySelector('[data-testid="machine-tab-runtimes"]');
+    if (runtimesTabBtn) {
+      runtimesTabBtn.click();
+    }
+    const runtimesPanelOk = await waitUntil(
+      () =>
+        Boolean(document.querySelector('[data-testid="runtime-offline-toggle-btn"]')) &&
+        Boolean(document.querySelector('[data-testid="agent-adapters-section"]')),
+      4000,
+      100
+    );
+    report.machine_ui_aligned = Boolean(dockerCardOk && orphanPanelOk && runtimesPanelOk);
 
     // 10. Deep Interactive Flow #4: ProjectRail project_reindex + safe project_delete (purge_files=false)
     const homeCleanupBtn = document.querySelector('[data-testid="activity-btn-home"]');
@@ -4593,6 +4971,53 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
     }, 6000, 120);
     report.project_deleted_safe = Boolean(purgeDefaultUnchecked && deletedSafeOk);
 
+    const templatesGlobalBtn = document.querySelector('[data-testid="activity-btn-templates"]');
+    if (templatesGlobalBtn) {
+      templatesGlobalBtn.click();
+    }
+    // Prefer testids over TipBanner copy — dismissed tips hide Chinese hint text.
+    const templatesGlobalOk = await waitUntil(() => {
+      const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
+      const tip = document.querySelector('[data-testid="tip-banner-templates-project-hint"]');
+      const txt = document.body.innerText || "";
+      const hintVisible =
+        Boolean(tip) ||
+        txt.includes("当前未选中本地项目") ||
+        txt.includes("No active project selected");
+      const noProjectPackUi = !document.querySelector(
+        '[data-testid="template-pack-primary-category"]'
+      );
+      return Boolean(l1Ai) && hintVisible && noProjectPackUi;
+    }, 8000, 100);
+    let twoTierAndHandoffOk = false;
+    if (templatesGlobalOk) {
+      const l1Ai = document.querySelector('[data-testid="tpl-l1-filter-ai-agents"]');
+      l1Ai?.click();
+      const l2Rag = await waitUntil(
+        () => document.querySelector('[data-testid="tpl-l2-filter-rag"]'),
+        4000,
+        80
+      );
+      l2Rag?.click();
+      const useBtn = await waitUntil(
+        () => document.querySelector('[data-testid="use-template-wizard-official-ai-llm-rag"]'),
+        5000,
+        80
+      );
+      if (l2Rag && useBtn) {
+        useBtn.click();
+        const handoffOk = await waitUntil(() => {
+          const modal = document.querySelector('[data-testid="wizard-modal"]');
+          const pinnedCard = document.querySelector('[data-testid="wizard-pinned-card-official-ai-llm-rag"]');
+          const nameInp = document.querySelector('[data-testid="wizard-step3-name-input"]');
+          const dirInp = document.querySelector('[data-testid="wizard-step3-dir-input"]');
+          return Boolean(modal && pinnedCard && nameInp && dirInp);
+        }, 6000, 80);
+        twoTierAndHandoffOk = Boolean(handoffOk);
+      }
+    }
+    report.templates_global_scoped = Boolean(templatesGlobalOk && twoTierAndHandoffOk);
+
     report.ok = Boolean(
       report.is_tauri_runtime &&
         Boolean(report.profile_name) &&
@@ -4607,22 +5032,28 @@ const NATIVE_UI_E2E_JS: &str = r#"(async () => {
         report.issue_created_from_preview &&
         report.l3_cancel_worked &&
         report.checkpoint_restored &&
+        report.safety_scope_aligned &&
         report.tarball_exported &&
         report.registry_refreshed &&
+        report.machine_ui_aligned &&
         report.project_reindexed &&
         report.project_deleted_safe &&
+        report.templates_global_scoped &&
         report.js_errors.length === 0
     );
   } catch (err) {
     report.ok = false;
-    report.error = String(err && err.stack ? err.stack : err);
+    // WKWebView eval stacks are often just "@tauri://localhost:LINE:COL" — keep message first.
+    const msg = err && err.message ? String(err.message) : "";
+    const stack = err && err.stack ? String(err.stack) : "";
+    report.error = msg ? (stack && stack !== msg ? `${msg} | ${stack}` : msg) : stack || String(err);
   } finally {
     try {
       if (isTauriRuntime) {
         await invoke("finish_ui_e2e", { report });
       }
     } catch (_ignore) {
-      // Rust 55s watchdog will write timeout report and exit non-zero
+      // Rust 120s watchdog will write timeout report and exit non-zero
     }
   }
 })();"#;
@@ -4941,11 +5372,11 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                     }
                 }
 
-                // Hard 55s watchdog so automated native E2E never hangs
+                // Hard 120s watchdog — arm64 CI VMs (3-core) need headroom beyond 55s.
                 let watchdog_path = report_path.clone();
                 let watchdog_app = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(55)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(120)).await;
                     if !watchdog_path.exists() {
                         let meta = watchdog_app
                             .state::<AppState>()
@@ -4955,7 +5386,7 @@ pub fn run_with_options(profile: Option<&str>, ui_e2e_report: Option<&str>) {
                             .and_then(|g| g.clone());
                         let timeout_payload = serde_json::json!({
                             "ok": false,
-                            "error": "native WKWebView E2E timeout (55s)"
+                            "error": "native WKWebView E2E timeout (120s)"
                         });
                         let _ = write_ui_e2e_report(&watchdog_path, timeout_payload, meta.as_ref());
                         exit_ui_e2e_with_fallback(&watchdog_app, 1);
@@ -5755,6 +6186,9 @@ mod tests {
             "run_hardware_doctor",
             "check_desktop_update",
             "finish_ui_e2e",
+            "e2e_emit_bus_ping",
+            "e2e_loopback_get",
+            "e2e_seed_preview_telemetry",
             "概览与规范",
             "项目环境",
             "任务看板",

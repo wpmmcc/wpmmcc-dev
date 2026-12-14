@@ -1,0 +1,48 @@
+{
+  "version": "pending",
+  "publisher": "wpmmcc-dev",
+  "artifacts": [
+    {
+      "id": "win-x64",
+      "filename": "wpmmcc-dev_win-x64.exe",
+      "sha256": "",
+      "sizeLabel": "—",
+      "available": false
+    },
+    {
+      "id": "win-arm64",
+      "filename": "wpmmcc-dev_win-arm64.exe",
+      "sha256": "",
+      "sizeLabel": "—",
+      "available": false
+    },
+    {
+      "id": "darwin-x64",
+      "filename": "wpmmcc-dev_darwin-x64.dmg",
+      "sha256": "",
+      "sizeLabel": "—",
+      "available": false
+    },
+    {
+      "id": "darwin-arm64",
+      "filename": "wpmmcc-dev_darwin-arm64.dmg",
+      "sha256": "",
+      "sizeLabel": "—",
+      "available": false
+    },
+    {
+      "id": "linux-x64",
+      "filename": "wpmmcc-dev_linux-x64.deb",
+      "sha256": "",
+      "sizeLabel": "—",
+      "available": false
+    },
+    {
+      "id": "linux-arm64",
+      "filename": "wpmmcc-dev_linux-arm64.deb",
+      "sha256": "",
+      "sizeLabel": "—",
+      "available": false
+    }
+  ]
+}

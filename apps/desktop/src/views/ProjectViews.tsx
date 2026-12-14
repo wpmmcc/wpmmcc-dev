@@ -1,5 +1,7 @@
 import { ShieldAlert, ShieldCheck } from "lucide-react";
 import type { HardwareReport_Serialize } from "../bindings";
+import AssociatedResourcesPanel from "../components/AssociatedResourcesPanel";
+import AssociationMappingPanel from "../components/AssociationMappingPanel";
 import BoardTab from "../components/BoardTab";
 import CloudCollabTab from "../components/CloudCollabTab";
 import DeliveryTab from "../components/DeliveryTab";
@@ -13,7 +15,7 @@ import type {
   ProfileRuntimeInfo,
   RunningServiceSummaryDto,
 } from "../services/bridge";
-import type { ProjectViewId } from "../shell/navigation";
+import type { GlobalViewId, ProjectViewId } from "../shell/navigation";
 import TipBanner from "../shell/TipBanner";
 import { Badge, Button, EmptyHint, Panel, PanelHeader } from "../shell/primitives";
 import EnvironmentView from "./EnvironmentView";
@@ -26,11 +28,13 @@ interface Props {
   profileInfo: ProfileRuntimeInfo | null;
   hwReport: HardwareReport_Serialize | null;
   runningServices: readonly RunningServiceSummaryDto[];
+  servicesError: string | null;
   onSelectProjectDir: (dir: string) => void;
   onProjectsChanged: () => void;
   onProfileChanged: () => void;
   onNavigateView: (view: ProjectViewId) => void;
   onGoMachine: () => void;
+  onGoGlobal: (view: GlobalViewId) => void;
   onOpenWizard: () => void;
   onOpenTrustModal: () => void;
   onBackToHome: () => void;
@@ -39,6 +43,7 @@ interface Props {
 const TIP_BY_VIEW: Record<ProjectViewId, MessageKey> = {
   overview: "tipOverview",
   environment: "tipEnvironment",
+  resources: "tipResources",
   board: "tipBoard",
   preview: "tipPreview",
   issues: "tipIssues",
@@ -55,11 +60,13 @@ export default function ProjectViews({
   profileInfo,
   hwReport,
   runningServices,
+  servicesError,
   onSelectProjectDir,
   onProjectsChanged,
   onProfileChanged,
   onNavigateView,
   onGoMachine,
+  onGoGlobal,
   onOpenWizard,
   onOpenTrustModal,
   onBackToHome,
@@ -94,18 +101,29 @@ export default function ProjectViews({
       </TipBanner>
 
       {view === "overview" && (
-        <OverviewTab
-          sections={["mainline", "spec"]}
-          projectDir={projectDir}
-          refreshToken={refreshToken}
-          profileInfo={profileInfo}
-          hwReport={hwReport}
-          onSelectProjectDir={onSelectProjectDir}
-          onProjectsChanged={onProjectsChanged}
-          onProfileChanged={onProfileChanged}
-          onNavigate={onNavigateView}
-          onOpenWizard={onOpenWizard}
-        />
+        <>
+          <AssociatedResourcesPanel
+            projectDir={projectDir}
+            projectId={activeProject?.project_id}
+            refreshToken={refreshToken}
+            runningServices={runningServices}
+            onNavigateView={onNavigateView}
+            onGoGlobal={onGoGlobal}
+            onGoMachine={onGoMachine}
+          />
+          <OverviewTab
+            sections={["mainline", "spec"]}
+            projectDir={projectDir}
+            refreshToken={refreshToken}
+            profileInfo={profileInfo}
+            hwReport={hwReport}
+            onSelectProjectDir={onSelectProjectDir}
+            onProjectsChanged={onProjectsChanged}
+            onProfileChanged={onProfileChanged}
+            onNavigate={onNavigateView}
+            onOpenWizard={onOpenWizard}
+          />
+        </>
       )}
 
       {view === "environment" && (
@@ -114,13 +132,39 @@ export default function ProjectViews({
           activeProject={activeProject}
           refreshToken={refreshToken}
           runningServices={runningServices}
+          servicesError={servicesError}
+          hwReport={hwReport}
+          onProjectsChanged={onProjectsChanged}
           onNavigateView={onNavigateView}
           onGoMachine={onGoMachine}
         />
       )}
 
+      {view === "resources" && (
+        <div className="space-y-4" data-testid="project-resources-view">
+          <AssociatedResourcesPanel
+            projectDir={projectDir}
+            projectId={activeProject?.project_id}
+            refreshToken={refreshToken}
+            runningServices={runningServices}
+            onNavigateView={onNavigateView}
+            onGoGlobal={onGoGlobal}
+            onGoMachine={onGoMachine}
+          />
+          <AssociationMappingPanel
+            projectDir={projectDir}
+            refreshToken={refreshToken}
+            onGoServers={() => onGoGlobal("servers")}
+          />
+        </div>
+      )}
+
       {view === "board" && (
-        <BoardTab projectDir={projectDir} refreshToken={refreshToken} />
+        <BoardTab
+          projectDir={projectDir}
+          projectId={activeProject?.project_id}
+          refreshToken={refreshToken}
+        />
       )}
 
       {view === "preview" && (
@@ -174,7 +218,7 @@ export default function ProjectViews({
           </Panel>
 
           <WorkspaceSafetyTab
-            sections={["checkpoints", "secrets", "l3"]}
+            sections={["checkpoints", "secrets", "templates", "l3", "operations"]}
             projectDir={projectDir}
             refreshToken={refreshToken}
             profileInfo={profileInfo}
@@ -191,6 +235,7 @@ export default function ProjectViews({
           refreshToken={refreshToken}
           profileInfo={profileInfo}
           onProjectsChanged={onProjectsChanged}
+          onNavigateProjectView={onNavigateView}
         />
       )}
 

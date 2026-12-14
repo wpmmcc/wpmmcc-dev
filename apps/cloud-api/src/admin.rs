@@ -59,6 +59,7 @@ pub struct AdminTemplateItem {
     pub package_sha256: String,
     pub description: String,
     pub is_official: bool,
+    pub primary_category: String,
     pub category: String,
     pub tags: Vec<String>,
     pub created_at: String,
@@ -963,7 +964,7 @@ pub async fn list_templates(
                 "SELECT t.id, t.owner_user_id, u.email, t.slug, t.name, t.profile, t.visibility,
                         t.latest_version, t.status, t.review_status, t.security_scan_json,
                         t.rejection_reason, t.package_sha256, t.description, t.created_at,
-                        t.is_official, t.category, t.tags_json
+                        t.is_official, t.primary_category, t.category, t.tags_json
                  FROM templates t
                  JOIN users u ON u.id = t.owner_user_id
                  WHERE t.status = ?1 OR t.review_status = ?1
@@ -978,7 +979,7 @@ pub async fn list_templates(
                 "SELECT t.id, t.owner_user_id, u.email, t.slug, t.name, t.profile, t.visibility,
                         t.latest_version, t.status, t.review_status, t.security_scan_json,
                         t.rejection_reason, t.package_sha256, t.description, t.created_at,
-                        t.is_official, t.category, t.tags_json
+                        t.is_official, t.primary_category, t.category, t.tags_json
                  FROM templates t
                  JOIN users u ON u.id = t.owner_user_id
                  ORDER BY t.created_at DESC",
@@ -998,8 +999,15 @@ pub async fn list_templates(
 }
 
 fn map_admin_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AdminTemplateItem> {
-    let tags_json: String = row.get(17)?;
+    let tags_json: String = row.get(18)?;
     let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+    let category: String = row.get(17)?;
+    let raw_primary: String = row.get(16)?;
+    let primary_category = if raw_primary.trim().is_empty() || raw_primary == "general" {
+        wpmmcc_protocol::infer_primary_category(&category).to_string()
+    } else {
+        raw_primary
+    };
     Ok(AdminTemplateItem {
         id: row.get(0)?,
         owner_user_id: row.get(1)?,
@@ -1017,7 +1025,8 @@ fn map_admin_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AdminTemp
         description: row.get(13)?,
         created_at: row.get(14)?,
         is_official: row.get::<_, i64>(15)? != 0,
-        category: row.get(16)?,
+        primary_category,
+        category,
         tags,
     })
 }
@@ -1094,7 +1103,7 @@ pub async fn review_template(
             "SELECT t.id, t.owner_user_id, u.email, t.slug, t.name, t.profile, t.visibility,
                     t.latest_version, t.status, t.review_status, t.security_scan_json,
                     t.rejection_reason, t.package_sha256, t.description, t.created_at,
-                    t.is_official, t.category, t.tags_json
+                    t.is_official, t.primary_category, t.category, t.tags_json
              FROM templates t
              JOIN users u ON u.id = t.owner_user_id
              WHERE t.id = ?1",

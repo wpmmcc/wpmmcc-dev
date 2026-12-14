@@ -55,6 +55,8 @@ python = "3.12"
 "#,
         env_example: r#"# Ghost 博客 CMS（MySQL） — secrets via OS Keyring / env (do not commit real values)
 APP_ENV=development
+# 独立运行时填写完整访问地址；桌面本机运行使用当前端口租约。
+PUBLIC_URL=
 GHOST_DB_PASS=""
 GHOST_DB_ROOT_PASS=""
 "#,
@@ -69,14 +71,14 @@ GHOST_DB_ROOT_PASS=""
       db:
         condition: service_healthy
     environment:
-      url: http://127.0.0.1:${WPMMCC_PORT_STACK:-18400}
+      url: ${PUBLIC_URL:?configure PUBLIC_URL}
       database__client: mysql
       database__connection__host: db
       database__connection__user: ghost
       database__connection__password: ${GHOST_DB_PASS:?configure GHOST_DB_PASS}
       database__connection__database: ghost
     ports:
-      - "${WPMMCC_PORT_STACK:-18400}:2368"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18400}:2368"
   db:
     image: docker.io/library/mysql:8.4
     restart: unless-stopped
@@ -140,6 +142,7 @@ if __name__ == "__main__":
 - 完整 Ghost 管理后台与主题
 - MySQL 持久化
 - 适合内容站 / 博客
+- 独立运行 Compose 时必须提供 `PUBLIC_URL` 完整站点地址；不沿用桌面预览地址。
 
 ## 启动（模板规则 / 容器配方，无需 Agent）
 1. 桌面或 CLI：`env prepare` → `env up`（读取 `workspace.toml` + `deploy/docker-compose.yml`）
@@ -221,7 +224,7 @@ DRUPAL_DB_ROOT_PASS=""
       DRUPAL_DATABASE_USERNAME: drupal
       DRUPAL_DATABASE_PASSWORD: ${DRUPAL_DB_PASS:?configure DRUPAL_DB_PASS}
     ports:
-      - "${WPMMCC_PORT_STACK:-18410}:80"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18410}:80"
     volumes:
       - drupal_sites:/var/www/html/sites
   db:
@@ -369,7 +372,7 @@ WIKI_DB_PASS=""
       DB_PASS: ${WIKI_DB_PASS:?configure WIKI_DB_PASS}
       DB_NAME: wiki
     ports:
-      - "${WPMMCC_PORT_STACK:-18420}:3000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18420}:3000"
   db:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
@@ -449,7 +452,7 @@ if __name__ == "__main__":
         name: "BookStack 文档 CMS（MariaDB）",
         version: "1.0.0",
         profile: ProjectProfile::Web,
-        category: "cms",
+        category: "docs",
         description: "BookStack + MariaDB，书籍式文档 CMS。",
         tags: &["web", "cms", "bookstack", "mariadb", "free"],
         workspace_toml: r#"schema_version = "1.0"
@@ -493,6 +496,8 @@ python = "3.12"
 "#,
         env_example: r#"# BookStack 文档 CMS（MariaDB） — secrets via OS Keyring / env (do not commit real values)
 APP_ENV=development
+# 独立运行时填写完整访问地址；桌面本机运行使用当前端口租约。
+PUBLIC_URL=
 BOOKSTACK_DB_PASS=""
 BOOKSTACK_DB_ROOT_PASS=""
 BOOKSTACK_APP_KEY=""
@@ -510,7 +515,7 @@ BOOKSTACK_APP_KEY=""
     environment:
       PUID: 1000
       PGID: 1000
-      APP_URL: http://127.0.0.1:${WPMMCC_PORT_STACK:-18430}
+      APP_URL: ${PUBLIC_URL:?configure PUBLIC_URL}
       APP_KEY: ${BOOKSTACK_APP_KEY:?configure BOOKSTACK_APP_KEY}
       DB_HOST: db
       DB_PORT: 3306
@@ -518,7 +523,7 @@ BOOKSTACK_APP_KEY=""
       DB_PASSWORD: ${BOOKSTACK_DB_PASS:?configure BOOKSTACK_DB_PASS}
       DB_DATABASE: bookstack
     ports:
-      - "${WPMMCC_PORT_STACK:-18430}:80"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18430}:80"
     volumes:
       - bookstack_data:/config
   db:
@@ -585,6 +590,7 @@ if __name__ == "__main__":
 - 书籍/章节结构
 - 权限与搜索
 - 企业文档站
+- 独立运行 Compose 时必须提供 `PUBLIC_URL` 完整站点地址；不沿用桌面预览地址。
 
 ## 启动（模板规则 / 容器配方，无需 Agent）
 1. 桌面或 CLI：`env prepare` → `env up`（读取 `workspace.toml` + `deploy/docker-compose.yml`）
@@ -663,7 +669,7 @@ NOCODB_JWT=""
       NC_DB: "pg://db:5432?u=nocodb&p=${NOCODB_DB_PASS:?configure NOCODB_DB_PASS}&d=nocodb"
       NC_AUTH_JWT_SECRET: ${NOCODB_JWT:?configure NOCODB_JWT}
     ports:
-      - "${WPMMCC_PORT_STACK:-18440}:8080"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18440}:8080"
   db:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
@@ -803,8 +809,8 @@ MINIO_ROOT_PASSWORD=""
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?configure MINIO_ROOT_PASSWORD}
       MINIO_CONSOLE_PORT_NUMBER: 9001
     ports:
-      - "${WPMMCC_PORT_STACK:-18450}:9000"
-      - "${WPMMCC_PORT_STACK_CONSOLE:-18650}:9001"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18450}:9000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK_CONSOLE:-18650}:9001"
     volumes:
       - minio_data:/bitnami/minio/data
     healthcheck:
@@ -955,7 +961,7 @@ JOBS_DATABASE_URL=""
     # Image ENTRYPOINT is already `pgweb`; only pass flags (avoid `pgweb pgweb ...`).
     command: ["--bind=0.0.0.0", "--listen=8081"]
     ports:
-      - "${WPMMCC_PORT_STACK:-18455}:8081"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18455}:8081"
 volumes:
   jobs_pg:
 "#,
@@ -1094,8 +1100,8 @@ RABBITMQ_PASS=""
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-wpmmcc}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:?configure RABBITMQ_PASS}
     ports:
-      - "${WPMMCC_PORT_STACK:-18460}:15672"
-      - "${WPMMCC_PORT_AMQP:-18640}:5672"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18460}:15672"
+      - "127.0.0.1:${WPMMCC_PORT_AMQP:-18640}:5672"
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -1226,7 +1232,7 @@ MEILI_MASTER_KEY=""
       MEILI_ENV: development
       MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:?configure MEILI_MASTER_KEY}
     ports:
-      - "${WPMMCC_PORT_STACK:-18465}:7700"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18465}:7700"
     volumes:
       - meili_data:/meili_data
     healthcheck:
@@ -1348,6 +1354,8 @@ python = "3.12"
 "#,
         env_example: r#"# n8n 工作流自动化 — secrets via OS Keyring / env (do not commit real values)
 APP_ENV=development
+# 独立运行时填写完整访问地址；桌面本机运行使用当前端口租约。
+PUBLIC_URL=
 "#,
         files: &[
             (
@@ -1358,16 +1366,17 @@ APP_ENV=development
     restart: unless-stopped
     environment:
       # N8N_HOST is the public hostname (not bind addr). Listen on all interfaces separately.
-      N8N_HOST: localhost
+      N8N_HOST: ${N8N_HOST:-localhost}
       N8N_PORT: 5678
       N8N_LISTEN_ADDRESS: 0.0.0.0
-      N8N_PROTOCOL: http
-      WEBHOOK_URL: http://127.0.0.1:${WPMMCC_PORT_STACK:-18470}/
+      N8N_PROTOCOL: ${N8N_PROTOCOL:-http}
+      N8N_EDITOR_BASE_URL: ${PUBLIC_URL:?configure PUBLIC_URL}
+      WEBHOOK_URL: ${PUBLIC_URL:?configure PUBLIC_URL}
       GENERIC_TIMEZONE: Asia/Shanghai
-      # Use a non-/home data dir so pack secret-firewall (/home/ ban) stays clean.
+      # Keep workflow state in the project-owned named volume.
       N8N_USER_FOLDER: /files
     ports:
-      - "${WPMMCC_PORT_STACK:-18470}:5678"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18470}:5678"
     # node user cannot mkdir on a fresh named volume without chown; root is OK for smoke templates.
     user: "0:0"
     volumes:
@@ -1420,6 +1429,7 @@ if __name__ == "__main__":
 - 可视化工作流
 - Webhook
 - 适合集成批跑
+- 独立运行 Compose 时必须提供 `PUBLIC_URL` 完整访问地址；如通过反向代理访问，也请核对 `N8N_HOST` 和 `N8N_PROTOCOL`。
 
 ## 启动（模板规则 / 容器配方，无需 Agent）
 1. 桌面或 CLI：`env prepare` → `env up`（读取 `workspace.toml` + `deploy/docker-compose.yml`）
@@ -1493,7 +1503,7 @@ APP_ENV=development
       IS_PERSISTENT: "TRUE"
       ANONYMIZED_TELEMETRY: "FALSE"
     ports:
-      - "${WPMMCC_PORT_STACK:-18475}:8000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18475}:8000"
     volumes:
       - chroma_data:/chroma/chroma
 volumes:
@@ -1611,7 +1621,7 @@ APP_ENV=development
                 "deploy/docker-compose.yml",
                 r#"services:
   weaviate:
-    image: cr.weaviate.io/semitechnologies/weaviate:1.27.6
+    image: docker.io/semitechnologies/weaviate:1.27.6
     restart: unless-stopped
     environment:
       QUERY_DEFAULTS_LIMIT: 25
@@ -1620,7 +1630,7 @@ APP_ENV=development
       DEFAULT_VECTORIZER_MODULE: none
       CLUSTER_HOSTNAME: node1
     ports:
-      - "${WPMMCC_PORT_STACK:-18480}:8080"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18480}:8080"
     volumes:
       - weaviate_data:/var/lib/weaviate
 volumes:
@@ -1743,7 +1753,7 @@ TYPESENSE_API_KEY=""
     restart: unless-stopped
     command: "--data-dir /data --api-key=${TYPESENSE_API_KEY:?configure TYPESENSE_API_KEY} --enable-cors"
     ports:
-      - "${WPMMCC_PORT_STACK:-18485}:8108"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18485}:8108"
     volumes:
       - typesense_data:/data
 volumes:
@@ -1876,7 +1886,7 @@ APP_ENV=development
     depends_on:
       - redis-stack
     ports:
-      - "${WPMMCC_PORT_STACK:-18490}:5540"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18490}:5540"
 volumes:
   redis_stack:
 "#,
@@ -2001,7 +2011,7 @@ FLOWISE_PASS=""
       FLOWISE_USERNAME: ${FLOWISE_USER:-admin}
       FLOWISE_PASSWORD: ${FLOWISE_PASS:?configure FLOWISE_PASS}
     ports:
-      - "${WPMMCC_PORT_STACK:-18495}:3000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18495}:3000"
     volumes:
       - flowise_data:/root/.flowise
 volumes:
@@ -2131,7 +2141,7 @@ UMAMI_APP_SECRET=""
       DATABASE_URL: ${UMAMI_DATABASE_URL:?configure UMAMI_DATABASE_URL}
       APP_SECRET: ${UMAMI_APP_SECRET:?configure UMAMI_APP_SECRET}
     ports:
-      - "${WPMMCC_PORT_STACK:-18500}:3000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18500}:3000"
   db:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
@@ -2277,7 +2287,7 @@ LISTMONK_DB_PASS=""
       LISTMONK_db__database: listmonk
       LISTMONK_db__ssl_mode: disable
     ports:
-      - "${WPMMCC_PORT_STACK:-18505}:9000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18505}:9000"
   db:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
@@ -2421,7 +2431,7 @@ METABASE_DB_PASS=""
       MB_DB_PASS: ${METABASE_DB_PASS:?configure METABASE_DB_PASS}
       MB_DB_HOST: db
     ports:
-      - "${WPMMCC_PORT_STACK:-18510}:3000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18510}:3000"
   db:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
@@ -2556,7 +2566,7 @@ APPSMITH_ENCRYPTION_SALT=""
     image: docker.io/appsmith/appsmith-ce:v1.51
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_STACK:-18515}:80"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18515}:80"
     volumes:
       - appsmith_stacks:/appsmith-stacks
     environment:
@@ -2681,7 +2691,7 @@ GRAFANA_ADMIN_PASS=""
     image: docker.io/grafana/grafana:11.3.1
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_STACK:-18520}:3000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18520}:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASS:?configure GRAFANA_ADMIN_PASS}
     volumes:
@@ -2693,7 +2703,7 @@ GRAFANA_ADMIN_PASS=""
     restart: unless-stopped
     command: -config.file=/etc/loki/local-config.yaml
     ports:
-      - "${WPMMCC_PORT_LOKI:-18610}:3100"
+      - "127.0.0.1:${WPMMCC_PORT_LOKI:-18610}:3100"
 volumes:
   grafana_data:
 "#,
@@ -2812,7 +2822,7 @@ APP_ENV=development
     image: ghcr.io/muchobien/pocketbase:0.22.27
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_STACK:-18525}:8090"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18525}:8090"
     volumes:
       - pb_data:/pb_data
     healthcheck:
@@ -2948,7 +2958,7 @@ SUPABASE_DB_URI=""
       KONG_DNS_ORDER: LAST,A,CNAME
       KONG_PLUGINS: request-transformer,cors,key-auth,acl
     ports:
-      - "${WPMMCC_PORT_STACK:-18530}:8000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18530}:8000"
     volumes:
       - ../deploy/kong.yml:/var/lib/kong/kong.yml:ro
   rest:
@@ -3134,7 +3144,7 @@ HASURA_ADMIN_SECRET=""
       HASURA_GRAPHQL_DEV_MODE: "true"
       HASURA_GRAPHQL_ADMIN_SECRET: ${HASURA_ADMIN_SECRET:?configure HASURA_ADMIN_SECRET}
     ports:
-      - "${WPMMCC_PORT_STACK:-18535}:8080"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18535}:8080"
   db:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
@@ -3277,7 +3287,7 @@ PGRST_DB_URI=""
       PGRST_DB_ANON_ROLE: anon
       PGRST_SERVER_PORT: 3000
     ports:
-      - "${WPMMCC_PORT_STACK:-18540}:3000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18540}:3000"
   db:
     image: docker.io/library/postgres:16-alpine
     restart: unless-stopped
@@ -3430,7 +3440,7 @@ SURREAL_PASS=""
     user: root
     command: start --log info --user root --pass ${SURREAL_PASS:?configure SURREAL_PASS} surrealkv:/data
     ports:
-      - "${WPMMCC_PORT_STACK:-18545}:8000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18545}:8000"
     volumes:
       - surreal_data:/data
     healthcheck:
@@ -3557,7 +3567,7 @@ APP_ENV=development
     image: docker.io/nodered/node-red:4.0.5
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_STACK:-18550}:1880"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18550}:1880"
     volumes:
       - nodered_data:/data
 volumes:
@@ -3678,7 +3688,7 @@ APP_ENV=development
     image: docker.io/library/eclipse-mosquitto:2
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_MQTT:-18620}:1883"
+      - "127.0.0.1:${WPMMCC_PORT_MQTT:-18620}:1883"
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
   # HTTP health plane for template/env contract (MQTT itself is TCP-only).
@@ -3686,7 +3696,7 @@ APP_ENV=development
     image: docker.io/library/nginx:1.27-alpine
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_STACK:-18555}:80"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18555}:80"
     volumes:
       - ./health-www:/usr/share/nginx/html:ro
   # Requires a real Zigbee adapter; enable with: docker compose --profile dongle up
@@ -3699,7 +3709,7 @@ APP_ENV=development
     environment:
       TZ: Asia/Shanghai
     ports:
-      - "${WPMMCC_PORT_Z2M_UI:-18621}:8080"
+      - "127.0.0.1:${WPMMCC_PORT_Z2M_UI:-18621}:8080"
     volumes:
       - z2m_data:/app/data
       - ./zigbee2mqtt.yaml:/app/data/configuration.yaml
@@ -3856,7 +3866,7 @@ INFLUX_TOKEN=""
       DOCKER_INFLUXDB_INIT_BUCKET: telemetry
       DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUX_TOKEN:?configure INFLUX_TOKEN}
     ports:
-      - "${WPMMCC_PORT_STACK:-18560}:8086"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18560}:8086"
     volumes:
       - influx_data:/var/lib/influxdb2
   telegraf:
@@ -4001,7 +4011,7 @@ APP_ENV=development
     image: docker.io/homeassistant/home-assistant:2024.12.0
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_STACK:-18565}:8123"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18565}:8123"
     volumes:
       - ha_config:/config
     environment:
@@ -4125,14 +4135,14 @@ GRAFANA_ADMIN_PASS=""
     image: docker.io/library/eclipse-mosquitto:2
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_MQTT:-18630}:1883"
+      - "127.0.0.1:${WPMMCC_PORT_MQTT:-18630}:1883"
     volumes:
       - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
   grafana:
     image: docker.io/grafana/grafana:11.3.1
     restart: unless-stopped
     ports:
-      - "${WPMMCC_PORT_STACK:-18570}:3000"
+      - "127.0.0.1:${WPMMCC_PORT_STACK:-18570}:3000"
     environment:
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASS:?configure GRAFANA_ADMIN_PASS}
     volumes:

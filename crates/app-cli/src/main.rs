@@ -11,9 +11,10 @@ use wpmmcc_core_bus::{
     owner::{OwnerClient, OwnerServer},
 };
 use wpmmcc_protocol::{
-    AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope, CommandError,
-    CommandRequest, DecisionOption, EnvAction, ErrorCode, IssueStatus, ProjectProfile,
-    ResponseMeta, TemplateMigrationManifest,
+    AgentRunStatus, AssetType, AssistPermissionTier, BoardColumn, ChecklistItem, CommandEnvelope,
+    CommandError, CommandRequest, ContainerSynthesisInput, DecisionOption, EnvAction, ErrorCode,
+    IssueStatus, ProjectProfile, RemotePlanProfileDto, RemoteServiceBindingDto, ResponseMeta,
+    TemplateMigrationManifest,
 };
 
 #[derive(Parser)]
@@ -52,6 +53,49 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         preset: String,
     },
+    /// Get or persist the active network mirror region preset (`auto` | `china_mainland` | `ap_east` | `eu_west` | `na_global` | `global`).
+    MirrorPreset {
+        #[command(subcommand)]
+        action: MirrorPresetSub,
+    },
+    /// Profile settings for the no-Agent human mainline (default projects dir; T07 / A07).
+    Settings {
+        #[command(subcommand)]
+        action: SettingsSub,
+    },
+    /// Show active global mirror routing matrix, candidate pools, and circuit-breaker health.
+    MirrorRoute {
+        #[arg(long, default_value_t = false)]
+        probe: bool,
+    },
+    /// Resolve curated + dynamic mirror resources & verified versions across healthy provider hubs.
+    MirrorResolve {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        query: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long = "os")]
+        target_os: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        cuda: Option<String>,
+    },
+    /// Analyze cross-mirror, hardware GPU/arch, and multi-config runtime compatibility conflicts.
+    MirrorCompat {
+        #[arg(long = "check-remote", default_value_t = false)]
+        check_remote: bool,
+        #[arg(long = "tool")]
+        target_tool: Option<String>,
+        #[arg(long = "version")]
+        target_version: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+    },
     /// Scan or configure external AI Agent MCP integrations.
     Agents {
         #[command(subcommand)]
@@ -65,6 +109,12 @@ enum Commands {
         include_standards: bool,
         #[arg(long, default_value_t = true)]
         include_open_issues: bool,
+        /// Attach T10 associated-resources narrow projection (template/container/server).
+        #[arg(long, default_value_t = true)]
+        include_associated_resources: bool,
+        /// Print isomorphic one-pager (goal/env/pending/fit) instead of full JSON.
+        #[arg(long, default_value_t = false)]
+        summary: bool,
     },
     /// View, propose, or freeze project specifications.
     Spec {
@@ -116,6 +166,11 @@ enum Commands {
         #[command(subcommand)]
         action: ProjectsSub,
     },
+    /// T04: list associated containers/servers/agents for the current project (CLI-only).
+    Associated {
+        #[command(subcommand)]
+        action: AssociatedSub,
+    },
     /// List or propose OpenSpec change deltas.
     Change {
         #[command(subcommand)]
@@ -131,7 +186,7 @@ enum Commands {
         #[command(subcommand)]
         action: TemplateSub,
     },
-    /// Public Git Soft Scan (Coolify Smart Scan–aligned; clone failure does not block create).
+    /// Detect Compose files and Dockerfiles in a public Git repository or local checkout.
     Github {
         #[command(subcommand)]
         action: GithubSub,
@@ -141,10 +196,20 @@ enum Commands {
         #[command(subcommand)]
         action: RuntimeSub,
     },
-    /// Hardware & WSL2 / storage migration assistance (`L3` for mutations).
+    /// Inspect capability image catalog & synthesize smart container rules.
+    Container {
+        #[command(subcommand)]
+        action: ContainerSub,
+    },
+    /// Hardware & WSL2 / Docker / storage migration assistance (`L3` for mutations).
     Hw {
         #[command(subcommand)]
         action: HwSub,
+    },
+    /// Official Skill catalog (vendor-only) and import into user/project scope.
+    Skill {
+        #[command(subcommand)]
+        action: SkillSub,
     },
     /// Export redacted host & service diagnostic archives.
     Diagnostics {
@@ -176,10 +241,20 @@ enum Commands {
         #[command(subcommand)]
         action: AuditSub,
     },
+    /// Inspect, wait (<= 45s), or cancel an in-flight Owner operation (`operation.manage`).
+    Operation {
+        #[command(subcommand)]
+        action: OperationSub,
+    },
     /// Export canonical JSON Schemas for workspace manifest & governance models (`A11`).
     Schemas {
         #[command(subcommand)]
         action: SchemasSub,
+    },
+    /// Secret-brokered remote server/panel deployment, probe, logs & plan proposals (`ARCH-18`).
+    Remote {
+        #[command(subcommand)]
+        action: RemoteSub,
     },
     /// Internal single runtime execution owner daemon (`A-01`).
     #[command(name = "__owner", hide = true)]
@@ -220,6 +295,53 @@ enum AgentSub {
         #[arg(long, default_value = "global")]
         scope: String,
     },
+    /// List observed external-agent runs for the current project (`agent.run.list`).
+    Runs {
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long, value_enum)]
+        status: Option<AgentRunStatusArg>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum AgentRunStatusArg {
+    Active,
+    Completed,
+    Abandoned,
+    Unknown,
+}
+
+impl From<AgentRunStatusArg> for AgentRunStatus {
+    fn from(value: AgentRunStatusArg) -> Self {
+        match value {
+            AgentRunStatusArg::Active => Self::Active,
+            AgentRunStatusArg::Completed => Self::Completed,
+            AgentRunStatusArg::Abandoned => Self::Abandoned,
+            AgentRunStatusArg::Unknown => Self::Unknown,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum OperationSub {
+    /// Fetch current operation record by id.
+    Get {
+        #[arg(long = "operation-id")]
+        operation_id: String,
+    },
+    /// Bounded wait for completion (`wait_ms` clamped to <= 45000).
+    Wait {
+        #[arg(long = "operation-id")]
+        operation_id: String,
+        #[arg(long = "wait-ms", default_value_t = 45_000)]
+        wait_ms: u32,
+    },
+    /// Request cancellation of a running operation.
+    Cancel {
+        #[arg(long = "operation-id")]
+        operation_id: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -255,6 +377,16 @@ struct InitArgs {
     project_type: ProfileArg,
     #[arg(long, default_value_t = false)]
     overwrite: bool,
+    #[arg(long)]
+    archetype: Option<String>,
+    #[arg(long = "capability")]
+    capabilities: Vec<String>,
+    #[arg(long = "scan-dir")]
+    scan_dir: Option<String>,
+    #[arg(long = "runtime-preference")]
+    runtime_preference: Option<String>,
+    #[arg(long = "no-compose", default_value_t = false)]
+    no_compose: bool,
 }
 
 #[derive(Subcommand)]
@@ -410,6 +542,12 @@ enum IssueSub {
         expected_behavior: Option<String>,
         #[arg(long = "repro-steps")]
         repro_steps: Option<String>,
+        #[arg(long = "source-card-id")]
+        source_card_id: Option<String>,
+        #[arg(long = "source-step")]
+        source_step: Option<u32>,
+        #[arg(long = "fix-baseline-commit")]
+        fix_baseline_commit: Option<String>,
     },
     Claim {
         #[arg(long, visible_alias = "issue-id")]
@@ -491,6 +629,8 @@ enum AssetSub {
         title: String,
         #[arg(long)]
         content: String,
+        #[arg(long = "expected-sha256")]
+        expected_sha256: Option<String>,
     },
 }
 
@@ -541,6 +681,62 @@ enum EnvSub {
     },
     Running,
     StopAll,
+    /// T14: build a secret-safe side-by-side env contrast report (L0, CLI-first; UI deferred).
+    Contrast {
+        #[arg(long = "left-id")]
+        left_id: String,
+        #[arg(long = "left-status")]
+        left_status: String,
+        #[arg(long = "left-label", default_value = "")]
+        left_label: String,
+        #[arg(long = "left-preview")]
+        left_preview: Option<String>,
+        #[arg(long = "left-image")]
+        left_images: Vec<String>,
+        #[arg(long = "left-notes")]
+        left_notes: Option<String>,
+        #[arg(long = "right-id")]
+        right_id: String,
+        #[arg(long = "right-status")]
+        right_status: String,
+        #[arg(long = "right-label", default_value = "")]
+        right_label: String,
+        #[arg(long = "right-preview")]
+        right_preview: Option<String>,
+        #[arg(long = "right-image")]
+        right_images: Vec<String>,
+        #[arg(long = "right-notes")]
+        right_notes: Option<String>,
+        #[arg(long = "task-label")]
+        task_label: Option<String>,
+    },
+    /// T15: bind/rebind managed env association only (L1; no ownership/volume transfer).
+    ManagedBind {
+        #[arg(long = "env-project-id")]
+        env_project_id: String,
+        #[arg(long = "project-id")]
+        project_id: String,
+        #[arg(long = "worktree-id")]
+        worktree_id: Option<String>,
+        #[arg(long = "root")]
+        canonical_root_path: String,
+        #[arg(long = "compose")]
+        compose_project_name: String,
+        #[arg(long = "lease-ns")]
+        lease_namespace: String,
+    },
+    /// T15: unbind managed env association only (L1; `--delete-volumes` rejected by engine).
+    /// When runtime is running, pass `--require-stopped` (after env.down) or `--retain-running`.
+    ManagedUnbind {
+        #[arg(long = "env-project-id")]
+        env_project_id: String,
+        #[arg(long = "require-stopped", default_value_t = false)]
+        require_stopped: bool,
+        #[arg(long = "retain-running", default_value_t = false)]
+        retain_running: bool,
+        #[arg(long = "delete-volumes", default_value_t = false)]
+        delete_volumes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -576,7 +772,7 @@ enum ProjectsSub {
         project_id: String,
         #[arg(long, default_value_t = false)]
         purge_files: bool,
-        /// Also remove compose named volumes (`down -v`). Default false; destructive (Q6/Q9).
+        /// Also remove verified project-owned Compose named volumes. Default false; destructive (Q6/Q9).
         #[arg(long = "delete-volumes", default_value_t = false)]
         delete_volumes: bool,
     },
@@ -592,6 +788,9 @@ enum ProjectsSub {
             action = clap::ArgAction::Set
         )]
         trusted: bool,
+        /// IMP-06-NARROW: after trusting, restore quarantined auto-run hooks to their original paths.
+        #[arg(long = "release-quarantine", default_value_t = false)]
+        release_quarantine: bool,
     },
     /// Read project git remote URL (W4.4).
     GitRemoteGet {
@@ -605,6 +804,15 @@ enum ProjectsSub {
         #[arg(long, default_value = "origin")]
         name: String,
     },
+    /// Read local Git commit identity (`user.name` / `user.email`) (T07).
+    GitIdentityGet,
+    /// Set local Git commit identity only (`git config --local`; never push) (T07 / A07).
+    GitIdentitySet {
+        #[arg(long = "name")]
+        user_name: String,
+        #[arg(long = "email")]
+        user_email: String,
+    },
     /// List orphan compose-volume tombstones (kept after delete without --delete-volumes).
     OrphanVolumes,
     /// Clear a tombstone record after manual volume cleanup (L3).
@@ -612,6 +820,14 @@ enum ProjectsSub {
         #[arg(long = "tombstone-id")]
         tombstone_id: String,
     },
+    /// T04: list associated containers/servers/agents (ID-stable read projection; CLI-only).
+    Resources,
+}
+
+#[derive(Subcommand)]
+enum AssociatedSub {
+    /// List associated project resources (alias of `projects resources`).
+    List,
 }
 
 #[derive(Subcommand)]
@@ -669,6 +885,46 @@ enum TemplateSub {
         /// Optional JSON file declaring template migration rules (`{"renames":[{"from":"...","to":"..."}]}`).
         #[arg(long = "migrations-file")]
         migrations_file: Option<String>,
+        #[arg(long = "primary-category")]
+        primary_category: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// Publish a local `.tplpkg` (and optional validation bundle) directly to Cloud Marketplace (L3).
+    Publish {
+        #[arg(long)]
+        file: String,
+        #[arg(long = "validation-bundle")]
+        validation_bundle: Option<String>,
+        #[arg(long = "target-template-id")]
+        target_template_id: Option<String>,
+        #[arg(long)]
+        slug: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long = "primary-category")]
+        primary_category: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        visibility: Option<String>,
+        #[arg(long)]
+        changelog: Option<String>,
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        #[arg(long)]
+        license: Option<String>,
+        #[arg(long = "upstream-url")]
+        upstream_url: Option<String>,
+        /// Required when visibility=`org` (publish into an organization container).
+        #[arg(long = "org-id")]
+        org_id: Option<String>,
+        #[arg(long)]
+        api_base_url: Option<String>,
     },
     Preview {
         #[arg(long)]
@@ -740,6 +996,78 @@ enum TemplateSub {
         #[arg(long, default_value_t = false)]
         overwrite: bool,
     },
+    /// T06: run an official demo-eligible template into profile `demos/<demo_run_id>/` (L3).
+    DemoRun {
+        #[arg(long)]
+        id: String,
+    },
+    /// T06: stop a demo run; `--purge` deletes only that demo_run_id tree.
+    DemoStop {
+        #[arg(long = "demo-run-id")]
+        demo_run_id: String,
+        #[arg(long, default_value_t = false)]
+        purge: bool,
+    },
+    /// T06: re-instantiate the demo template into a formal project directory (L3).
+    DemoPromote {
+        #[arg(long = "demo-run-id")]
+        demo_run_id: String,
+        #[arg(long)]
+        dir: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
+    /// Configure smart container rules onto an existing project/template workspace (L2).
+    SmartConfigure {
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long = "project-type", value_enum, default_value_t = ProfileArg::Web)]
+        project_type: ProfileArg,
+        #[arg(long)]
+        archetype: Option<String>,
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        #[arg(long = "scan-dir")]
+        scan_dir: Option<String>,
+        #[arg(long = "runtime-preference")]
+        runtime_preference: Option<String>,
+        #[arg(long = "no-compose", default_value_t = false)]
+        no_compose: bool,
+        #[arg(long, default_value_t = false)]
+        overwrite: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContainerSub {
+    /// List curated capability image catalog atoms and 24 archetypes.
+    Capabilities,
+    /// List cached local Docker images and reclaimable dangling layers.
+    ImagesList,
+    /// Preview or prune dangling (`<none>`) Docker image layers only (`L3`, preserves base images & volumes).
+    ImagesPrune {
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+    },
+    /// Preview synthesized workspace.toml, Compose v2, .env.prod.example, and OS advisories.
+    Synthesize {
+        #[arg(long)]
+        name: String,
+        #[arg(long = "project-type", value_enum, default_value_t = ProfileArg::Web)]
+        project_type: ProfileArg,
+        #[arg(long)]
+        archetype: Option<String>,
+        #[arg(long = "capability")]
+        capabilities: Vec<String>,
+        #[arg(long = "scan-dir")]
+        scan_dir: Option<String>,
+        #[arg(long = "runtime-preference")]
+        runtime_preference: Option<String>,
+        #[arg(long = "no-compose", default_value_t = false)]
+        no_compose: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -756,11 +1084,13 @@ enum GithubSub {
         local_path: Option<String>,
         #[arg(long = "dest-dir")]
         dest_dir: Option<String>,
-        /// After scan, write missing governance files only (C-13). Requires --dest-dir or --local-path.
+        /// Bootstrap and index a project without running it. Requires --dest-dir or --local-path.
         #[arg(long = "ensure-governance", default_value_t = false)]
         ensure_governance: bool,
         #[arg(long = "project-name", default_value = "Imported Project")]
         project_name: String,
+        #[arg(long, value_enum)]
+        project_profile: Option<ProfileArg>,
     },
 }
 
@@ -773,6 +1103,8 @@ enum RuntimeSub {
         #[arg(long, default_value = "auto")]
         preset: String,
         #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
         url: Option<String>,
         #[arg(long)]
         sha256: Option<String>,
@@ -783,6 +1115,11 @@ enum RuntimeSub {
 
 #[derive(Subcommand)]
 enum HwSub {
+    /// Run 5-light post-install / first-launch readiness check (disk, virtualization, Docker, mirrors, agents).
+    SetupCheck {
+        #[arg(long = "probe-mirrors", default_value_t = false)]
+        probe_mirrors: bool,
+    },
     MigrateStorage {
         #[arg(long = "target-dir")]
         target_dir: String,
@@ -791,12 +1128,72 @@ enum HwSub {
         #[arg(long, default_value_t = false)]
         execute: bool,
     },
+    /// Preview or run OSS Docker Engine setup (`oss_default` / `start_existing` / `configure_mirrors` / `external_guide`, L3).
+    DockerAssist {
+        #[arg(long, default_value_t = false)]
+        execute: bool,
+        #[arg(long, default_value = "oss_default")]
+        action: String,
+        #[arg(long, default_value = "auto")]
+        preset: String,
+        #[arg(long = "memory-mb")]
+        memory_mb: Option<u32>,
+        #[arg(long)]
+        cpus: Option<u32>,
+    },
     SerialList,
     SerialRead {
         #[arg(long)]
         port: String,
         #[arg(long, default_value_t = 50)]
         max_lines: u32,
+    },
+    /// Host Profile SSOT (hardware + Fit policy + running stack budget).
+    Profile,
+    /// Show Recommended / Effective Fit capacity policy.
+    FitPolicyGet,
+    /// Patch Fit overrides (omit a flag to leave it unchanged).
+    FitPolicySet {
+        #[arg(long)]
+        max_concurrent_stacks: Option<u32>,
+        #[arg(long)]
+        heavy_start_parallel: Option<u32>,
+        #[arg(long)]
+        memory_reserve_mib: Option<u32>,
+        #[arg(long)]
+        strict_mode: Option<bool>,
+        #[arg(long)]
+        auto_hibernate_idle: Option<bool>,
+        #[arg(long, default_value_t = false)]
+        reset_to_recommended: bool,
+    },
+    /// Evaluate Fit for an intent (`env_up` / `skill_import` / …).
+    FitEvaluate {
+        #[arg(long, default_value = "env_up")]
+        intent: String,
+        #[arg(long, default_value_t = false)]
+        requires_docker: bool,
+        #[arg(long)]
+        min_ram_mb: Option<u32>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillSub {
+    /// List official skills (no user upload).
+    Catalog,
+    /// Import an official skill into `user` or `project` scope.
+    Import {
+        #[arg(long)]
+        skill_id: String,
+        #[arg(long, default_value = "user")]
+        scope: String,
+        #[arg(long)]
+        project_dir: Option<String>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 }
 
@@ -809,12 +1206,50 @@ enum DiagnosticsSub {
 }
 
 #[derive(Subcommand)]
+enum MirrorPresetSub {
+    Get,
+    Set {
+        #[arg(long)]
+        preset: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SettingsSub {
+    /// Show the default directory used for newly created projects.
+    ProjectsDirGet,
+    /// Set the default directory for *new* projects only (does not relocate existing ones).
+    ProjectsDirSet {
+        #[arg(long)]
+        dir: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum RegistrySub {
     Refresh {
         #[arg(long)]
         url: String,
         #[arg(long)]
         pubkey: String,
+    },
+    /// Sync Track-B signed manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`) from official Cloud API.
+    Sync {
+        #[arg(long = "api-url")]
+        api_url: Option<String>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Sign local Track-B manifests (`mirrors.json`, `capability-catalog.json`, `agent-adapters.json`) offline into a distributable bundle.
+    SignBundle {
+        #[arg(long)]
+        input_dir: PathBuf,
+        #[arg(long)]
+        output_dir: PathBuf,
+        #[arg(long = "pkcs8-b64", env = "WPMMCC_REGISTRY_SIGNING_PKCS8_B64")]
+        pkcs8_b64: String,
+        #[arg(long)]
+        version: Option<String>,
     },
 }
 
@@ -865,10 +1300,24 @@ enum CloudSub {
         api_base_url: Option<String>,
         #[arg(long = "project-type")]
         project_type: Option<String>,
+        #[arg(long = "primary-category")]
+        primary_category: Option<String>,
         #[arg(long)]
         category: Option<String>,
         #[arg(long)]
         source: Option<String>,
+        /// PERF-02: keyset page size forwarded to cloud-api (1..=100).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// PERF-02: opaque keyset cursor from a prior `next_cursor`.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    PreviewTemplate {
+        #[arg(long)]
+        api_base_url: Option<String>,
+        #[arg(long)]
+        template_id: String,
     },
     InstallTemplate {
         #[arg(long)]
@@ -881,6 +1330,8 @@ enum CloudSub {
         name: String,
         #[arg(long, default_value_t = false)]
         overwrite: bool,
+        #[arg(long = "answer")]
+        answers: Vec<String>,
     },
     SharedProjects,
     Invitations,
@@ -926,6 +1377,8 @@ impl From<AssistTierArg> for AssistPermissionTier {
 #[derive(Subcommand)]
 enum P2pSub {
     Identity,
+    /// Zero-plaintext collaborator environment readiness check (key names, Docker & Compose images).
+    EnvCheck,
     Pack {
         #[arg(long)]
         output: String,
@@ -1008,8 +1461,193 @@ enum AuditSub {
     },
 }
 
-#[tokio::main]
-async fn main() {
+#[derive(Subcommand)]
+enum RemoteSub {
+    /// Manage global remote server & panel targets (`remote-targets.json` + OS Keyring Vault).
+    Target {
+        #[command(subcommand)]
+        action: RemoteTargetSub,
+    },
+    /// Inspect, propose diffs (L1), or apply (L3) project remote deployment plans.
+    Plan {
+        #[command(subcommand)]
+        action: RemotePlanSub,
+    },
+    /// Read-only SSH / Panel / Topology DAG / Mesh node probe (`L0`).
+    Probe {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+    },
+    /// Execute secret-brokered remote deployment (`L3` or active Staging lease).
+    Deploy {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long)]
+        version: Option<String>,
+    },
+    /// Roll back one or all services in a remote deployment profile (`L3` or active Staging lease).
+    Rollback {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long = "service-id")]
+        service_id: Option<String>,
+        #[arg(long = "to-release")]
+        to_release: Option<String>,
+    },
+    /// Stream secret-redacted service logs from the remote target (`L0`).
+    Logs {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long = "service-id")]
+        service_id: String,
+        #[arg(long)]
+        tail: Option<u32>,
+    },
+    /// Revoke active human-granted staging leases (`L3`).
+    Lease {
+        #[command(subcommand)]
+        action: RemoteLeaseSub,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteTargetSub {
+    List,
+    Upsert(Box<RemoteTargetUpsertArgs>),
+    Remove {
+        #[arg(long = "id")]
+        target_id: String,
+        #[arg(long = "purge-credentials", default_value_t = false)]
+        purge_credentials: bool,
+    },
+}
+
+#[derive(Args)]
+struct RemoteTargetUpsertArgs {
+    #[arg(long = "id")]
+    target_id: String,
+    #[arg(long = "name", default_value = "")]
+    display_name: String,
+    #[arg(long = "env-tier", default_value = "staging")]
+    env_tier: String,
+    #[arg(long = "kind", default_value = "ssh")]
+    connection_kind: String,
+    #[arg(long)]
+    host: String,
+    #[arg(long = "mesh-ip")]
+    mesh_ip: Option<String>,
+    #[arg(long, default_value_t = 22)]
+    port: u16,
+    #[arg(long)]
+    os: Option<String>,
+    #[arg(long)]
+    arch: Option<String>,
+    #[arg(long = "ssh-user")]
+    ssh_username: Option<String>,
+    #[arg(long = "host-key-sha256")]
+    host_key_sha256: Option<String>,
+    #[arg(long = "ssh-privkey-file")]
+    ssh_privkey_file: Option<String>,
+    #[arg(long = "ssh-passphrase")]
+    ssh_passphrase: Option<String>,
+    #[arg(long = "ssh-password")]
+    ssh_password: Option<String>,
+    #[arg(long = "panel-api-base")]
+    panel_api_base: Option<String>,
+    #[arg(long = "panel-tls-insecure", default_value_t = false)]
+    panel_tls_insecure: bool,
+    #[arg(long = "panel-endpoint-id")]
+    panel_endpoint_id: Option<String>,
+    #[arg(long = "panel-api-token")]
+    panel_api_token: Option<String>,
+    #[arg(long = "capability")]
+    capabilities: Vec<String>,
+    #[arg(long = "label")]
+    labels: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum RemotePlanSub {
+    Show {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+    },
+    Diff {
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long = "proposal-id")]
+        proposal_id: Option<String>,
+    },
+    Propose {
+        #[arg(long = "expected-revision")]
+        expected_revision: Option<u32>,
+        #[arg(long)]
+        summary: String,
+        #[arg(long = "plan-json")]
+        plan_json: Option<String>,
+        #[arg(long = "plan-file")]
+        plan_file: Option<String>,
+        #[arg(long = "plan-profile", visible_alias = "remote-profile")]
+        plan_profile: Option<String>,
+        #[arg(long = "env-tier", default_value = "staging")]
+        env_tier: String,
+        #[arg(long, default_value = "direct_ssh_container")]
+        strategy: String,
+        #[arg(long)]
+        domain: Option<String>,
+        #[arg(long = "service-id")]
+        service_id: Option<String>,
+        #[arg(long = "target-id")]
+        target_id: Option<String>,
+        #[arg(long = "runtime-mode", default_value = "docker_compose")]
+        runtime_mode: String,
+        #[arg(long = "panel-driver")]
+        panel_driver: Option<String>,
+    },
+    Apply {
+        #[arg(long = "proposal-id")]
+        proposal_id: Option<String>,
+        #[arg(long = "expected-revision")]
+        expected_revision: Option<u32>,
+        #[arg(long = "plan-json")]
+        plan_json: Option<String>,
+        #[arg(long = "plan-file")]
+        plan_file: Option<String>,
+        #[arg(long = "activate-profile")]
+        activate_profile: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RemoteLeaseSub {
+    Revoke {
+        #[arg(long = "lease-id")]
+        lease_id: Option<String>,
+    },
+}
+
+fn main() {
+    // Windows default thread stack (~1 MiB) overflows while clap-parsing the large
+    // `Commands` enum / tokio runtime bootstrap. Keep a roomy stack on every OS.
+    const STACK_SIZE: usize = 8 * 1024 * 1024;
+    let thread = std::thread::Builder::new()
+        .name("wpmmcc-dev-main".into())
+        .stack_size(STACK_SIZE)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build tokio runtime for wpmmcc-dev");
+            rt.block_on(async_main());
+        })
+        .expect("failed to spawn wpmmcc-dev-main thread");
+    match thread.join() {
+        Ok(()) => {}
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn async_main() {
     let cli = Cli::parse();
     let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let emit_json = cli.json || !std::io::stdout().is_terminal();
@@ -1023,6 +1661,51 @@ async fn main() {
     {
         let code = run_owner_server(profile_cfg, ui_secret_stdin, safe_mode, emit_json).await;
         process::exit(code);
+    }
+
+    if let Commands::Registry {
+        action:
+            RegistrySub::SignBundle {
+                input_dir,
+                output_dir,
+                pkcs8_b64,
+                version,
+            },
+    } = cli.command
+    {
+        match wpmmcc_core_bus::sign_registry_bundle_dir(
+            &input_dir,
+            &output_dir,
+            &pkcs8_b64,
+            version.as_deref(),
+        ) {
+            Ok(data) => {
+                let env = CommandEnvelope::success(
+                    "registry.sign_bundle",
+                    None,
+                    data,
+                    vec![],
+                    ResponseMeta::default(),
+                );
+                print_envelope(&env, emit_json);
+                process::exit(0);
+            }
+            Err(msg) => {
+                let env = CommandEnvelope::<serde_json::Value>::failure(
+                    "registry.sign_bundle",
+                    None,
+                    CommandError {
+                        code: ErrorCode::InvalidParams,
+                        message: msg,
+                        hint: "请提供包含 mirrors.json / capability-catalog.json / agent-adapters.json 的目录与 Base64 PKCS#8 Ed25519 私钥。".to_string(),
+                        retryable: false,
+                    },
+                    ResponseMeta::default(),
+                );
+                print_envelope(&env, emit_json);
+                process::exit(1);
+            }
+        }
     }
 
     let caller = CallerContext::LocalCli {
@@ -1039,6 +1722,10 @@ async fn main() {
         } => bundle_out.clone(),
         _ => None,
     };
+    let brief_summary = matches!(
+        &cli.command,
+        Commands::Brief { summary: true, .. }
+    );
 
     let req = match build_command_request(cli.command) {
         Ok(req) => req,
@@ -1175,22 +1862,75 @@ async fn main() {
             ),
         }
     };
-    if envelope.ok
-        && let Some(out_path) = validate_bundle_out.as_deref()
-        && let Some(data) = envelope.data.as_ref()
-        && let Some(bundle) = data.get("bundle")
-    {
-        if let Err(e) = std::fs::write(
-            out_path,
-            serde_json::to_vec_pretty(bundle).unwrap_or_default(),
-        ) {
-            eprintln!("写入 Validation Bundle 失败 ({out_path}): {e}");
-        }
-    }
+    // T08: evidence/delivery write failure must fail closed — never claim success when the
+    // requested --bundle-out file was not delivered.
+    let envelope = finalize_validate_bundle_out(envelope, validate_bundle_out.as_deref());
 
     let exit_code = i32::from(!envelope.ok);
-    print_envelope(&envelope, emit_json);
+    if brief_summary && envelope.ok && !emit_json {
+        print_brief_one_pager(&envelope);
+    } else {
+        print_envelope(&envelope, emit_json);
+    }
     process::exit(exit_code);
+}
+
+/// Persist `template.validate` Validation Bundle when `--bundle-out` is set.
+/// On write/serialize failure, rewrite the envelope to a structured failure so CLI exits non-zero
+/// and JSON consumers never treat an undelivered file as success.
+fn finalize_validate_bundle_out(
+    envelope: CommandEnvelope<serde_json::Value>,
+    out_path: Option<&str>,
+) -> CommandEnvelope<serde_json::Value> {
+    if !envelope.ok {
+        return envelope;
+    }
+    let Some(out_path) = out_path.map(str::trim).filter(|p| !p.is_empty()) else {
+        return envelope;
+    };
+    let Some(bundle) = envelope
+        .data
+        .as_ref()
+        .and_then(|data| data.get("bundle"))
+        .cloned()
+    else {
+        return envelope;
+    };
+
+    let bytes = match serde_json::to_vec_pretty(&bundle) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return CommandEnvelope::failure(
+                envelope.command_id,
+                envelope.project_id,
+                CommandError {
+                    code: ErrorCode::InternalError,
+                    message: format!("序列化 Validation Bundle 失败: {e}"),
+                    hint: "请重试 template validate；若持续失败请检查输出内容是否可序列化。"
+                        .to_string(),
+                    retryable: true,
+                },
+                envelope.meta,
+            );
+        }
+    };
+
+    if let Err(e) = std::fs::write(out_path, bytes) {
+        return CommandEnvelope::failure(
+            envelope.command_id,
+            envelope.project_id,
+            CommandError {
+                code: ErrorCode::InternalError,
+                message: format!("写入 Validation Bundle 失败 ({out_path}): {e}"),
+                hint: "请确认 --bundle-out 路径可写（目录存在、磁盘空间充足、非只读挂载）。"
+                    .to_string(),
+                retryable: true,
+            },
+            envelope.meta,
+        );
+    }
+
+    envelope
 }
 
 fn load_migrations_file(path: &str) -> Result<TemplateMigrationManifest, CommandError> {
@@ -1219,11 +1959,141 @@ fn load_migrations_file(path: &str) -> Result<TemplateMigrationManifest, Command
     })
 }
 
+struct RemotePlanFallback<'a> {
+    profile_name: &'a str,
+    env_tier: &'a str,
+    strategy: &'a str,
+    domain: Option<&'a str>,
+    service_id: Option<&'a str>,
+    target_id: Option<&'a str>,
+    runtime_mode: &'a str,
+    panel_driver: Option<&'a str>,
+}
+
+fn load_remote_plan_profile_input(
+    cmd_id: &'static str,
+    plan_json: Option<&str>,
+    plan_file: Option<&str>,
+    fallback_fields: Option<RemotePlanFallback<'_>>,
+) -> Result<RemotePlanProfileDto, (&'static str, CommandError)> {
+    let raw_json = if let Some(path) = plan_file.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(std::fs::read_to_string(path).map_err(|e| {
+            (
+                cmd_id,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: format!("读取远程部署方案文件 `{path}` 失败: {e}"),
+                    hint: "请确认 --plan-file 指向可读的 JSON 文件。".to_string(),
+                    retryable: false,
+                },
+            )
+        })?)
+    } else {
+        plan_json
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
+    if let Some(raw) = raw_json {
+        return serde_json::from_str::<RemotePlanProfileDto>(&raw).map_err(|e| {
+            (
+                cmd_id,
+                CommandError {
+                    code: ErrorCode::InvalidParams,
+                    message: format!("解析远程部署方案 JSON 失败: {e}"),
+                    hint: "请提供合法的 RemotePlanProfileDto JSON。".to_string(),
+                    retryable: false,
+                },
+            )
+        });
+    }
+
+    if let Some(fb) = fallback_fields {
+        let bindings = if let (Some(s), Some(t)) = (fb.service_id, fb.target_id) {
+            vec![RemoteServiceBindingDto {
+                service_id: s.to_string(),
+                target_id: t.to_string(),
+                runtime_mode: fb.runtime_mode.to_string(),
+                panel_driver: fb.panel_driver.map(ToOwned::to_owned),
+                domain: fb.domain.map(ToOwned::to_owned),
+                public_route: None,
+                tls_mode: Some("caddy_auto".to_string()),
+                expose_policy: "public_tls".to_string(),
+                depends_on: vec![],
+                cross_node_env_map: BTreeMap::new(),
+            }]
+        } else {
+            vec![]
+        };
+        return Ok(RemotePlanProfileDto {
+            profile_name: fb.profile_name.to_string(),
+            env_tier: fb.env_tier.to_string(),
+            strategy: fb.strategy.to_string(),
+            domain: fb.domain.map(ToOwned::to_owned),
+            tls_mode: "caddy_auto".to_string(),
+            preserve_volumes: true,
+            preserve_remote_env: true,
+            interconnect: "tailscale_mesh_preferred".to_string(),
+            mirror_preset_override: None,
+            bindings,
+            cluster_spec: None,
+        });
+    }
+
+    Err((
+        cmd_id,
+        CommandError {
+            code: ErrorCode::InvalidParams,
+            message: "缺少远程部署方案 JSON 或方案参数".to_string(),
+            hint: "请通过 --plan-json / --plan-file 传入 RemotePlanProfileDto，或指定 --profile/--target-id。".to_string(),
+            retryable: false,
+        },
+    ))
+}
+
 fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static str, CommandError)> {
     let req = match command {
         Commands::Owner { .. } => unreachable!(),
         Commands::Doctor => CommandRequest::HwDoctor,
         Commands::MirrorTest { preset } => CommandRequest::MirrorRace { preset },
+        Commands::MirrorPreset { action } => match action {
+            MirrorPresetSub::Get => CommandRequest::MirrorPresetGet,
+            MirrorPresetSub::Set { preset } => CommandRequest::MirrorPresetSet { preset },
+        },
+        Commands::Settings { action } => match action {
+            SettingsSub::ProjectsDirGet => CommandRequest::SettingsProjectsDirGet,
+            SettingsSub::ProjectsDirSet { dir } => CommandRequest::SettingsProjectsDirSet { dir },
+        },
+        Commands::MirrorRoute { probe } => CommandRequest::MirrorRouteStatus { probe },
+        Commands::MirrorResolve {
+            kind,
+            query,
+            version,
+            preset,
+            target_os,
+            arch,
+            cuda,
+        } => CommandRequest::MirrorResolve {
+            kind,
+            query,
+            version,
+            preset,
+            target_os,
+            target_arch: arch,
+            cuda,
+        },
+        Commands::MirrorCompat {
+            check_remote,
+            target_tool,
+            target_version,
+            preset,
+        } => CommandRequest::MirrorCompatCheck {
+            check_remote,
+            target_tool,
+            target_version,
+            preset,
+        },
         Commands::Agents { action } => match action {
             AgentSub::Scan => CommandRequest::AgentScan,
             AgentSub::Preview {
@@ -1241,19 +2111,69 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             AgentSub::Uninstall { agent_id, scope } => {
                 CommandRequest::AgentUninstall { agent_id, scope }
             }
+            AgentSub::Runs { limit, status } => CommandRequest::AgentRunList {
+                limit,
+                status: status.map(Into::into),
+            },
         },
-        Commands::Init(args) => CommandRequest::ProjectInit {
-            dir: args.dir,
-            name: args.name,
-            profile: args.project_type.into(),
-            overwrite: args.overwrite,
+        Commands::Operation { action } => match action {
+            OperationSub::Get { operation_id } => CommandRequest::ManageOperation {
+                action: "get".into(),
+                operation_id,
+                wait_ms: None,
+            },
+            OperationSub::Wait {
+                operation_id,
+                wait_ms,
+            } => CommandRequest::ManageOperation {
+                action: "wait".into(),
+                operation_id,
+                wait_ms: Some(wait_ms.min(45_000)),
+            },
+            OperationSub::Cancel { operation_id } => CommandRequest::ManageOperation {
+                action: "cancel".into(),
+                operation_id,
+                wait_ms: None,
+            },
         },
+        Commands::Init(args) => {
+            if args.archetype.is_some()
+                || !args.capabilities.is_empty()
+                || args.scan_dir.is_some()
+                || args.runtime_preference.is_some()
+                || args.no_compose
+            {
+                CommandRequest::ProjectSmartInit {
+                    dir: args.dir,
+                    input: ContainerSynthesisInput {
+                        project_name: args.name,
+                        profile: args.project_type.into(),
+                        archetype: args.archetype,
+                        capabilities: args.capabilities,
+                        scan_dir: args.scan_dir,
+                        runtime_preference: args.runtime_preference,
+                        include_compose: if args.no_compose { Some(false) } else { None },
+                    },
+                    overwrite: args.overwrite,
+                }
+            } else {
+                CommandRequest::ProjectInit {
+                    dir: args.dir,
+                    name: args.name,
+                    profile: args.project_type.into(),
+                    overwrite: args.overwrite,
+                }
+            }
+        }
         Commands::Brief {
             include_standards,
             include_open_issues,
+            include_associated_resources,
+            summary: _,
         } => CommandRequest::BriefGet {
             include_standards,
             include_open_issues,
+            include_associated_resources,
         },
         Commands::Spec { action } => match action {
             SpecSub::Get => CommandRequest::SpecGet,
@@ -1356,6 +2276,9 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 page_url,
                 expected_behavior,
                 repro_steps,
+                source_card_id,
+                source_step,
+                fix_baseline_commit,
             } => CommandRequest::IssueCreate {
                 title,
                 description,
@@ -1364,6 +2287,9 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 page_url,
                 expected_behavior,
                 repro_steps,
+                source_card_id,
+                source_step,
+                fix_baseline_commit,
             },
             IssueSub::Claim { id, agent_id } => CommandRequest::IssueClaim {
                 issue_id: id,
@@ -1417,11 +2343,13 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 id,
                 title,
                 content,
+                expected_sha256,
             } => CommandRequest::AssetUpsert {
                 asset_type: asset_type.into(),
                 id,
                 title,
                 content,
+                expected_sha256,
             },
         },
         Commands::Checkpoint { action } => match action {
@@ -1467,6 +2395,65 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             },
             EnvSub::Running => CommandRequest::RunningServicesList,
             EnvSub::StopAll => CommandRequest::RunningServicesStopAll,
+            EnvSub::Contrast {
+                left_id,
+                left_status,
+                left_label,
+                left_preview,
+                left_images,
+                left_notes,
+                right_id,
+                right_status,
+                right_label,
+                right_preview,
+                right_images,
+                right_notes,
+                task_label,
+            } => CommandRequest::EnvContrastBuild {
+                left: wpmmcc_protocol::EnvContrastSideInput {
+                    env_id: left_id,
+                    label: left_label,
+                    status: left_status,
+                    preview_url: left_preview,
+                    image_refs: left_images,
+                    notes_excerpt: left_notes,
+                },
+                right: wpmmcc_protocol::EnvContrastSideInput {
+                    env_id: right_id,
+                    label: right_label,
+                    status: right_status,
+                    preview_url: right_preview,
+                    image_refs: right_images,
+                    notes_excerpt: right_notes,
+                },
+                task_label,
+            },
+            EnvSub::ManagedBind {
+                env_project_id,
+                project_id,
+                worktree_id,
+                canonical_root_path,
+                compose_project_name,
+                lease_namespace,
+            } => CommandRequest::EnvManagedBind {
+                env_project_id,
+                project_id,
+                worktree_id,
+                canonical_root_path,
+                compose_project_name,
+                lease_namespace,
+            },
+            EnvSub::ManagedUnbind {
+                env_project_id,
+                require_stopped,
+                retain_running,
+                delete_volumes,
+            } => CommandRequest::EnvManagedUnbind {
+                env_project_id,
+                require_stopped,
+                retain_running,
+                delete_volumes,
+            },
         },
         Commands::Release { action } => match action {
             ReleaseSub::Preflight => CommandRequest::ReleasePreflight,
@@ -1495,18 +2482,32 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             ProjectsSub::Trust {
                 project_id,
                 trusted,
+                release_quarantine,
             } => CommandRequest::ProjectSetExecTrusted {
                 project_id,
                 trusted,
+                release_quarantine,
             },
             ProjectsSub::GitRemoteGet { name } => CommandRequest::ProjectGitRemoteGet { name },
             ProjectsSub::GitRemoteSet { url, name } => {
                 CommandRequest::ProjectGitRemoteSet { url, name }
+            }
+            ProjectsSub::GitIdentityGet => CommandRequest::ProjectGitIdentityGet,
+            ProjectsSub::GitIdentitySet {
+                user_name,
+                user_email,
+            } => CommandRequest::ProjectGitIdentitySet {
+                user_name,
+                user_email,
             },
             ProjectsSub::OrphanVolumes => CommandRequest::ProjectOrphanVolumesList,
             ProjectsSub::OrphanVolumeClear { tombstone_id } => {
                 CommandRequest::ProjectOrphanVolumeClear { tombstone_id }
             },
+            ProjectsSub::Resources => CommandRequest::ProjectResourcesList,
+        },
+        Commands::Associated { action } => match action {
+            AssociatedSub::List => CommandRequest::ProjectResourcesList,
         },
         Commands::Change { action } => match action {
             ChangeSub::List => CommandRequest::ChangeDeltaList,
@@ -1542,6 +2543,8 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 clean_skeleton,
                 managed_paths,
                 migrations_file,
+                primary_category,
+                category,
             } => {
                 let migrations = match migrations_file.as_deref() {
                     Some(path) => Some(load_migrations_file(path).map_err(|e| ("template.pack", e))?),
@@ -1556,8 +2559,46 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                     clean_skeleton,
                     extra_managed_paths: managed_paths,
                     migrations,
+                    primary_category,
+                    category,
+                    wizard_fields: vec![],
                 }
             }
+            TemplateSub::Publish {
+                file,
+                validation_bundle,
+                target_template_id,
+                slug,
+                name,
+                version,
+                description,
+                primary_category,
+                category,
+                visibility,
+                changelog,
+                tags,
+                license,
+                upstream_url,
+                org_id,
+                api_base_url,
+            } => CommandRequest::TemplateCloudPublish {
+                api_base_url,
+                template_path: file,
+                validation_bundle_path: validation_bundle,
+                target_template_id,
+                slug,
+                name,
+                version,
+                description,
+                primary_category,
+                category,
+                visibility,
+                changelog,
+                tags,
+                license,
+                upstream_url,
+                org_id,
+            },
             TemplateSub::Preview { file } => CommandRequest::TemplatePreview { template_path: file },
             TemplateSub::Import {
                 file,
@@ -1597,6 +2638,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                         accept_delete_paths,
                         accept_renames,
                         wizard_answers: parse_kv_params(&answers),
+                        allow_signer_change: false,
                     }
                 }
             }
@@ -1634,6 +2676,46 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 project_name: name,
                 overwrite,
             },
+            TemplateSub::DemoRun { id } => CommandRequest::TemplateDemoRun { template_id: id },
+            TemplateSub::DemoStop {
+                demo_run_id,
+                purge,
+            } => CommandRequest::TemplateDemoStop {
+                demo_run_id,
+                purge,
+            },
+            TemplateSub::DemoPromote {
+                demo_run_id,
+                dir,
+                name,
+                overwrite,
+            } => CommandRequest::TemplateDemoPromote {
+                demo_run_id,
+                dest_dir: dir,
+                project_name: name,
+                overwrite,
+            },
+            TemplateSub::SmartConfigure {
+                name,
+                project_type,
+                archetype,
+                capabilities,
+                scan_dir,
+                runtime_preference,
+                no_compose,
+                overwrite,
+            } => CommandRequest::TemplateSmartConfigure {
+                input: ContainerSynthesisInput {
+                    project_name: name,
+                    profile: project_type.into(),
+                    archetype,
+                    capabilities,
+                    scan_dir,
+                    runtime_preference,
+                    include_compose: if no_compose { Some(false) } else { None },
+                },
+                overwrite,
+            },
         },
         Commands::Github { action } => match action {
             GithubSub::SoftScan {
@@ -1644,6 +2726,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 dest_dir,
                 ensure_governance,
                 project_name,
+                project_profile,
             } => CommandRequest::GithubSoftScan {
                 repo_url,
                 branch,
@@ -1652,6 +2735,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 dest_dir,
                 ensure_governance,
                 project_name: Some(project_name),
+                project_profile: project_profile.map(Into::into),
             },
         },
         Commands::Runtime { action } => match action {
@@ -1659,6 +2743,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             RuntimeSub::Install {
                 tool,
                 preset,
+                version,
                 url,
                 sha256,
                 offline_file,
@@ -1668,15 +2753,115 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 source_url: url,
                 expected_sha256: sha256,
                 offline_archive: offline_file,
+                version,
+            },
+        },
+        Commands::Container { action } => match action {
+            ContainerSub::Capabilities => CommandRequest::ContainerCapabilitiesList,
+            ContainerSub::ImagesList => CommandRequest::ContainerImagesList,
+            ContainerSub::ImagesPrune { execute } => {
+                CommandRequest::ContainerImagesPrune { execute }
+            }
+            ContainerSub::Synthesize {
+                name,
+                project_type,
+                archetype,
+                capabilities,
+                scan_dir,
+                runtime_preference,
+                no_compose,
+            } => CommandRequest::ContainerRulesSynthesize {
+                input: ContainerSynthesisInput {
+                    project_name: name,
+                    profile: project_type.into(),
+                    archetype,
+                    capabilities,
+                    scan_dir,
+                    runtime_preference,
+                    include_compose: if no_compose { Some(false) } else { None },
+                },
             },
         },
         Commands::Hw { action } => match action {
+            HwSub::SetupCheck { probe_mirrors } => CommandRequest::HwSetupCheck { probe_mirrors },
             HwSub::MigrateStorage { target_dir } => CommandRequest::HwMigrateStorage { target_dir },
             HwSub::WslAssist { execute } => CommandRequest::HwWslAssist { execute },
+            HwSub::DockerAssist {
+                execute,
+                action,
+                preset,
+                memory_mb,
+                cpus,
+            } => CommandRequest::HwDockerAssist {
+                execute,
+                action,
+                preset,
+                memory_mb,
+                cpus,
+            },
+            HwSub::Profile => CommandRequest::HostProfileGet,
+            HwSub::FitPolicyGet => CommandRequest::HostFitPolicyGet,
+            HwSub::FitPolicySet {
+                max_concurrent_stacks,
+                heavy_start_parallel,
+                memory_reserve_mib,
+                strict_mode,
+                auto_hibernate_idle,
+                reset_to_recommended,
+            } => CommandRequest::HostFitPolicySet {
+                overrides: wpmmcc_protocol::FitPolicyOverridesDto {
+                    max_concurrent_stacks,
+                    heavy_start_parallel,
+                    memory_reserve_mib,
+                    strict_mode,
+                    auto_hibernate_idle,
+                },
+                reset_to_recommended,
+            },
+            HwSub::FitEvaluate {
+                intent,
+                requires_docker,
+                min_ram_mb,
+                force,
+            } => {
+                let intent = match intent.as_str() {
+                    "demo_run" => wpmmcc_protocol::FitIntent::DemoRun,
+                    "template_instantiate" => wpmmcc_protocol::FitIntent::TemplateInstantiate,
+                    "skill_import" => wpmmcc_protocol::FitIntent::SkillImport,
+                    "agent_install" => wpmmcc_protocol::FitIntent::AgentInstall,
+                    "browse" => wpmmcc_protocol::FitIntent::Browse,
+                    _ => wpmmcc_protocol::FitIntent::EnvUp,
+                };
+                CommandRequest::HostFitEvaluate {
+                    intent,
+                    requirements: wpmmcc_protocol::FitRequirementDto {
+                        requires_docker,
+                        min_ram_mb,
+                        os: None,
+                        arch: None,
+                        requires_agents: vec![],
+                    },
+                    force,
+                }
+            }
             HwSub::SerialList => CommandRequest::HardwareSerialList,
             HwSub::SerialRead { port, max_lines } => CommandRequest::HardwareSerialRead {
                 port,
                 max_lines: Some(max_lines),
+            },
+        },
+        Commands::Skill { action } => match action {
+            SkillSub::Catalog => CommandRequest::SkillCatalog,
+            SkillSub::Import {
+                skill_id,
+                scope,
+                project_dir,
+                force,
+            } => CommandRequest::SkillImport {
+                skill_id,
+                scope,
+                project_dir,
+                force,
             },
         },
         Commands::Diagnostics { action } => match action {
@@ -1689,6 +2874,11 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 url,
                 public_key_b64: pubkey,
             },
+            RegistrySub::Sync { api_url, force } => CommandRequest::RegistrySyncOfficial {
+                api_base_url: api_url,
+                force,
+            },
+            RegistrySub::SignBundle { .. } => unreachable!("handled before owner dispatch"),
         },
         Commands::Worktree { action } => match action {
             WorktreeSub::List => CommandRequest::WorktreeList,
@@ -1728,13 +2918,26 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
             CloudSub::Templates {
                 api_base_url,
                 project_type,
+                primary_category,
                 category,
                 source,
+                limit,
+                cursor,
             } => CommandRequest::CloudTemplatesList {
                 api_base_url,
                 profile: project_type,
+                primary_category,
                 category,
                 source,
+                limit,
+                cursor,
+            },
+            CloudSub::PreviewTemplate {
+                api_base_url,
+                template_id,
+            } => CommandRequest::CloudTemplatePreview {
+                api_base_url,
+                template_id,
             },
             CloudSub::InstallTemplate {
                 api_base_url,
@@ -1742,12 +2945,14 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
                 dest,
                 name,
                 overwrite,
+                answers,
             } => CommandRequest::CloudTemplateInstall {
                 api_base_url,
                 template_id,
                 dest_dir: dest,
                 project_name: name,
                 overwrite,
+                wizard_answers: parse_kv_params(&answers),
             },
             CloudSub::SharedProjects => CommandRequest::CloudSharedProjectsList,
             CloudSub::Invitations => CommandRequest::CloudInvitationList,
@@ -1770,6 +2975,7 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         },
         Commands::P2p { action } => match action {
             P2pSub::Identity => CommandRequest::P2pIdentity,
+            P2pSub::EnvCheck => CommandRequest::P2pEnvCheck,
             P2pSub::Pack {
                 output,
                 base_manifest,
@@ -1852,6 +3058,166 @@ fn build_command_request(command: Commands) -> Result<CommandRequest, (&'static 
         },
         Commands::Schemas { action } => match action {
             SchemasSub::Export => CommandRequest::SchemasExport,
+        },
+        Commands::Remote { action } => match action {
+            RemoteSub::Target { action } => match action {
+                RemoteTargetSub::List => CommandRequest::RemoteTargetList,
+                RemoteTargetSub::Upsert(args) => {
+                    let args = *args;
+                    let ssh_privkey = if let Some(path) =
+                        args.ssh_privkey_file.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        Some(std::fs::read_to_string(path).map_err(|e| {
+                            (
+                                "remote.target.upsert",
+                                CommandError {
+                                    code: ErrorCode::InvalidParams,
+                                    message: format!("读取 SSH 私钥文件 `{path}` 失败: {e}"),
+                                    hint: "请检查私钥文件路径和权限。".to_string(),
+                                    retryable: false,
+                                },
+                            )
+                        })?)
+                    } else {
+                        None
+                    };
+                    CommandRequest::RemoteTargetUpsert {
+                        target_id: args.target_id,
+                        display_name: args.display_name,
+                        env_tier: args.env_tier,
+                        connection_kind: args.connection_kind,
+                        host: args.host,
+                        mesh_ip: args.mesh_ip,
+                        port: args.port,
+                        os: args.os,
+                        arch: args.arch,
+                        ssh_username: args.ssh_username,
+                        host_key_sha256: args.host_key_sha256,
+                        ssh_privkey,
+                        ssh_passphrase: args.ssh_passphrase,
+                        ssh_password: args.ssh_password,
+                        panel_api_base: args.panel_api_base,
+                        panel_tls_insecure: args.panel_tls_insecure,
+                        panel_endpoint_id: args.panel_endpoint_id,
+                        panel_api_token: args.panel_api_token,
+                        capabilities: args.capabilities,
+                        labels: args.labels,
+                    }
+                }
+                RemoteTargetSub::Remove {
+                    target_id,
+                    purge_credentials,
+                } => CommandRequest::RemoteTargetRemove {
+                    target_id,
+                    purge_credentials,
+                },
+            },
+            RemoteSub::Plan { action } => match action {
+                RemotePlanSub::Show { plan_profile } => CommandRequest::RemotePlanGet {
+                    profile_name: plan_profile,
+                },
+                RemotePlanSub::Diff {
+                    plan_profile,
+                    proposal_id,
+                } => CommandRequest::RemotePlanDiff {
+                    profile_name: plan_profile,
+                    proposal_id,
+                },
+                RemotePlanSub::Propose {
+                    expected_revision,
+                    summary,
+                    plan_json,
+                    plan_file,
+                    plan_profile,
+                    env_tier,
+                    strategy,
+                    domain,
+                    service_id,
+                    target_id,
+                    runtime_mode,
+                    panel_driver,
+                } => {
+                    let prof_name = plan_profile.unwrap_or_else(|| env_tier.clone());
+                    let dto = load_remote_plan_profile_input(
+                        "remote.plan.propose",
+                        plan_json.as_deref(),
+                        plan_file.as_deref(),
+                        Some(RemotePlanFallback {
+                            profile_name: &prof_name,
+                            env_tier: &env_tier,
+                            strategy: &strategy,
+                            domain: domain.as_deref(),
+                            service_id: service_id.as_deref(),
+                            target_id: target_id.as_deref(),
+                            runtime_mode: &runtime_mode,
+                            panel_driver: panel_driver.as_deref(),
+                        }),
+                    )?;
+                    CommandRequest::RemotePlanPropose {
+                        expected_revision,
+                        summary_plain: summary,
+                        plan_profile: dto,
+                    }
+                }
+                RemotePlanSub::Apply {
+                    proposal_id,
+                    expected_revision,
+                    plan_json,
+                    plan_file,
+                    activate_profile,
+                } => {
+                    let has_inline_plan = plan_json.is_some() || plan_file.is_some();
+                    let parsed = if has_inline_plan {
+                        Some(load_remote_plan_profile_input(
+                            "remote.plan.apply",
+                            plan_json.as_deref(),
+                            plan_file.as_deref(),
+                            None,
+                        )?)
+                    } else {
+                        None
+                    };
+                    CommandRequest::RemotePlanApply {
+                        proposal_id,
+                        expected_revision,
+                        plan_profile: parsed,
+                        activate_profile,
+                    }
+                }
+            },
+            RemoteSub::Probe { plan_profile } => CommandRequest::RemoteProbe {
+                profile_name: plan_profile,
+            },
+            RemoteSub::Deploy {
+                plan_profile,
+                version,
+            } => CommandRequest::RemoteDeploy {
+                profile_name: plan_profile,
+                version,
+            },
+            RemoteSub::Rollback {
+                plan_profile,
+                service_id,
+                to_release,
+            } => CommandRequest::RemoteRollback {
+                profile_name: plan_profile,
+                service_id,
+                to_release,
+            },
+            RemoteSub::Logs {
+                plan_profile,
+                service_id,
+                tail,
+            } => CommandRequest::RemoteLogs {
+                profile_name: plan_profile,
+                service_id,
+                tail,
+            },
+            RemoteSub::Lease { action } => match action {
+                RemoteLeaseSub::Revoke { lease_id } => {
+                    CommandRequest::RemoteStagingLeaseRevoke { lease_id }
+                }
+            },
         },
     };
     Ok(req)
@@ -1976,7 +3342,97 @@ fn print_envelope(env: &CommandEnvelope<serde_json::Value>, emit_json: bool) {
     } else if let Some(err) = &env.error {
         eprintln!("[ERR {:?}] {}", err.code, err.message);
         eprintln!("  建议: {}", err.hint);
+        // Surface recovery CTA when hint/message classify cleanly (UI/CLI parity).
+        let detail = format!("{} {}", err.message, err.hint);
+        let cta = wpmmcc_core_bus::recovery_cta::classify_failure_detail(&detail);
+        if cta.action != "none" {
+            eprintln!("  阶段: {} · 下一步[{}]: {}", cta.stage, cta.action, cta.hint);
+        }
     }
+}
+
+/// Isomorphic with desktop Overview one-pager (`formatProjectOnePager`).
+fn print_brief_one_pager(env: &CommandEnvelope<serde_json::Value>) {
+    println!("[OK] {} ({} ms) · one-pager", env.command_id, env.meta.duration_ms);
+    let Some(data) = env.data.as_ref() else {
+        println!("(no data)");
+        return;
+    };
+    let project = data.get("project").unwrap_or(&serde_json::Value::Null);
+    let name = project
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(unnamed)");
+    let profile = project
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .unwrap_or("—");
+    let mode = project.get("mode").and_then(|v| v.as_str()).unwrap_or("—");
+    let spec = data.get("spec").unwrap_or(&serde_json::Value::Null);
+    let spec_title = spec
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("(no spec)");
+    let spec_status = spec
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("—");
+    let criteria = spec
+        .get("acceptance_criteria")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let open_issues = data
+        .get("open_issues_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let decisions = data
+        .get("pending_decisions_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let board = data
+        .get("board_cards_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let docker = data
+        .get("docker_readiness")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    let rows = data
+        .pointer("/associated_resources/rows")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let resources = if rows.is_empty() {
+        "resources: (none)".to_string()
+    } else {
+        let preview: Vec<String> = rows
+            .iter()
+            .take(5)
+            .map(|r| {
+                format!(
+                    "{}[{}]",
+                    r.get("label")
+                        .or_else(|| r.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?"),
+                    r.get("presence")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                )
+            })
+            .collect();
+        format!("resources: {}", preview.join(", "))
+    };
+    println!("project: {name} · profile={profile} · mode={mode}");
+    println!("goal/spec: {spec_title} · status={spec_status} · criteria={criteria}");
+    if let Some(summary) = spec.get("summary_plain").and_then(|v| v.as_str()) {
+        let clipped: String = summary.chars().take(160).collect();
+        println!("summary: {clipped}");
+    }
+    println!("pending: open_issues={open_issues} · decisions={decisions} · board_cards={board}");
+    println!("{resources}");
+    println!("fit/alerts: docker={docker}");
 }
 
 #[cfg(test)]
@@ -2008,10 +3464,51 @@ mod tests {
                 action: CloudSub::Templates {
                     api_base_url: Some(_),
                     project_type: Some(_),
+                    primary_category: None,
                     category: Some(_),
                     source: Some(_),
+                    limit: None,
+                    cursor: None,
                 }
             }
+        ));
+
+        let c1_l1 = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "templates",
+            "--primary-category",
+            "ai_llm",
+            "--category",
+            "rag_app",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(c1_l1.command).unwrap(),
+            CommandRequest::CloudTemplatesList {
+                primary_category: Some(ref p),
+                category: Some(ref c),
+                ..
+            } if p == "ai_llm" && c == "rag_app"
+        ));
+
+        let c1_page = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "templates",
+            "--limit",
+            "25",
+            "--cursor",
+            "cur_page2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(c1_page.command).unwrap(),
+            CommandRequest::CloudTemplatesList {
+                limit: Some(25),
+                cursor: Some(ref cur),
+                ..
+            } if cur == "cur_page2"
         ));
 
         let c1_min = Cli::try_parse_from(["wpmmcc-dev", "cloud", "templates"]).unwrap();
@@ -2021,8 +3518,11 @@ mod tests {
                 action: CloudSub::Templates {
                     api_base_url: None,
                     project_type: None,
+                    primary_category: None,
                     category: None,
                     source: None,
+                    limit: None,
+                    cursor: None,
                 }
             }
         ));
@@ -2485,18 +3985,10 @@ mod tests {
         let release_help = release_cmd.render_long_help().to_string().to_lowercase();
 
         let forbidden_phrases = [
-            "panel deployment",
             "deployment trigger",
             "deploy trigger",
             "release.trigger",
             "release trigger",
-            "1panel",
-            "komodo",
-            "coolify",
-            "dokploy",
-            "russh",
-            "remote deploy",
-            "panel",
         ];
         for (surface, text) in [("root --help", &root_help), ("release --help", &release_help)] {
             for phrase in forbidden_phrases {
@@ -2506,10 +3998,119 @@ mod tests {
                 );
             }
         }
+        assert!(root_help.contains("remote"), "root --help must expose remote subcommand");
+        assert!(
+            root_help.contains("operation"),
+            "root --help must expose operation subcommand (parity with MCP manage_operation)"
+        );
         assert!(
             !root_help.contains("__owner"),
             "root --help must keep hidden __owner subcommand hidden"
         );
+    }
+
+    #[test]
+    fn parses_operation_and_agent_runs_cli() {
+        let get = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "operation",
+            "get",
+            "--operation-id",
+            "op_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            get.command,
+            Commands::Operation {
+                action: OperationSub::Get { ref operation_id }
+            } if operation_id == "op_1"
+        ));
+
+        let wait = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "operation",
+            "wait",
+            "--operation-id",
+            "op_2",
+            "--wait-ms",
+            "12000",
+        ])
+        .unwrap();
+        assert!(matches!(
+            wait.command,
+            Commands::Operation {
+                action: OperationSub::Wait {
+                    ref operation_id,
+                    wait_ms: 12_000,
+                }
+            } if operation_id == "op_2"
+        ));
+
+        let cancel = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "operation",
+            "cancel",
+            "--operation-id",
+            "op_3",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cancel.command,
+            Commands::Operation {
+                action: OperationSub::Cancel { ref operation_id }
+            } if operation_id == "op_3"
+        ));
+
+        let runs = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "agents",
+            "runs",
+            "--limit",
+            "20",
+            "--status",
+            "active",
+        ])
+        .unwrap();
+        assert!(matches!(
+            runs.command,
+            Commands::Agents {
+                action: AgentSub::Runs {
+                    limit: Some(20),
+                    status: Some(AgentRunStatusArg::Active),
+                }
+            }
+        ));
+
+        let req_wait = build_command_request(Commands::Operation {
+            action: OperationSub::Wait {
+                operation_id: "op_x".into(),
+                wait_ms: 99_000,
+            },
+        })
+        .unwrap();
+        assert!(matches!(
+            req_wait,
+            CommandRequest::ManageOperation {
+                ref action,
+                ref operation_id,
+                wait_ms: Some(45_000),
+            } if action == "wait" && operation_id == "op_x"
+        ));
+
+        let req_runs = build_command_request(Commands::Agents {
+            action: AgentSub::Runs {
+                limit: Some(5),
+                status: Some(AgentRunStatusArg::Completed),
+            },
+        })
+        .unwrap();
+        assert!(matches!(
+            req_runs,
+            CommandRequest::AgentRunList {
+                limit: Some(5),
+                status: Some(AgentRunStatus::Completed),
+            }
+        ));
     }
 
     #[test]
@@ -2566,7 +4167,8 @@ mod tests {
             build_command_request(tr.command).unwrap(),
             CommandRequest::ProjectSetExecTrusted {
                 ref project_id,
-                trusted: true
+                trusted: true,
+                release_quarantine: false,
             } if project_id == "prj_1"
         ));
 
@@ -3051,5 +4653,768 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn parses_container_smart_init_template_smart_configure_and_docker_assist_cli() {
+        let cap = Cli::try_parse_from(["wpmmcc-dev", "container", "capabilities"]).unwrap();
+        assert!(matches!(
+            build_command_request(cap.command).unwrap(),
+            CommandRequest::ContainerCapabilitiesList
+        ));
+
+        let syn = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "container",
+            "synthesize",
+            "--name",
+            "Telemetry",
+            "--project-type",
+            "hardware",
+            "--archetype",
+            "hardware.iot-cloud",
+            "--capability",
+            "iot.mqtt",
+            "--capability",
+            "iot.dashboard",
+        ])
+        .unwrap();
+        match build_command_request(syn.command).unwrap() {
+            CommandRequest::ContainerRulesSynthesize { input } => {
+                assert_eq!(input.project_name, "Telemetry");
+                assert_eq!(input.profile, ProjectProfile::Hardware);
+                assert_eq!(input.archetype.as_deref(), Some("hardware.iot-cloud"));
+                assert_eq!(input.capabilities, vec!["iot.mqtt", "iot.dashboard"]);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let s_init = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "init",
+            "--dir",
+            "/tmp/smart-demo",
+            "--name",
+            "SmartDemo",
+            "--project-type",
+            "ai-llm",
+            "--archetype",
+            "ai.rag",
+            "--capability",
+            "vector.qdrant",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(s_init.command).unwrap(),
+            CommandRequest::ProjectSmartInit { .. }
+        ));
+
+        let tpl_cfg = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "smart-configure",
+            "--project-type",
+            "web",
+            "--archetype",
+            "web.fullstack",
+            "--capability",
+            "db.postgres",
+            "--overwrite",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(tpl_cfg.command).unwrap(),
+            CommandRequest::TemplateSmartConfigure { overwrite: true, .. }
+        ));
+
+        let doc = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "hw",
+            "docker-assist",
+            "--action",
+            "configure_mirrors",
+            "--preset",
+            "cn",
+            "--memory-mb",
+            "4096",
+            "--cpus",
+            "4",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(doc.command).unwrap(),
+            CommandRequest::HwDockerAssist {
+                execute: false,
+                memory_mb: Some(4096),
+                cpus: Some(4),
+                ..
+            }
+        ));
+
+        let setup = Cli::try_parse_from(["wpmmcc-dev", "hw", "setup-check", "--probe-mirrors"])
+            .unwrap();
+        assert!(matches!(
+            build_command_request(setup.command).unwrap(),
+            CommandRequest::HwSetupCheck {
+                probe_mirrors: true
+            }
+        ));
+
+        let imgs = Cli::try_parse_from(["wpmmcc-dev", "container", "images-list"]).unwrap();
+        assert!(matches!(
+            build_command_request(imgs.command).unwrap(),
+            CommandRequest::ContainerImagesList
+        ));
+
+        let prune =
+            Cli::try_parse_from(["wpmmcc-dev", "container", "images-prune", "--execute"]).unwrap();
+        assert!(matches!(
+            build_command_request(prune.command).unwrap(),
+            CommandRequest::ContainerImagesPrune { execute: true }
+        ));
+
+        let p2p_env = Cli::try_parse_from(["wpmmcc-dev", "p2p", "env-check"]).unwrap();
+        assert!(matches!(
+            build_command_request(p2p_env.command).unwrap(),
+            CommandRequest::P2pEnvCheck
+        ));
+
+        let preview = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "preview-template",
+            "--template-id",
+            "tpl_abc",
+            "--api-base-url",
+            "http://127.0.0.1:8080",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(preview.command).unwrap(),
+            CommandRequest::CloudTemplatePreview {
+                template_id,
+                api_base_url: Some(url),
+            } if template_id == "tpl_abc" && url == "http://127.0.0.1:8080"
+        ));
+
+        let install_ans = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "cloud",
+            "install-template",
+            "--template-id",
+            "tpl_abc",
+            "--dest",
+            "/tmp/dest",
+            "--name",
+            "MyApp",
+            "--overwrite",
+            "--answer",
+            "db=postgres",
+            "--answer",
+            "port=5432",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(install_ans.command).unwrap(),
+            CommandRequest::CloudTemplateInstall {
+                template_id,
+                overwrite: true,
+                ref wizard_answers,
+                ..
+            } if template_id == "tpl_abc"
+                && wizard_answers.get("db").map(String::as_str) == Some("postgres")
+                && wizard_answers.get("port").map(String::as_str) == Some("5432")
+        ));
+
+        let pack_cat = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "pack",
+            "--output",
+            "/tmp/cat.tplpkg",
+            "--id",
+            "cat-demo",
+            "--name",
+            "Cat Demo",
+            "--primary-category",
+            "ai-agents",
+            "--category",
+            "mcp-agent",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(pack_cat.command).unwrap(),
+            CommandRequest::TemplatePack {
+                primary_category: Some(ref p),
+                category: Some(ref c),
+                ..
+            } if p == "ai-agents" && c == "mcp-agent"
+        ));
+
+        let publish_cli = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "publish",
+            "--file",
+            "/tmp/cat.tplpkg",
+            "--slug",
+            "cat-demo",
+            "--name",
+            "Cat Demo",
+            "--version",
+            "1.0.0",
+            "--primary-category",
+            "ai-agents",
+            "--category",
+            "mcp-agent",
+            "--visibility",
+            "free_public",
+            "--tag",
+            "ai",
+            "--tag",
+            "mcp",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(publish_cli.command).unwrap(),
+            CommandRequest::TemplateCloudPublish {
+                primary_category: Some(ref p),
+                category: Some(ref c),
+                visibility: Some(ref v),
+                ref tags,
+                ..
+            } if p == "ai-agents" && c == "mcp-agent" && v == "free_public" && tags == &vec!["ai".to_string(), "mcp".to_string()]
+        ));
+
+        let demo_run = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "demo-run",
+            "--id",
+            "official-web-vite-api",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(demo_run.command).unwrap(),
+            CommandRequest::TemplateDemoRun { template_id } if template_id == "official-web-vite-api"
+        ));
+
+        let demo_stop = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "demo-stop",
+            "--demo-run-id",
+            "demo_abc123",
+            "--purge",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(demo_stop.command).unwrap(),
+            CommandRequest::TemplateDemoStop {
+                demo_run_id,
+                purge: true,
+            } if demo_run_id == "demo_abc123"
+        ));
+
+        let demo_promote = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "template",
+            "demo-promote",
+            "--demo-run-id",
+            "demo_abc123",
+            "--dir",
+            "/tmp/formal",
+            "--name",
+            "Formal",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(demo_promote.command).unwrap(),
+            CommandRequest::TemplateDemoPromote {
+                demo_run_id,
+                dest_dir,
+                project_name,
+                overwrite: false,
+            } if demo_run_id == "demo_abc123"
+                && dest_dir == "/tmp/formal"
+                && project_name == "Formal"
+        ));
+
+        let mp_set = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-preset",
+            "set",
+            "--preset",
+            "china_mainland",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(mp_set.command).unwrap(),
+            CommandRequest::MirrorPresetSet { preset } if preset == "china_mainland"
+        ));
+
+        let mp_set_eu = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-preset",
+            "set",
+            "--preset",
+            "eu_west",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(mp_set_eu.command).unwrap(),
+            CommandRequest::MirrorPresetSet { preset } if preset == "eu_west"
+        ));
+
+        let settings_get = Cli::try_parse_from(["wpmmcc-dev", "settings", "projects-dir-get"]).unwrap();
+        assert!(matches!(
+            build_command_request(settings_get.command).unwrap(),
+            CommandRequest::SettingsProjectsDirGet
+        ));
+        let settings_set = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "settings",
+            "projects-dir-set",
+            "--dir",
+            "/tmp/wpmmcc-new-projects",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(settings_set.command).unwrap(),
+            CommandRequest::SettingsProjectsDirSet { dir } if dir == "/tmp/wpmmcc-new-projects"
+        ));
+        let git_id_get =
+            Cli::try_parse_from(["wpmmcc-dev", "projects", "git-identity-get"]).unwrap();
+        assert!(matches!(
+            build_command_request(git_id_get.command).unwrap(),
+            CommandRequest::ProjectGitIdentityGet
+        ));
+        let git_id_set = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "projects",
+            "git-identity-set",
+            "--name",
+            "T07 Human",
+            "--email",
+            "t07@wpmmcc.dev",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(git_id_set.command).unwrap(),
+            CommandRequest::ProjectGitIdentitySet {
+                user_name,
+                user_email,
+            } if user_name == "T07 Human" && user_email == "t07@wpmmcc.dev"
+        ));
+
+        let mr_route = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-route",
+            "--probe",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(mr_route.command).unwrap(),
+            CommandRequest::MirrorRouteStatus { probe: true }
+        ));
+
+        let reg_sync = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "registry",
+            "sync",
+            "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(reg_sync.command).unwrap(),
+            CommandRequest::RegistrySyncOfficial { api_base_url: None, force: true }
+        ));
+
+        let rt_ver = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "runtime",
+            "install",
+            "--tool",
+            "node",
+            "--version",
+            "20",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(rt_ver.command).unwrap(),
+            CommandRequest::RuntimeInstall { tool_id, version, .. } if tool_id == "node" && version.as_deref() == Some("20")
+        ));
+
+        let m_res = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-resolve",
+            "--kind",
+            "pypi",
+            "--query",
+            "fastapi",
+            "--version",
+            ">=0.110",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(m_res.command).unwrap(),
+            CommandRequest::MirrorResolve { kind, query, version, .. } if kind == "pypi" && query == "fastapi" && version.as_deref() == Some(">=0.110")
+        ));
+
+        let m_compat = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "mirror-compat",
+            "--check-remote",
+            "--tool",
+            "python",
+            "--version",
+            "3.11",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(m_compat.command).unwrap(),
+            CommandRequest::MirrorCompatCheck { check_remote: true, target_tool, target_version, .. }
+                if target_tool.as_deref() == Some("python") && target_version.as_deref() == Some("3.11")
+        ));
+
+        let r_probe = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--profile",
+            "daemon-prof",
+            "remote",
+            "probe",
+            "--plan-profile",
+            "stg",
+        ])
+        .unwrap();
+        assert_eq!(r_probe.profile.as_deref(), Some("daemon-prof"));
+        assert!(matches!(
+            build_command_request(r_probe.command).unwrap(),
+            CommandRequest::RemoteProbe { profile_name } if profile_name.as_deref() == Some("stg")
+        ));
+
+        let r_prop = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--profile",
+            "daemon-prof",
+            "remote",
+            "plan",
+            "propose",
+            "--summary",
+            "Bind web to stg-1",
+            "--plan-profile",
+            "stg",
+            "--service-id",
+            "web",
+            "--target-id",
+            "stg-1",
+        ])
+        .unwrap();
+        assert_eq!(r_prop.profile.as_deref(), Some("daemon-prof"));
+        assert!(matches!(
+            build_command_request(r_prop.command).unwrap(),
+            CommandRequest::RemotePlanPropose { plan_profile, .. } if plan_profile.profile_name == "stg" && plan_profile.bindings.len() == 1
+        ));
+
+        let r_deploy = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "--profile",
+            "daemon-prof",
+            "--ui-ticket",
+            "tkt_1.sig",
+            "remote",
+            "deploy",
+            "--plan-profile",
+            "prd",
+            "--version",
+            "1.2.3",
+        ])
+        .unwrap();
+        assert_eq!(r_deploy.profile.as_deref(), Some("daemon-prof"));
+        assert_eq!(r_deploy.ui_nonce.as_deref(), Some("tkt_1.sig"));
+        assert!(matches!(
+            build_command_request(r_deploy.command).unwrap(),
+            CommandRequest::RemoteDeploy { profile_name, version } if profile_name.as_deref() == Some("prd") && version.as_deref() == Some("1.2.3")
+        ));
+
+        let r_logs = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "remote",
+            "logs",
+            "--service-id",
+            "api",
+            "--tail",
+            "120",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(r_logs.command).unwrap(),
+            CommandRequest::RemoteLogs { service_id, tail: Some(120), .. } if service_id == "api"
+        ));
+    }
+
+    /// T04: `projects resources` and `associated list` both map to project.resources.list.
+    #[test]
+    fn t04_cli_parses_project_resources_and_associated_list() {
+        let via_projects = Cli::try_parse_from(["wpmmcc-dev", "projects", "resources"]).unwrap();
+        assert!(matches!(
+            build_command_request(via_projects.command).unwrap(),
+            CommandRequest::ProjectResourcesList
+        ));
+        let via_associated =
+            Cli::try_parse_from(["wpmmcc-dev", "associated", "list"]).unwrap();
+        assert!(matches!(
+            build_command_request(via_associated.command).unwrap(),
+            CommandRequest::ProjectResourcesList
+        ));
+        assert_eq!(
+            CommandRequest::ProjectResourcesList.command_id(),
+            "project.resources.list"
+        );
+        assert!(CommandRequest::ProjectResourcesList
+            .descriptor()
+            .mcp_tool_name
+            .is_none());
+    }
+
+    /// T14/T15: CLI-only env contrast + managed bind/unbind map to protocol command ids.
+    #[test]
+    fn t14_t15_cli_parses_env_contrast_and_managed_env_commands() {
+        let contrast = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "env",
+            "contrast",
+            "--left-id",
+            "env_a",
+            "--left-status",
+            "ready",
+            "--right-id",
+            "env_b",
+            "--right-status",
+            "blocked",
+            "--left-image",
+            "nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--task-label",
+            "first business UI",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(contrast.command).unwrap(),
+            CommandRequest::EnvContrastBuild {
+                left,
+                right,
+                task_label: Some(label),
+            } if left.env_id == "env_a"
+                && left.status == "ready"
+                && right.env_id == "env_b"
+                && right.status == "blocked"
+                && left.image_refs.len() == 1
+                && label == "first business UI"
+        ));
+
+        let bind = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "env",
+            "managed-bind",
+            "--env-project-id",
+            "env_standalone_1",
+            "--project-id",
+            "proj_a",
+            "--root",
+            "/tmp/wpmmcc-fixture/env_standalone_1",
+            "--compose",
+            "wpmmcc-env-standalone-1",
+            "--lease-ns",
+            "env_standalone_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(bind.command).unwrap(),
+            CommandRequest::EnvManagedBind {
+                env_project_id,
+                project_id,
+                worktree_id: None,
+                ..
+            } if env_project_id == "env_standalone_1" && project_id == "proj_a"
+        ));
+
+        let unbind = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "env",
+            "managed-unbind",
+            "--env-project-id",
+            "env_standalone_1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(unbind.command).unwrap(),
+            CommandRequest::EnvManagedUnbind {
+                env_project_id,
+                require_stopped: false,
+                retain_running: false,
+                delete_volumes: false,
+            } if env_project_id == "env_standalone_1"
+        ));
+
+        let retain = Cli::try_parse_from([
+            "wpmmcc-dev",
+            "env",
+            "managed-unbind",
+            "--env-project-id",
+            "env_standalone_1",
+            "--retain-running",
+        ])
+        .unwrap();
+        assert!(matches!(
+            build_command_request(retain.command).unwrap(),
+            CommandRequest::EnvManagedUnbind {
+                retain_running: true,
+                require_stopped: false,
+                delete_volumes: false,
+                ..
+            }
+        ));
+    }
+
+    /// T08: CLI JSON `error.code` for `template.demo.*` must be the same SCREAMING_SNAKE_CASE
+    /// string forms consumed by desktop/bridge (`ErrorCode` / `extractErrorCode`).
+    #[test]
+    fn t08_template_demo_cli_json_error_codes_match_protocol_bridge_forms() {
+        use wpmmcc_protocol::ALL_COMMAND_DESCRIPTORS;
+
+        let demo_ids: Vec<&str> = ALL_COMMAND_DESCRIPTORS
+            .iter()
+            .map(|d| d.command_id)
+            .filter(|id| id.starts_with("template.demo."))
+            .collect();
+        assert_eq!(
+            demo_ids,
+            vec![
+                "template.demo.run",
+                "template.demo.stop",
+                "template.demo.promote",
+            ]
+        );
+
+        // Permission prompt, conflict, timeout/busy, not-found — same classification across CLI JSON & UI.
+        let fixtures = [
+            (
+                ErrorCode::AuthHumanApprovalRequired,
+                "AUTH_HUMAN_APPROVAL_REQUIRED",
+            ),
+            (ErrorCode::VersionConflict, "VERSION_CONFLICT"),
+            (ErrorCode::LeaseConflict, "LEASE_CONFLICT"),
+            (ErrorCode::ResourceBusy, "RESOURCE_BUSY"),
+            (ErrorCode::InvalidParams, "INVALID_PARAMS"),
+            (
+                ErrorCode::GuardrailPathOutOfSandbox,
+                "GUARDRAIL_PATH_OUT_OF_SANDBOX",
+            ),
+            (ErrorCode::ProjectNotFound, "PROJECT_NOT_FOUND"),
+        ];
+
+        for command_id in demo_ids {
+            let desc = ALL_COMMAND_DESCRIPTORS
+                .iter()
+                .find(|d| d.command_id == command_id)
+                .expect("descriptor");
+            assert_eq!(desc.permission, wpmmcc_protocol::PermissionLevel::L3HumanOnly);
+            assert!(desc.mcp_tool_name.is_none());
+            assert!(desc
+                .supported_surfaces
+                .contains(&wpmmcc_protocol::CommandSurface::Cli));
+            assert!(desc
+                .supported_surfaces
+                .contains(&wpmmcc_protocol::CommandSurface::Ui));
+
+            for (code, expected) in fixtures {
+                let env = CommandEnvelope::<serde_json::Value>::failure(
+                    command_id,
+                    Some(format!("op_demo_{command_id}")),
+                    CommandError {
+                        code,
+                        message: format!("{command_id} fixture"),
+                        hint: "t08".into(),
+                        retryable: matches!(
+                            code,
+                            ErrorCode::ResourceBusy
+                                | ErrorCode::VersionConflict
+                                | ErrorCode::LeaseConflict
+                        ),
+                    },
+                    ResponseMeta::default(),
+                );
+                let raw = serde_json::to_string(&env).expect("cli json");
+                let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(parsed["ok"], false);
+                assert_eq!(parsed["command_id"], command_id);
+                assert_eq!(
+                    parsed["error"]["code"].as_str(),
+                    Some(expected),
+                    "{command_id} code wire form"
+                );
+                assert!(parsed["data"].is_null());
+                // Round-trip through protocol types (same as Owner → CLI --json path).
+                let round: CommandEnvelope<serde_json::Value> =
+                    serde_json::from_str(&raw).unwrap();
+                assert!(!round.ok);
+                assert_eq!(round.error.as_ref().unwrap().code, code);
+            }
+        }
+    }
+
+    /// T08: undelivered `--bundle-out` must flip success → structured failure (non-zero exit path).
+    #[test]
+    fn t08_validate_bundle_out_write_failure_does_not_claim_success() {
+        let tmp = std::env::temp_dir().join(format!(
+            "wpmmcc-t08-bundle-out-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let ok_env = CommandEnvelope::success(
+            "template.validate",
+            Some("proj_t08".into()),
+            serde_json::json!({
+                "bundle": {"schema_version": "1.0", "passed": true},
+                "level": "static"
+            }),
+            vec![],
+            ResponseMeta {
+                duration_ms: 12,
+                truncated: false,
+                untrusted_log_excerpt: None,
+                full_log_path: None,
+            },
+        );
+
+        let good_path = tmp.join("evidence.json");
+        let delivered = finalize_validate_bundle_out(
+            ok_env.clone(),
+            Some(good_path.to_string_lossy().as_ref()),
+        );
+        assert!(delivered.ok, "writable path must keep success");
+        assert!(good_path.is_file());
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&good_path).unwrap()).unwrap();
+        assert_eq!(written["passed"], true);
+
+        // Directory-as-file → write fails; must not claim delivery success.
+        let blocked = finalize_validate_bundle_out(
+            ok_env,
+            Some(tmp.to_string_lossy().as_ref()),
+        );
+        assert!(!blocked.ok, "write failure must clear ok");
+        assert!(blocked.data.is_none(), "must not surface undelivered payload as data");
+        let err = blocked.error.as_ref().expect("structured error");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        let raw = serde_json::to_string(&blocked).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "INTERNAL_ERROR");
+        assert_eq!(parsed["command_id"], "template.validate");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

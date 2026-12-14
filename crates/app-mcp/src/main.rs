@@ -44,6 +44,9 @@ pub struct BriefParams {
     pub include_standards: bool,
     #[serde(default = "default_true")]
     pub include_open_issues: bool,
+    /// T10: include associated-resources narrow projection (template/container/server).
+    #[serde(default = "default_true")]
+    pub include_associated_resources: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -116,6 +119,12 @@ pub struct ManageIssuesParams {
     pub expected_behavior: Option<String>,
     #[serde(default)]
     pub repro_steps: Option<String>,
+    #[serde(default)]
+    pub source_card_id: Option<String>,
+    #[serde(default)]
+    pub source_step: Option<u32>,
+    #[serde(default)]
+    pub fix_baseline_commit: Option<String>,
     pub fix_summary_plain: Option<String>,
     pub knowledge_note: Option<String>,
 }
@@ -126,6 +135,8 @@ pub struct SyncAssetsParams {
     pub id: String,
     pub title: String,
     pub content: String,
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -396,11 +407,12 @@ impl WpmmccMcpServer {
 
 #[tool_router(router = tool_router)]
 impl WpmmccMcpServer {
-    #[tool(description = "1. Session start: retrieve project charter, environment status, standards summary, secret key names (never values), and open work counts.")]
+    #[tool(description = "1. Session start: retrieve project charter, environment status, standards summary, secret key names (never values), open work counts, and associated_resources (template/container/server narrow projection).")]
     async fn get_project_brief(&self, Parameters(p): Parameters<BriefParams>) -> String {
         self.dispatch_json(CommandRequest::BriefGet {
             include_standards: p.include_standards,
             include_open_issues: p.include_open_issues,
+            include_associated_resources: p.include_associated_resources,
         })
         .await
     }
@@ -529,6 +541,9 @@ impl WpmmccMcpServer {
                     page_url: p.page_url,
                     expected_behavior: p.expected_behavior,
                     repro_steps: p.repro_steps,
+                    source_card_id: p.source_card_id,
+                    source_step: p.source_step,
+                    fix_baseline_commit: p.fix_baseline_commit,
                 })
                 .await
             }
@@ -566,6 +581,7 @@ impl WpmmccMcpServer {
             id: p.id,
             title: p.title,
             content: p.content,
+            expected_sha256: p.expected_sha256,
         })
         .await
     }
@@ -589,7 +605,7 @@ impl WpmmccMcpServer {
         }
     }
 
-    #[tool(description = "10. Prepare offline delivery package manifests and configurations (`release.export` remains L3 human-only; remote server deployment is retired).")]
+    #[tool(description = "10. Prepare offline delivery package manifests and configurations (`release.export` remains L3 human-only; check `remote_deploy_summary` in `get_project_brief` for secret-brokered remote deployment via `wpmmcc-dev remote`).")]
     async fn prepare_release_artifacts(&self, Parameters(p): Parameters<PrepareReleaseParams>) -> String {
         self.dispatch_json(CommandRequest::ReleasePrepare {
             version: p.version,
@@ -627,9 +643,11 @@ impl ServerHandler for WpmmccMcpServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(format!(
                 "wpmmcc-dev MCP Server (contract v{MCP_CONTRACT_VERSION}): call get_project_brief first. \
+                 Read associated_resources in get_project_brief for template/container/server narrow projections (IDs only; never invent). \
                  Inspect preview_telemetry in get_project_brief or env_control(status) for browser console/error/fetch telemetry; \
                  use your external browser MCP (Playwright / Chrome DevTools) for interactive DOM verification (wpmmcc-dev has no built-in CDP). \
                  If a long-running tool returns pending=true with operation_id, call manage_operation(action=\"wait\"|\"get\"|\"cancel\", operation_id=...). \
+                 Check remote_deploy_summary in get_project_brief: use `wpmmcc-dev remote probe|logs|plan propose|deploy` CLI via UI-brokered Vault credentials/tickets (zero plaintext secrets). \
                  High-risk L3 actions remain human-only."
             ))
     }
@@ -807,6 +825,9 @@ mod tests {
                 repro_steps: Some("Run cargo build".into()),
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let created: serde_json::Value = serde_json::from_str(&created_raw).unwrap();
@@ -830,6 +851,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let claim1: serde_json::Value = serde_json::from_str(&claim1_raw).unwrap();
@@ -858,6 +882,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let claim2: serde_json::Value = serde_json::from_str(&claim2_raw).unwrap();
@@ -913,6 +940,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let created: serde_json::Value = serde_json::from_str(&created_raw).unwrap();
@@ -934,6 +964,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let claim_a: serde_json::Value = serde_json::from_str(&claim_a_raw).unwrap();
@@ -957,6 +990,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: Some("Unauthorized fix".into()),
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let hijack_resolve: serde_json::Value = serde_json::from_str(&hijack_resolve_raw).unwrap();
@@ -979,6 +1015,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: Some("Fixed by owner session".into()),
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let ok_resolve: serde_json::Value = serde_json::from_str(&ok_resolve_raw).unwrap();
@@ -1143,6 +1182,9 @@ mod tests {
                 repro_steps: None,
                 fix_summary_plain: None,
                 knowledge_note: None,
+                source_card_id: None,
+                source_step: None,
+                fix_baseline_commit: None,
             }))
             .await;
         let vcs_raw = srv
@@ -1181,17 +1223,10 @@ mod tests {
         let server = WpmmccMcpServer::new(CommandBus::new(profile), std::env::temp_dir());
 
         let forbidden_phrases = [
-            "panel deployment",
             "deployment trigger",
             "deploy trigger",
             "release.trigger",
             "release trigger",
-            "1panel",
-            "komodo",
-            "coolify",
-            "dokploy",
-            "russh",
-            "remote deploy",
         ];
 
         let instructions = server
@@ -1205,6 +1240,8 @@ mod tests {
                 "MCP server instructions contain retired phrase `{phrase}`: {instructions}"
             );
         }
+        assert!(instructions.contains("remote_deploy_summary"));
+        assert!(instructions.contains("wpmmcc-dev remote"));
 
         let tools = server.tool_router.list_all();
         assert_eq!(tools.len(), 11);
@@ -1222,8 +1259,8 @@ mod tests {
                 saw_prepare_release = true;
                 assert!(desc.contains("release.export"));
                 assert!(desc.contains("l3 human-only"));
-                assert!(desc.contains("retired"));
-                assert!(!desc.contains("panel"));
+                assert!(desc.contains("remote_deploy_summary"));
+                assert!(desc.contains("wpmmcc-dev remote"));
                 assert!(!desc.contains("trigger"));
             }
         }
@@ -1277,6 +1314,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: true,
                 include_open_issues: true,
+                include_associated_resources: true,
             }))
             .await;
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -1329,6 +1367,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: true,
                 include_open_issues: true,
+                include_associated_resources: true,
             }))
             .await;
         let brief1: serde_json::Value = serde_json::from_str(&brief1_raw).unwrap();
@@ -1343,6 +1382,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: true,
                 include_open_issues: true,
+                include_associated_resources: true,
             }))
             .await;
         let brief2: serde_json::Value = serde_json::from_str(&brief2_raw).unwrap();
@@ -1414,6 +1454,7 @@ mod tests {
             .get_project_brief(Parameters(BriefParams {
                 include_standards: true,
                 include_open_issues: true,
+                include_associated_resources: true,
             }))
             .await;
         let locked_val: serde_json::Value = serde_json::from_str(&locked_raw).unwrap();
@@ -1572,6 +1613,104 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// T10 · wrong-window / cross-project scope: MCP session bound to project A must not
+    /// dispatch against project B's directory (AUTH_SCOPE_VIOLATION). Complements the
+    /// manage_operation operation-id jail above; does not add MCP tools.
+    #[tokio::test]
+    async fn t10_mcp_wrong_window_rejects_cross_project_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "wpmmcc-mcp-t10-window-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let home = root.join("home");
+        let proj_a = root.join("proj-a");
+        let proj_b = root.join("proj-b");
+        fs::create_dir_all(&home).unwrap();
+        let profile = ProfileConfig::resolve_with_home(&home, Some("mcp-t10-window"));
+        let bus = CommandBus::new(profile);
+
+        let mut pids = Vec::new();
+        for (dir, name) in [(&proj_a, "T10WinA"), (&proj_b, "T10WinB")] {
+            let init = bus
+                .dispatch(
+                    &CallerContext::HumanUi,
+                    None,
+                    CommandRequest::ProjectInit {
+                        dir: dir.to_string_lossy().to_string(),
+                        name: name.into(),
+                        profile: wpmmcc_protocol::ProjectProfile::Script,
+                        overwrite: false,
+                    },
+                )
+                .await;
+            assert!(init.ok, "init {name} failed: {:?}", init.error);
+            pids.push(init.project_id.expect("project_id"));
+        }
+        let pid_a = &pids[0];
+
+        // Same-window brief via MCP server bound to A succeeds.
+        let srv_a = WpmmccMcpServer::new(bus.clone(), proj_a.clone());
+        assert_eq!(srv_a.session_project_id().as_deref(), Some(pid_a.as_str()));
+        let brief_raw = srv_a
+            .get_project_brief(Parameters(BriefParams {
+                include_standards: false,
+                include_open_issues: false,
+                include_associated_resources: true,
+            }))
+            .await;
+        let brief: serde_json::Value = serde_json::from_str(&brief_raw).unwrap();
+        assert_eq!(brief["ok"], true, "same-window brief failed: {brief}");
+        assert_eq!(brief["project_id"], *pid_a);
+
+        // Wrong window: session locked to A, cwd/project_dir is B → AUTH_SCOPE_VIOLATION.
+        let mcp_a = CallerContext::AgentMcp {
+            session_project_id: Some(pid_a.clone()),
+            session_id: "t10-wrong-window".into(),
+        };
+        let cross = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj_b),
+                CommandRequest::BriefGet {
+                    include_standards: false,
+                    include_open_issues: false,
+                    include_associated_resources: true,
+                },
+            )
+            .await;
+        assert!(!cross.ok, "wrong-window brief must fail: {cross:?}");
+        let err = cross.error.expect("CommandError");
+        assert_eq!(err.code, ErrorCode::AuthScopeViolation);
+        assert!(
+            err.message.contains("跨项目") || err.message.contains("不一致"),
+            "unexpected message: {}",
+            err.message
+        );
+
+        // Board write against B under A's session must also fail closed.
+        let board_cross = bus
+            .dispatch(
+                &mcp_a,
+                Some(&proj_b),
+                CommandRequest::BoardUpsert {
+                    card_id: Some("TASK-EVIL".into()),
+                    title: "should not land in B".into(),
+                    column: BoardColumn::Todo,
+                    note: None,
+                    expected_revision: None,
+                    claimed_by: None,
+                },
+            )
+            .await;
+        assert!(!board_cross.ok);
+        assert_eq!(
+            board_cross.error.expect("err").code,
+            ErrorCode::AuthScopeViolation
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn wave2_mcp_b3_untrusted_project_blocks_env_control_and_allows_after_trust() {
         let root = std::env::temp_dir().join(format!(
@@ -1607,6 +1746,7 @@ mod tests {
                 CommandRequest::ProjectSetExecTrusted {
                     project_id: pid.clone(),
                     trusted: false,
+                    release_quarantine: false,
                 },
             )
             .await;
@@ -1632,6 +1772,7 @@ mod tests {
                 CommandRequest::ProjectSetExecTrusted {
                     project_id: pid,
                     trusted: true,
+                    release_quarantine: false,
                 },
             )
             .await;

@@ -3,7 +3,17 @@
 //! and smart head-error log compression.
 
 pub mod app_hw;
+mod compose_cleanup;
+mod compose_isolation;
+mod compose_residency;
+pub use compose_isolation::validate_docker_config;
+mod ollama;
 pub mod process_mgr;
+pub use compose_cleanup::{
+    ComposeCleanup, list_docker_images, list_docker_images_with_env, prune_dangling_docker_images,
+    prune_dangling_docker_images_with_env,
+};
+pub use ollama::OllamaProvider;
 pub use toml;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +57,8 @@ pub enum EnvError {
     Unavailable(String),
     #[error("Operation cancelled: {0}")]
     Cancelled(String),
+    #[error("Resource busy: {0}")]
+    ResourceBusy(String),
 }
 
 impl From<wpmmcc_recipe_parser::RecipeError> for EnvError {
@@ -264,10 +276,39 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
                 "***REDACTED***",
             ),
             (Regex::new(r"ghp_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
+            (
+                Regex::new(r"github_pat_[A-Za-z0-9_]{20,}").unwrap(),
+                "***REDACTED***",
+            ),
+            (Regex::new(r"gho_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
+            (Regex::new(r"ghu_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
+            (Regex::new(r"ghs_[A-Za-z0-9]{12,}").unwrap(), "***REDACTED***"),
+            (Regex::new(r"glpat-[A-Za-z0-9\-_]{12,}").unwrap(), "***REDACTED***"),
+            (Regex::new(r"npm_[A-Za-z0-9]{20,}").unwrap(), "***REDACTED***"),
+            (
+                Regex::new(r"xox[baprs]-[A-Za-z0-9-]{10,}").unwrap(),
+                "***REDACTED***",
+            ),
+            (Regex::new(r"ptr_[A-Za-z0-9_-]{8,}").unwrap(), "***REDACTED***"),
             (Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(), "***REDACTED***"),
+            (
+                Regex::new(
+                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                )
+                .unwrap(),
+                "***REDACTED_PRIVATE_KEY***",
+            ),
             (
                 Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._\-]{8,}").unwrap(),
                 "Bearer ***REDACTED***",
+            ),
+            // Remote panel auth headers (`1Panel-Token`, `X-API-Key`, etc.)
+            (
+                Regex::new(
+                    r#"(?im)(^|[\s,{])(1Panel-Token|X-API-Key|X-Api-Secret)[ \t]*:[ \t]*([^\r\n"'}\]]+)"#,
+                )
+                .unwrap(),
+                "${1}${2}: ***REDACTED***",
             ),
             // DB / broker URIs (keep user visible, scrub password)
             (
@@ -288,7 +329,7 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
             // Sensitive URL query / fragment parameters
             (
                 Regex::new(
-                    r#"(?i)([?&#])(token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|code|sig|signature)=([^&\s#"'`<>\\]+)"#,
+                    r#"(?i)([?&#])(token|access_token|refresh_token|id_token|api_key|apikey|secret|password|passwd|code|sig|signature|x-amz-(?:credential|signature|security-token))=([^&\s#"'`<>\\]+)"#,
                 )
                 .unwrap(),
                 "${1}${2}=***REDACTED***",
@@ -304,7 +345,7 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
             // Environment / key=value secret assignments (skip `?`/`&`/`#` URL query prefixes already handled above)
             (
                 Regex::new(
-                    r#"(?i)(^|[^A-Za-z0-9_?&#])([A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|SECRET|API_KEY|TOKEN|PRIVATE_KEY)[A-Z0-9_]*|DATABASE_URL|REDIS_URL)[ \t]*=[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"]+)"#,
+                    r#"(?i)(^|[^A-Za-z0-9_?&#-])([A-Z0-9_-]*(?:PASSWORD|PASSWD|PASS|PASSPHRASE|SECRET|API_KEY|TOKEN|PRIVATE_KEY|PRIVKEY)[A-Z0-9_-]*|DATABASE_URL|REDIS_URL)[ \t]*=[ \t]*(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"]+)"#,
                 )
                 .unwrap(),
                 "${1}${2}=***REDACTED***",
@@ -312,7 +353,7 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
             // JSON string fields
             (
                 Regex::new(
-                    r#"(?i)"(password|passwd|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key|cookie|set-cookie|set_cookie|authorization)"\s*:\s*"[^"]+""#,
+                    r#"(?i)"(password|passwd|passphrase|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key|ssh_privkey|ssh_passphrase|ssh_password|panel_api_token|cookie|set-cookie|set_cookie|authorization)"\s*:\s*"[^"]+""#,
                 )
                 .unwrap(),
                 "\"$1\":\"***REDACTED***\"",
@@ -320,7 +361,7 @@ fn redact_secrets_with_depth(input: &str, depth: usize) -> String {
             // Fallback for bare/truncated JSON-escaped fields without outer enclosing quotes
             (
                 Regex::new(
-                    r#"(?i)\\"(password|passwd|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key|cookie|set-cookie|set_cookie|authorization)\\"\s*:\s*\\"[^"\\]+\\""#,
+                    r#"(?i)\\"(password|passwd|passphrase|secret|api_key|apikey|api_secret|access_token|refresh_token|auth_token|id_token|session_token|webhook_token|bearer_token|csrf_token|token|jwt|client_secret|client_key|private_key|ssh_privkey|ssh_passphrase|ssh_password|panel_api_token|cookie|set-cookie|set_cookie|authorization)\\"\s*:\s*\\"[^"\\]+\\""#,
                 )
                 .unwrap(),
                 "\\\"$1\\\":\\\"***REDACTED***\\\"",
@@ -785,20 +826,6 @@ pub struct CaddyProvider {
     pub pm: Arc<ProcessManager>,
 }
 
-pub struct OllamaProvider {
-    pub base_url: String,
-    pub pm: Arc<ProcessManager>,
-}
-
-impl Default for OllamaProvider {
-    fn default() -> Self {
-        Self {
-            base_url: "http://127.0.0.1:11434".to_string(),
-            pm: Arc::new(ProcessManager::new()),
-        }
-    }
-}
-
 /// Resolve the effective listening port for `spec`:
 /// Priority 1: dynamically leased conflict-free port from `ctx.allocated_ports`.
 /// Priority 2: static fallback `spec.port` declared in `workspace.toml`.
@@ -1012,22 +1039,18 @@ impl EnvironmentProvider for PodmanComposeProvider {
         "podman-compose"
     }
     async fn detect(&self, ctx: &EnvContext) -> ProviderStatus {
-        let podman = detect_binary("podman", ctx);
-        if podman.available {
-            return podman;
-        }
         let docker = detect_binary("docker", ctx);
         if docker.available {
             return ProviderStatus {
                 provider_id: "podman-compose".to_string(),
                 available: true,
-                detail: format!("Reusing host Docker ({})", docker.detail),
+                detail: format!("Docker Engine CLI ({})", docker.detail),
             };
         }
         ProviderStatus {
             provider_id: "podman-compose".to_string(),
             available: false,
-            detail: "Neither podman nor docker found in PATH".to_string(),
+            detail: "Docker CLI not found in managed bin_dir or PATH".to_string(),
         }
     }
     async fn up(&self, ctx: &EnvContext, spec: &ServiceSpec) -> Result<String, EnvError> {
@@ -1141,137 +1164,6 @@ impl EnvironmentProvider for CaddyProvider {
     }
 }
 
-#[async_trait]
-impl EnvironmentProvider for OllamaProvider {
-    fn id(&self) -> &'static str {
-        "ollama"
-    }
-    async fn detect(&self, ctx: &EnvContext) -> ProviderStatus {
-        detect_binary("ollama", ctx)
-    }
-    async fn up(&self, ctx: &EnvContext, spec: &ServiceSpec) -> Result<String, EnvError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .no_proxy()
-            .build()
-            .map_err(|e| EnvError::Exec(e.to_string()))?;
-        let base = self.base_url.trim_end_matches('/');
-        let tags_url = format!("{base}/api/tags");
-
-        let mut tags_resp = client.get(&tags_url).send().await;
-        if tags_resp.is_err() && detect_binary("ollama", ctx).available {
-            let cmd = spec
-                .start_cmd
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("ollama serve");
-            let eff_port = effective_service_port(ctx, spec);
-            let _ = self.pm.spawn_service(ctx, spec, cmd, eff_port).await?;
-            for _ in 0..8 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                tags_resp = client.get(&tags_url).send().await;
-                if tags_resp.is_ok() {
-                    break;
-                }
-            }
-        }
-
-        let resp = tags_resp.map_err(|e| {
-            EnvError::Exec(format!(
-                "无法连接 Ollama 服务 ({base})，请确认已安装或启动 ollama serve: {e}"
-            ))
-        })?;
-        if !resp.status().is_success() {
-            return Err(EnvError::Exec(format!(
-                "Ollama /api/tags 返回异常状态 HTTP {}",
-                resp.status().as_u16()
-            )));
-        }
-
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| EnvError::Exec(format!("解析 Ollama 模型列表失败: {e}")))?;
-        let existing: Vec<String> = body
-            .get("models")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| m.get("name").and_then(|n| n.as_str()).map(ToString::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut pulled = Vec::new();
-        for model in &spec.models {
-            let m = model.trim();
-            if m.is_empty() {
-                continue;
-            }
-            let present = existing
-                .iter()
-                .any(|e| e == m || (!m.contains(':') && e == &format!("{m}:latest")));
-            if !present {
-                let pull_url = format!("{base}/api/pull");
-                let pull_res = client
-                    .post(&pull_url)
-                    .json(&serde_json::json!({ "name": m, "stream": false }))
-                    .send()
-                    .await
-                    .map_err(|e| EnvError::Exec(format!("拉取 Ollama 模型 `{m}` 失败: {e}")))?;
-                if !pull_res.status().is_success() {
-                    return Err(EnvError::Exec(format!(
-                        "Ollama 拉取模型 `{m}` 返回 HTTP {}",
-                        pull_res.status().as_u16()
-                    )));
-                }
-                pulled.push(m.to_string());
-            }
-        }
-
-        if pulled.is_empty() {
-            Ok(format!(
-                "Ollama provider `{}` 就绪 ({base}, 已就绪模型 {} 个)",
-                spec.id,
-                existing.len()
-            ))
-        } else {
-            Ok(format!(
-                "Ollama provider `{}` 就绪 ({base})，已自动拉取模型: {}",
-                spec.id,
-                pulled.join(", ")
-            ))
-        }
-    }
-    async fn down(&self, ctx: &EnvContext, spec: &ServiceSpec) -> Result<String, EnvError> {
-        let stopped = self.pm.stop_service(&ctx.project_root, &spec.id).await?;
-        if stopped {
-            Ok(format!("Ollama 托管进程 `{}` 已停止", spec.id))
-        } else {
-            Ok(format!("Ollama 外部服务 `{}` 已分离", spec.id))
-        }
-    }
-    async fn exec(
-        &self,
-        ctx: &EnvContext,
-        spec: &ServiceSpec,
-        command: &str,
-    ) -> Result<ExecResult, EnvError> {
-        run_shell_in_service(ctx, spec, command).await
-    }
-    async fn health(&self, ctx: &EnvContext, spec: &ServiceSpec) -> ServiceHealth {
-        let tags_url = format!("{}/api/tags", self.base_url.trim_end_matches('/'));
-        let (ok, detail) = probe_http_health(&tags_url, 1500).await;
-        ServiceHealth {
-            service_id: spec.id.clone(),
-            provider: self.id().to_string(),
-            healthy: ok,
-            detail,
-            port: effective_service_port(ctx, spec),
-        }
-    }
-}
-
 /// Orchestrator routing `workspace.toml` service entries to concrete providers.
 pub struct EnvOrchestrator {
     providers: Vec<Box<dyn EnvironmentProvider>>,
@@ -1288,7 +1180,6 @@ impl Default for EnvOrchestrator {
                 Box::new(PodmanComposeProvider),
                 Box::new(CaddyProvider { pm: pm.clone() }),
                 Box::new(OllamaProvider {
-                    base_url: "http://127.0.0.1:11434".to_string(),
                     pm: pm.clone(),
                 }),
                 Box::new(app_hw::FlutterProvider { pm: pm.clone() }),
@@ -1480,6 +1371,24 @@ impl EnvOrchestrator {
             }
             let svc_ctx = service_scoped_context(ctx, svc);
             let _provider = self.try_resolve(&svc.provider)?;
+            if is_compose_provider(&svc.provider)
+                && svc
+                    .prepare_cmd
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                && svc
+                    .compose_file
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                let pull_item =
+                    prepare_compose_service_images(&svc_ctx, svc, Some(recipe), cancel_rx.clone())
+                        .await?;
+                results.push(pull_item);
+                continue;
+            }
             let inferred_cmd = infer_prepare_command(&svc_ctx, svc)?;
             let Some(cmd) = inferred_cmd else {
                 results.push(serde_json::json!({
@@ -1581,25 +1490,21 @@ impl EnvOrchestrator {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            && let Some((_engine_name, bin_path)) = resolve_compose_engine(ctx)
+            && let Some(backend) = resolve_compose_backend(ctx)
             && let Ok(workdir) = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)
             && let Ok(compose_path) = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)
         {
             let target_svc =
                 resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, Some(recipe));
             let port = effective_service_port(ctx, spec);
-            let mut cmd = std::process::Command::new(&bin_path);
             let project_slug = format!("wpmmcc-{}", ctx.project_id);
-            cmd.arg("compose")
-                .arg("-f")
-                .arg(&compose_path)
-                .arg("-p")
-                .arg(&project_slug)
-                .args(["logs", "--no-color", "--tail", "80"]);
+            let compose_files = resolve_effective_compose_files(ctx, &compose_path, target_svc.as_deref());
+            let compose_refs: Vec<&Path> = compose_files.iter().map(PathBuf::as_path).collect();
+            let mut cmd = backend.std_compose_for_files(&compose_refs, &project_slug, &workdir);
+            cmd.args(["logs", "--no-color", "--tail", "80"]);
             if let Some(ref svc_name) = target_svc {
                 cmd.arg(svc_name);
             }
-            cmd.current_dir(&workdir);
             apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, Some("__wpmmcc_logs__"));
             let log_dest = ctx
                 .project_root
@@ -1618,6 +1523,11 @@ impl EnvOrchestrator {
             };
         }
         read_service_logs(&ctx.project_root, sid)
+    }
+
+    /// Check whether shutting down this orchestrator would stop a native service.
+    pub async fn has_live_native_services(&self) -> bool {
+        self.pm.has_live_children().await
     }
 
     /// Stop all background processes held by this orchestrator instance.
@@ -1724,6 +1634,31 @@ fn infer_prepare_command(ctx: &EnvContext, spec: &ServiceSpec) -> Result<Option<
     Ok(cmd)
 }
 
+const REQUIRED_NO_PROXY_ENTRIES: &[&str] = &[
+    "127.0.0.1",
+    "localhost",
+    "*.localhost",
+    "host.docker.internal",
+];
+
+fn merge_loopback_no_proxy(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    if let Some(raw) = existing {
+        for part in raw.split(',') {
+            let t = part.trim();
+            if !t.is_empty() && !entries.iter().any(|e| e == t) {
+                entries.push(t.to_string());
+            }
+        }
+    }
+    for req in REQUIRED_NO_PROXY_ENTRIES {
+        if !entries.iter().any(|e| e.eq_ignore_ascii_case(req)) {
+            entries.push((*req).to_string());
+        }
+    }
+    entries.join(",")
+}
+
 fn compose_subcommand_supported(bin: &Path) -> bool {
     std::process::Command::new(bin)
         .args(["compose", "version"])
@@ -1734,72 +1669,137 @@ fn compose_subcommand_supported(bin: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn resolve_compose_engine(ctx: &EnvContext) -> Option<(&'static str, PathBuf)> {
-    let podman = detect_binary("podman", ctx);
-    let docker = detect_binary("docker", ctx);
-    if podman.available {
-        let p = PathBuf::from(&podman.detail);
-        if compose_subcommand_supported(&p) || !docker.available {
-            return Some(("podman", p));
+#[derive(Clone, Debug)]
+struct ComposeBackend {
+    docker_bin: PathBuf,
+    compose_bin: Option<PathBuf>,
+}
+
+impl ComposeBackend {
+    fn engine_name(&self) -> &'static str {
+        "docker"
+    }
+
+    fn daemon_bin(&self) -> &Path {
+        &self.docker_bin
+    }
+
+    fn tokio_compose_for_files(
+        &self,
+        compose_paths: &[&Path],
+        project_slug: &str,
+        workdir: &Path,
+    ) -> tokio::process::Command {
+        let mut cmd = match &self.compose_bin {
+            Some(cbin) => tokio::process::Command::new(cbin),
+            None => {
+                let mut c = tokio::process::Command::new(&self.docker_bin);
+                c.arg("compose");
+                c
+            }
+        };
+        for p in compose_paths {
+            cmd.arg("-f").arg(p);
         }
+        cmd.arg("-p")
+            .arg(project_slug)
+            .current_dir(workdir);
+        cmd
     }
-    if docker.available {
-        return Some(("docker", PathBuf::from(docker.detail)));
+
+    fn tokio_compose_for_stdin(
+        &self,
+        project_dir: &Path,
+        project_slug: &str,
+        workdir: &Path,
+    ) -> tokio::process::Command {
+        let mut cmd = match &self.compose_bin {
+            Some(cbin) => tokio::process::Command::new(cbin),
+            None => {
+                let mut c = tokio::process::Command::new(&self.docker_bin);
+                c.arg("compose");
+                c
+            }
+        };
+        cmd.arg("--project-directory")
+            .arg(project_dir)
+            .args(["-f", "-", "-p", project_slug])
+            .current_dir(workdir);
+        cmd
     }
-    None
+
+    fn std_compose_for_files(
+        &self,
+        compose_paths: &[&Path],
+        project_slug: &str,
+        workdir: &Path,
+    ) -> std::process::Command {
+        let mut cmd = match &self.compose_bin {
+            Some(cbin) => std::process::Command::new(cbin),
+            None => {
+                let mut c = std::process::Command::new(&self.docker_bin);
+                c.arg("compose");
+                c
+            }
+        };
+        for p in compose_paths {
+            cmd.arg("-f").arg(p);
+        }
+        cmd.arg("-p")
+            .arg(project_slug)
+            .current_dir(workdir);
+        cmd
+    }
+}
+
+/// Deterministically resolve the unified Docker Engine + Compose v2 backend.
+/// Never allows a dormant `podman` binary in `PATH` to hijack Docker.
+fn resolve_compose_backend(ctx: &EnvContext) -> Option<ComposeBackend> {
+    let docker = detect_binary("docker", ctx);
+    if !docker.available {
+        return None;
+    }
+    let docker_bin = PathBuf::from(docker.detail);
+    // Avoid extra `docker compose version` spawn unless standalone `docker-compose` exists as a candidate fallback.
+    let standalone = detect_binary("docker-compose", ctx);
+    let compose_bin = if standalone.available && !compose_subcommand_supported(&docker_bin) {
+        Some(PathBuf::from(standalone.detail))
+    } else {
+        None
+    };
+    Some(ComposeBackend {
+        docker_bin,
+        compose_bin,
+    })
 }
 
 fn parse_compose_ps_json(raw: &str) -> Result<Vec<serde_json::Value>, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "null" {
         return Ok(Vec::new());
     }
     let mut entries = Vec::new();
-    let mut parse_err: Option<String> = None;
     for item in serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>() {
         match item {
-            Ok(serde_json::Value::Array(arr)) => entries.extend(arr),
-            Ok(val @ serde_json::Value::Object(_)) => entries.push(val),
-            Ok(_) => {}
-            Err(e) => {
-                parse_err = Some(format!("解析 compose ps JSON 失败: {e}"));
-                break;
+            Ok(serde_json::Value::Array(arr)) if arr.iter().all(|v| v.is_object()) => {
+                entries.extend(arr);
             }
+            Ok(val) if val.is_object() => entries.push(val),
+            _ => return Err("无法完整解析 compose ps JSON".into()),
         }
     }
-    if parse_err.is_none() {
-        return Ok(entries);
-    }
+    Ok(entries)
+}
 
-    // Fallback: scan line-by-line for JSON objects/arrays in case non-JSON lines appeared.
-    let mut fallback_entries = Vec::new();
-    for line in trimmed.lines() {
-        let l = line.trim();
-        if !l.starts_with('{') && !l.starts_with('[') {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(l) {
-            match val {
-                serde_json::Value::Array(arr) => fallback_entries.extend(arr),
-                obj @ serde_json::Value::Object(_) => fallback_entries.push(obj),
-                _ => {}
-            }
-        }
-    }
-    if !fallback_entries.is_empty() {
-        Ok(fallback_entries)
-    } else {
-        Err(parse_err.unwrap_or_else(|| "无法解析 compose ps 输出".to_string()))
-    }
+fn json_value_ci<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    val.as_object()
+        .and_then(|map| map.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+        .map(|(_, value)| value)
 }
 
 fn json_field_ci<'a>(val: &'a serde_json::Value, key: &str) -> &'a str {
-    val.as_object()
-        .and_then(|map| {
-            map.iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .and_then(|(_, v)| v.as_str())
-        })
+    json_value_ci(val, key)
+        .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .trim()
 }
@@ -1963,6 +1963,17 @@ fn looks_like_container_unavailable(stderr: &str, stdout: &str) -> bool {
         || combined.contains("podman machine")
         || combined.contains("connection refused")
         || combined.contains("service not found")
+        || combined.contains("docker daemon")
+        || combined.contains("daemon is not running")
+        || combined.contains("engine unavailable")
+        || combined.contains("permission denied while trying to connect")
+        || combined.contains("blocked")
+        || combined.contains("状态未知")
+}
+
+/// Public classifier for Engine/daemon blocked messages (status + error mapping).
+pub fn is_engine_unavailable_message(message: &str) -> bool {
+    looks_like_container_unavailable(message, "")
 }
 
 trait ComposeCmdEnv {
@@ -2007,39 +2018,57 @@ fn apply_compose_env<C: ComposeCmdEnv>(
         .get("WPMMCC_SERVICE_ID")
         .map(String::as_str)
         == Some(spec.id.as_str());
-    for (k, v) in project_process_env(&ctx.scoped_env) {
-        cmd.set_env(&k, &v);
-    }
-    cmd.set_env("WPMMCC_SERVICE_ID", &spec.id);
+    let mut projected = project_process_env(&ctx.scoped_env);
+    projected.insert("WPMMCC_SERVICE_ID".into(), spec.id.clone());
     if port.is_none() {
         for key in ["PORT", "WPMMCC_PORT", "APP_PORT"] {
             if !should_preserve_scoped_key(ctx, already_scoped, key) {
                 cmd.remove_env(key);
+                projected.remove(key);
             }
         }
     }
     if let Some(p) = port {
         let port_str = p.to_string();
         if !should_preserve_scoped_key(ctx, already_scoped, "PORT") {
-            cmd.set_env("PORT", &port_str);
+            projected.insert("PORT".into(), port_str.clone());
         }
         if !should_preserve_scoped_key(ctx, already_scoped, "APP_PORT") {
-            cmd.set_env("APP_PORT", &port_str);
+            projected.insert("APP_PORT".into(), port_str);
         }
     }
     for (k, v) in service_port_env_vars(ctx, spec, port) {
         if !should_preserve_scoped_key(ctx, already_scoped, &k) {
-            cmd.set_env(&k, &v);
+            projected.insert(k, v);
         }
     }
-    if let Some(placeholder) = missing_var_placeholder
+    let merged_no_proxy = merge_loopback_no_proxy(
+        projected
+            .get("NO_PROXY")
+            .or_else(|| projected.get("no_proxy"))
+            .map(String::as_str),
+    );
+    projected.insert("NO_PROXY".into(), merged_no_proxy.clone());
+    projected.insert("no_proxy".into(), merged_no_proxy);
+    let preview_port = port.and_then(|p| u16::try_from(p).ok()).filter(|&p| p != 0);
+    if (missing_var_placeholder.is_some()
+        || (preview_port.is_some() && !projected.contains_key("PUBLIC_URL")))
         && let Ok(raw) = fs::read_to_string(compose_path)
     {
         for var in extract_required_compose_vars(&raw) {
-            if !ctx.scoped_env.contains_key(&var) {
-                cmd.set_env(&var, placeholder);
+            if var == "PUBLIC_URL"
+                && let Some(p) = preview_port
+            {
+                projected
+                    .entry(var)
+                    .or_insert_with(|| format!("http://127.0.0.1:{p}"));
+            } else if let Some(placeholder) = missing_var_placeholder {
+                projected.entry(var).or_insert_with(|| placeholder.into());
             }
         }
+    }
+    for (k, v) in projected {
+        cmd.set_env(&k, &v);
     }
 }
 
@@ -2090,24 +2119,22 @@ pub async fn exec_compose_service_with_options_and_cancel(
     let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
     let compose_path = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)?;
 
-    let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
+    let Some(backend) = resolve_compose_backend(ctx) else {
         return Err(EnvError::Unavailable(format!(
-            "runtime missing: OCI Compose `{}` 无法在容器内执行命令：本机未检测到 podman 或 docker CLI",
+            "runtime missing: Docker Compose `{}` 无法在容器内执行命令：本机未检测到可用 docker CLI（可在“本机环境”一键安装）",
             spec.id
         )));
     };
+    let engine_name = backend.engine_name();
 
     let target_svc = resolve_compose_exec_target_service(spec, &compose_path)?;
     let interpolated = interpolate_service_placeholders(command, ctx, spec);
     let project_slug = format!("wpmmcc-{}", ctx.project_id);
 
-    let mut cmd = tokio::process::Command::new(&bin_path);
-    cmd.arg("compose")
-        .arg("-f")
-        .arg(&compose_path)
-        .arg("-p")
-        .arg(&project_slug)
-        .args(["exec", "-T"]);
+    let compose_files = resolve_effective_compose_files(ctx, &compose_path, Some(&target_svc));
+    let compose_refs: Vec<&Path> = compose_files.iter().map(PathBuf::as_path).collect();
+    let mut cmd = backend.tokio_compose_for_files(&compose_refs, &project_slug, &workdir);
+    cmd.args(["exec", "-T"]);
     for (k, v) in extra_env {
         cmd.arg("-e").arg(format!("{k}={v}"));
     }
@@ -2116,7 +2143,6 @@ pub async fn exec_compose_service_with_options_and_cancel(
     }
     cmd.arg(&target_svc)
         .args(["sh", "-lc", &interpolated])
-        .current_dir(&workdir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -2251,92 +2277,739 @@ pub async fn exec_compose_service_with_options_and_cancel(
     })
 }
 
-async fn compose_service_health(
-    provider: &str,
+fn extract_compose_service_images(compose_raw: &str, target_service: Option<&str>) -> Vec<(String, String)> {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut in_services = false;
+    let mut svc_indent: Option<usize> = None;
+    let mut current_svc: Option<String> = None;
+
+    for raw_line in compose_raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        let code = trimmed.split('#').next().unwrap_or("").trim();
+        if indent == 0 {
+            in_services = code == "services:";
+            svc_indent = None;
+            current_svc = None;
+            continue;
+        }
+        if !in_services || code.starts_with('-') {
+            continue;
+        }
+        if let Some(colon_pos) = code.find(':') {
+            let key = code[..colon_pos].trim().trim_matches('"').trim_matches('\'');
+            let val = code[colon_pos + 1..].trim();
+            if val.is_empty() {
+                if svc_indent.is_none() || Some(indent) <= svc_indent {
+                    svc_indent = Some(indent);
+                    current_svc = Some(key.to_string());
+                }
+            } else if key == "image"
+                && let Some(ref svc) = current_svc
+                && target_service.is_none_or(|t| t == svc)
+            {
+                let img = val.trim_matches('"').trim_matches('\'').trim();
+                if !img.is_empty() && !img.contains("${") {
+                    entries.push((svc.clone(), img.to_string()));
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn extract_compose_images(compose_raw: &str, target_service: Option<&str>) -> Vec<String> {
+    let mut images = Vec::new();
+    for (_, img) in extract_compose_service_images(compose_raw, target_service) {
+        if !images.iter().any(|x| x == &img) {
+            images.push(img);
+        }
+    }
+    images
+}
+
+fn mirrors_override_path_from_ctx(ctx: &EnvContext) -> Option<&Path> {
+    ctx.scoped_env
+        .get("WPMMCC_MIRRORS_MANIFEST_PATH")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+}
+
+fn mirror_health_path_from_ctx(ctx: &EnvContext) -> Option<&Path> {
+    ctx.scoped_env
+        .get("WPMMCC_MIRROR_HEALTH_PATH")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+}
+
+fn effective_region_from_ctx(ctx: &EnvContext) -> String {
+    let preset = ctx
+        .scoped_env
+        .get("WPMMCC_MIRROR_PRESET")
+        .map(String::as_str)
+        .unwrap_or("auto");
+    if wpmmcc_runtime_mgr::normalize_mirror_preset(preset) == "global" {
+        return "na_global".to_string();
+    }
+    if let Some(region) = ctx
+        .scoped_env
+        .get("WPMMCC_EFFECTIVE_REGION")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return region.to_string();
+    }
+    wpmmcc_runtime_mgr::resolve_effective_region_with_source(
+        preset,
+        mirrors_override_path_from_ctx(ctx),
+    )
+    .0
+}
+
+fn resolve_effective_compose_files_with_exclusions(
+    ctx: &EnvContext,
+    compose_path: &Path,
+    target_service: Option<&str>,
+    exclude_proxy_hosts: &[String],
+) -> Result<(Vec<PathBuf>, Vec<String>), EnvError> {
+    let mut files = vec![compose_path.to_path_buf()];
+    let preset = ctx
+        .scoped_env
+        .get("WPMMCC_MIRROR_PRESET")
+        .map(String::as_str)
+        .unwrap_or("auto");
+    let effective_region = effective_region_from_ctx(ctx);
+    let override_file = ctx
+        .project_root
+        .join(".wpmmcc-dev")
+        .join("runtime")
+        .join("compose.mirrors.override.yml");
+
+    if effective_region != "china_mainland"
+        || wpmmcc_runtime_mgr::normalize_mirror_preset(preset) == "global"
+    {
+        let _ = fs::remove_file(&override_file);
+        return Ok((files, Vec::new()));
+    }
+
+    let Ok(manifest) = wpmmcc_runtime_mgr::load_mirrors_manifest(mirrors_override_path_from_ctx(ctx)) else {
+        return Ok((files, Vec::new()));
+    };
+    let Ok(compose_raw) = fs::read_to_string(compose_path) else {
+        return Ok((files, Vec::new()));
+    };
+
+    let health = wpmmcc_runtime_mgr::load_mirror_health(mirror_health_path_from_ctx(ctx));
+    let (digests, digest_policy) = load_trusted_image_digests(&ctx.project_root);
+    let mut rewrites: Vec<(String, String)> = Vec::new();
+    let mut used_proxies: Vec<String> = Vec::new();
+    for (svc, img) in extract_compose_service_images(&compose_raw, target_service) {
+        // T03/H06/MIR-01: pin trusted digest before CN proxy rewrite (digest suffix is preserved).
+        let pinned = match digests.is_empty()
+            && digest_policy == wpmmcc_runtime_mgr::DigestPinPolicy::Soft
+        {
+            true => img.clone(),
+            false => {
+                match wpmmcc_runtime_mgr::apply_trusted_image_digests_with_policy(
+                    std::slice::from_ref(&img),
+                    &digests,
+                    digest_policy,
+                ) {
+                    Ok(v) => v.into_iter().next().unwrap_or(img.clone()),
+                    Err(e) => {
+                        let _ = fs::remove_file(&override_file);
+                        // MIR-01: DenyUnpinned must fail-closed (never fall back to the
+                        // original unpinned compose file for CN acceleration).
+                        if digest_policy == wpmmcc_runtime_mgr::DigestPinPolicy::DenyUnpinned {
+                            return Err(EnvError::Recipe(format!(
+                                "镜像供应链策略 DenyUnpinned 拒绝未钉扎引用，CN 加速覆盖未生成（fail-closed）：{e}"
+                            )));
+                        }
+                        // Soft: skip CN override rather than emit a mismatched pin.
+                        return Ok((files, Vec::new()));
+                    }
+                }
+            }
+        };
+        let (alt, proxy_info) = wpmmcc_runtime_mgr::rewrite_container_image_for_region_with_health(
+            &pinned,
+            &effective_region,
+            &manifest,
+            Some(&health),
+            exclude_proxy_hosts,
+        );
+        if alt != img {
+            rewrites.push((svc, alt));
+            if let Some((_, proxy_host)) = proxy_info
+                && !used_proxies.contains(&proxy_host)
+            {
+                used_proxies.push(proxy_host);
+            }
+        }
+    }
+
+    if rewrites.is_empty() {
+        let _ = fs::remove_file(&override_file);
+        return Ok((files, Vec::new()));
+    }
+
+    if let Some(parent) = override_file.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return Ok((files, Vec::new()));
+    }
+
+    let mut yml = String::from(
+        "# Managed automatically by wpmmcc-dev for China Mainland non-DockerHub registry acceleration.\nservices:\n",
+    );
+    for (svc, rewritten) in &rewrites {
+        let escaped = rewritten.replace('\'', "''");
+        yml.push_str(&format!("  {svc}:\n    image: '{escaped}'\n"));
+    }
+    if fs::read_to_string(&override_file).ok().as_deref() != Some(yml.as_str()) {
+        let tmp = override_file.with_extension("yml.tmp");
+        if fs::write(&tmp, yml.as_bytes()).is_ok() && fs::rename(&tmp, &override_file).is_ok() {
+            files.push(override_file);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        files.push(override_file);
+    }
+    Ok((files, used_proxies))
+}
+
+/// Observational paths (ps/logs/exec): best-effort compose file set; pin failures fall back
+/// to the base compose path. Prepare/up use [`try_resolve_effective_compose_files`].
+fn resolve_effective_compose_files(
+    ctx: &EnvContext,
+    compose_path: &Path,
+    target_service: Option<&str>,
+) -> Vec<PathBuf> {
+    resolve_effective_compose_files_with_exclusions(ctx, compose_path, target_service, &[])
+        .map(|(files, _)| files)
+        .unwrap_or_else(|_| vec![compose_path.to_path_buf()])
+}
+
+fn try_resolve_effective_compose_files(
+    ctx: &EnvContext,
+    compose_path: &Path,
+    target_service: Option<&str>,
+) -> Result<Vec<PathBuf>, EnvError> {
+    Ok(
+        resolve_effective_compose_files_with_exclusions(ctx, compose_path, target_service, &[])?
+            .0,
+    )
+}
+
+/// RUN-02: once `compose config` + security validation produced a model, `up` must start from
+/// that model on stdin — not re-read compose files from disk (TOCTOU).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposeLaunchInput {
+    ValidatedModelStdin,
+    OnDiskComposeFiles,
+}
+
+fn compose_launch_input(up: bool, has_validated_model: bool) -> ComposeLaunchInput {
+    if up && has_validated_model {
+        ComposeLaunchInput::ValidatedModelStdin
+    } else {
+        ComposeLaunchInput::OnDiskComposeFiles
+    }
+}
+
+/// T03 / H06: load trusted image digests (+ optional pin policy) from project-local lock files.
+///
+/// Supported shapes:
+/// - `.wpmmcc-dev/image-digests.json` → `{ "images": { "nginx:1.27-alpine": "sha256:…" }, "policy": "deny_unpinned"? }`
+/// - `deploy/image-digests.lock.json` → `{ "images": [ { "image": "…", "pinned_digest": "sha256:…" } ], "policy": "…" }`
+fn load_trusted_image_digests(
+    project_root: &Path,
+) -> (
+    BTreeMap<String, String>,
+    wpmmcc_runtime_mgr::DigestPinPolicy,
+) {
+    let mut out = BTreeMap::new();
+    let mut policy = wpmmcc_runtime_mgr::DigestPinPolicy::Soft;
+    let candidates = [
+        project_root.join(".wpmmcc-dev/image-digests.json"),
+        project_root.join("deploy/image-digests.lock.json"),
+    ];
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(p) = val.get("policy").and_then(|v| v.as_str()) {
+            policy = wpmmcc_runtime_mgr::DigestPinPolicy::parse_lock_value(Some(p));
+        }
+        if let Some(map) = val.get("images").and_then(|v| v.as_object()) {
+            for (k, v) in map {
+                if let Some(d) = v.as_str() {
+                    out.insert(k.clone(), d.to_string());
+                } else if let Some(d) = v.get("pinned_digest").and_then(|x| x.as_str()) {
+                    let image = v
+                        .get("image")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or(k.as_str());
+                    out.insert(image.to_string(), d.to_string());
+                }
+            }
+        }
+        if let Some(arr) = val.get("images").and_then(|v| v.as_array()) {
+            for item in arr {
+                let Some(image) = item.get("image").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let Some(digest) = item.get("pinned_digest").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                out.insert(image.to_string(), digest.to_string());
+            }
+        }
+    }
+    (out, policy)
+}
+
+fn pin_declared_compose_images(
+    project_root: &Path,
+    raw_images: &[String],
+) -> Result<Vec<String>, EnvError> {
+    let (digests, policy) = load_trusted_image_digests(project_root);
+    wpmmcc_runtime_mgr::apply_trusted_image_digests_with_policy(raw_images, &digests, policy)
+        .map_err(|e| {
+            EnvError::Recipe(format!(
+                "可信镜像摘要校验失败（T03/H06）：{e}；请核对 `.wpmmcc-dev/image-digests.json` 或 `deploy/image-digests.lock.json`"
+            ))
+        })
+}
+
+fn effective_declared_compose_images(
+    ctx: &EnvContext,
+    compose_raw: &str,
+    target_service: Option<&str>,
+) -> Vec<String> {
+    let raw_images = extract_compose_images(compose_raw, target_service);
+    let images = match pin_declared_compose_images(&ctx.project_root, &raw_images) {
+        Ok(v) => v,
+        // Fail closed: do not advertise unpinned/mismatched images as ready to pull.
+        Err(_) => return Vec::new(),
+    };
+    let preset = ctx
+        .scoped_env
+        .get("WPMMCC_MIRROR_PRESET")
+        .map(String::as_str)
+        .unwrap_or("auto");
+    let effective_region = effective_region_from_ctx(ctx);
+    if effective_region != "china_mainland"
+        || wpmmcc_runtime_mgr::normalize_mirror_preset(preset) == "global"
+    {
+        return images;
+    }
+    let Ok(manifest) = wpmmcc_runtime_mgr::load_mirrors_manifest(mirrors_override_path_from_ctx(ctx)) else {
+        return images;
+    };
+    let health = wpmmcc_runtime_mgr::load_mirror_health(mirror_health_path_from_ctx(ctx));
+    images
+        .into_iter()
+        .map(|img| {
+            wpmmcc_runtime_mgr::rewrite_container_image_for_region_with_health(
+                &img,
+                &effective_region,
+                &manifest,
+                Some(&health),
+                &[],
+            )
+            .0
+        })
+        .collect()
+}
+
+async fn check_docker_daemon_ready(docker_bin: &Path, ctx: &EnvContext) -> Result<(), EnvError> {
+    let mut info_cmd = tokio::process::Command::new(docker_bin);
+    info_cmd
+        .args(["info", "--format", "{{.ServerVersion}}"])
+        .envs(project_process_env(&ctx.scoped_env))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for key in process_mgr::inherited_internal_env_keys_to_strip() {
+        info_cmd.env_remove(key);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(8), info_cmd.output())
+        .await
+        .map_err(|_| {
+            EnvError::RuntimeMissing(
+                "Docker daemon 检测超时 (8s)：请确认本机 Colima / Docker Desktop / Docker CE 引擎已就绪。".into(),
+            )
+        })??;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let log = compress_build_log(&stderr, None);
+        return Err(EnvError::RuntimeMissing(format!(
+            "Docker daemon 未启动或不可达：请在本机环境面板一键启动 Colima / Docker 服务后重试（{}）。",
+            log.excerpt.trim()
+        )));
+    }
+    Ok(())
+}
+
+async fn docker_image_cached_locally(docker_bin: &Path, ctx: &EnvContext, image: &str) -> Result<bool, EnvError> {
+    let mut cmd = tokio::process::Command::new(docker_bin);
+    cmd.args(["image", "inspect", image])
+        .envs(project_process_env(&ctx.scoped_env))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for key in process_mgr::inherited_internal_env_keys_to_strip() {
+        cmd.env_remove(key);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(8), cmd.output())
+        .await
+        .map_err(|_| EnvError::Exec("检查本地 Docker 镜像缓存超时 (8s)".into()))??;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if looks_like_container_unavailable(&stderr, "") {
+        return Err(EnvError::RuntimeMissing(format!(
+            "Docker daemon 未运行，无法检查镜像 `{image}`：请在本机环境面板一键唤醒或启动后重试。"
+        )));
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_compose_pull_once(
     ctx: &EnvContext,
     spec: &ServiceSpec,
-) -> ServiceHealth {
-    let port = effective_service_port(ctx, spec);
+    backend: &ComposeBackend,
+    workdir: &Path,
+    compose_path: &Path,
+    compose_files: &[PathBuf],
+    target_svc: Option<&str>,
+    port: Option<u32>,
+    project_slug: &str,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<(std::process::ExitStatus, CompressedLog, CompressedLog), EnvError> {
+    let compose_refs: Vec<&Path> = compose_files.iter().map(PathBuf::as_path).collect();
+    let mut cmd = backend.tokio_compose_for_files(&compose_refs, project_slug, workdir);
+    cmd.args(["pull", "--ignore-buildable"]);
+    if let Some(svc_name) = target_svc {
+        cmd.arg(svc_name);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    apply_compose_env(&mut cmd, ctx, spec, port, compose_path, Some("__wpmmcc_pull__"));
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| EnvError::RuntimeMissing(format!("启动 docker compose pull 失败: {e}")))?;
+    let pull_timeout = Duration::from_secs(600);
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let err_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let out_buf_r = Arc::clone(&out_buf);
+    let err_buf_r = Arc::clone(&err_buf);
+
+    let mut out_task = tokio::spawn(async move {
+        if let Some(mut s) = out_pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut s, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = out_buf_r.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let mut err_task = tokio::spawn(async move {
+        if let Some(mut s) = err_pipe {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut s, &mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Ok(mut guard) = err_buf_r.lock() {
+                            guard.extend_from_slice(&chunk[..n]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let status = match process_mgr::wait_child_with_cancel(&mut child, pull_timeout, cancel_rx)
+        .await
+        .map_err(|e| EnvError::Exec(format!("等待 docker compose pull 进程失败: {e}")))?
+    {
+        process_mgr::ChildWaitOutcome::Exited(s) => s,
+        process_mgr::ChildWaitOutcome::TimedOut => {
+            out_task.abort();
+            err_task.abort();
+            return Err(EnvError::Exec(
+                "Docker 镜像预拉取超时 (600s)，建议在本机环境开启或测速 Docker 国内镜像加速后重试。".to_string(),
+            ));
+        }
+        process_mgr::ChildWaitOutcome::Cancelled => {
+            out_task.abort();
+            err_task.abort();
+            return Err(EnvError::Cancelled("Docker 镜像拉取已取消".to_string()));
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(800), &mut out_task).await;
+    let _ = tokio::time::timeout(Duration::from_millis(800), &mut err_task).await;
+
+    let stdout_raw = String::from_utf8_lossy(&out_buf.lock().map(|g| g.clone()).unwrap_or_default()).into_owned();
+    let stderr_raw = String::from_utf8_lossy(&err_buf.lock().map(|g| g.clone()).unwrap_or_default()).into_owned();
+    let log_dir = ctx.project_root.join(".wpmmcc-dev/logs");
+    let ts_ms = chrono::Utc::now().timestamp_millis();
+    let stdout_dest = (!stdout_raw.is_empty()).then(|| log_dir.join(format!("pull-{}-{ts_ms}-stdout.log", spec.id)));
+    let stderr_dest = (!stderr_raw.is_empty()).then(|| log_dir.join(format!("pull-{}-{ts_ms}-stderr.log", spec.id)));
+    let stdout = compress_build_log(&stdout_raw, stdout_dest.as_deref());
+    let stderr = compress_build_log(&stderr_raw, stderr_dest.as_deref());
+    Ok((status, stdout, stderr))
+}
+
+async fn prepare_compose_service_images(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    recipe: Option<&WorkspaceRecipe>,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<serde_json::Value, EnvError> {
     let Some(compose_rel) = spec
         .compose_file
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return check_service_health(provider, ctx, spec).await;
+        return Ok(serde_json::json!({
+            "service_id": spec.id,
+            "provider": spec.provider,
+            "prepared": false,
+            "skipped": true,
+            "exit_code": 0,
+            "message": "Compose 服务未配置 compose_file，已跳过预拉取。",
+        }));
     };
 
-    let workdir = match resolve_workdir_in_project(&ctx.project_root, &spec.workdir) {
-        Ok(w) => w,
-        Err(e) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: e.to_string(),
-                port,
-            };
-        }
-    };
-    let compose_path = match resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel) {
-        Ok(p) => p,
-        Err(_) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: format!("Compose 文件不存在或越出沙箱: {compose_rel}"),
-                port,
-            };
-        }
+    let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
+    let compose_path = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)?;
+    let Some(backend) = resolve_compose_backend(ctx) else {
+        return Err(EnvError::RuntimeMissing(format!(
+            "Compose 服务 `{}` 无法预拉取镜像：本机尚未检测到可用 Docker CLI（可在“本机环境”一键安装开源 Docker 引擎）。",
+            spec.id
+        )));
     };
 
-    let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
-        return ServiceHealth {
-            service_id: spec.id.clone(),
-            provider: provider.to_string(),
-            healthy: false,
-            detail: "未检测到 podman 或 docker CLI".to_string(),
+    let target_svc = resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, recipe);
+    let compose_raw = fs::read_to_string(&compose_path).unwrap_or_default();
+    let raw_images = extract_compose_images(&compose_raw, target_svc.as_deref());
+    // T03: surface digest mismatch as a hard prepare error (not a silent skip).
+    let _pinned = pin_declared_compose_images(&ctx.project_root, &raw_images)?;
+    let declared_images =
+        effective_declared_compose_images(ctx, &compose_raw, target_svc.as_deref());
+    if !declared_images.is_empty() {
+        let mut all_cached = true;
+        for image in &declared_images {
+            if !docker_image_cached_locally(backend.daemon_bin(), ctx, image).await? {
+                all_cached = false;
+                break;
+            }
+        }
+        if all_cached {
+            return Ok(serde_json::json!({
+                "service_id": spec.id,
+                "provider": spec.provider,
+                "prepared": true,
+                "skipped": true,
+                "reason": "cached_local",
+                "images": declared_images,
+                "exit_code": 0,
+                "message": format!("服务 `{}` 所需镜像已在本地缓存，跳过远程拉取。", spec.id),
+            }));
+        }
+    }
+
+    check_docker_daemon_ready(backend.daemon_bin(), ctx).await?;
+
+    let project_slug = format!("wpmmcc-{}", ctx.project_id);
+    let port = effective_service_port(ctx, spec);
+    let effective_region = effective_region_from_ctx(ctx);
+    let health_path = mirror_health_path_from_ctx(ctx);
+    let mut exclude_proxies: Vec<String> = Vec::new();
+    const MAX_PULL_FAILOVER_ATTEMPTS: usize = 3;
+
+    for attempt in 0..MAX_PULL_FAILOVER_ATTEMPTS {
+        let (compose_files, active_proxies) = resolve_effective_compose_files_with_exclusions(
+            ctx,
+            &compose_path,
+            target_svc.as_deref(),
+            &exclude_proxies,
+        )?;
+        let started = std::time::Instant::now();
+        let (status, stdout, stderr) = run_compose_pull_once(
+            ctx,
+            spec,
+            &backend,
+            &workdir,
+            &compose_path,
+            &compose_files,
+            target_svc.as_deref(),
             port,
+            &project_slug,
+            cancel_rx.clone(),
+        )
+        .await?;
+        let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        let exit_code = status.code().unwrap_or(-1);
+
+        if status.success() {
+            for proxy_host in &active_proxies {
+                wpmmcc_runtime_mgr::record_mirror_outcome(
+                    health_path,
+                    &wpmmcc_runtime_mgr::MirrorOutcome {
+                        url: proxy_host,
+                        layer: "containers",
+                        region: &effective_region,
+                        ok: true,
+                        latency_ms: elapsed_ms,
+                        error: None,
+                    },
+                );
+            }
+            let effective_images = effective_declared_compose_images(ctx, &compose_raw, target_svc.as_deref());
+            return Ok(serde_json::json!({
+                "service_id": spec.id,
+                "provider": spec.provider,
+                "prepared": true,
+                "skipped": false,
+                "command": "docker compose pull --ignore-buildable",
+                "images": effective_images,
+                "failover_attempts": attempt,
+                "exit_code": exit_code,
+                "stdout": stdout,
+                "stderr": stderr,
+                "message": format!("服务 `{}` Docker 镜像预拉取完成", spec.id),
+            }));
+        }
+
+        let excerpt = if !stderr.excerpt.trim().is_empty() {
+            stderr.excerpt.trim()
+        } else {
+            stdout.excerpt.trim()
         };
+
+        if !active_proxies.is_empty() {
+            for proxy_host in &active_proxies {
+                wpmmcc_runtime_mgr::record_mirror_outcome(
+                    health_path,
+                    &wpmmcc_runtime_mgr::MirrorOutcome {
+                        url: proxy_host,
+                        layer: "containers",
+                        region: &effective_region,
+                        ok: false,
+                        latency_ms: elapsed_ms,
+                        error: Some(excerpt),
+                    },
+                );
+                if !exclude_proxies.contains(proxy_host) {
+                    exclude_proxies.push(proxy_host.clone());
+                }
+            }
+            if attempt + 1 < MAX_PULL_FAILOVER_ATTEMPTS {
+                continue;
+            }
+        }
+
+        let mut prefix_hint = String::new();
+        if let Ok(manifest) =
+            wpmmcc_runtime_mgr::load_mirrors_manifest(mirrors_override_path_from_ctx(ctx))
+        {
+            let raw_declared = extract_compose_images(&compose_raw, target_svc.as_deref());
+            let rewritten: Vec<String> = raw_declared
+                .iter()
+                .filter_map(|img| {
+                    let alt = wpmmcc_runtime_mgr::rewrite_container_image_for_cn(img, &manifest);
+                    (alt != *img).then_some(alt)
+                })
+                .collect();
+            if !rewritten.is_empty() {
+                prefix_hint = format!(
+                    "（非 Docker Hub 镜像国内加速等效参考：{}）",
+                    rewritten.join(", ")
+                );
+            }
+        }
+        return Err(EnvError::Exec(format!(
+            "服务 `{}` Docker 镜像预拉取失败 (可检查 mirrors.json 全球多地区镜像与熔断切换配置){prefix_hint}: {excerpt}",
+            spec.id
+        )));
+    }
+
+    Err(EnvError::Exec(format!(
+        "服务 `{}` Docker 镜像预拉取失败",
+        spec.id
+    )))
+}
+
+async fn compose_ps(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+    port: Option<u32>,
+) -> Result<ComposePsResult, EnvError> {
+    let Some(compose_rel) = spec
+        .compose_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
     };
+
+    let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
+    let compose_path = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)?;
+    let Some(backend) = resolve_compose_backend(ctx) else {
+        return Err(EnvError::RuntimeMissing("未检测到可用 Docker CLI（Docker Engine + Compose v2）".to_string()));
+    };
+    let engine_name = backend.engine_name();
 
     let target_svc = resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, None);
-    let mut cmd = tokio::process::Command::new(&bin_path);
     let project_slug = format!("wpmmcc-{}", ctx.project_id);
-    cmd.arg("compose")
-        .arg("-f")
-        .arg(&compose_path)
-        .arg("-p")
-        .arg(&project_slug)
-        .args(["ps", "--format", "json"]);
+    let compose_files = resolve_effective_compose_files(ctx, &compose_path, target_svc.as_deref());
+    let compose_refs: Vec<&Path> = compose_files.iter().map(PathBuf::as_path).collect();
+    let mut cmd = backend.tokio_compose_for_files(&compose_refs, &project_slug, &workdir);
+    cmd.args(["ps", "--all", "--format", "json"]);
     if let Some(ref svc_name) = target_svc {
         cmd.arg(svc_name);
     }
-    cmd.current_dir(&workdir);
     apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, Some("__wpmmcc_ps__"));
 
-    let out = match tokio::time::timeout(Duration::from_secs(10), cmd.output()).await {
-        Ok(Ok(o)) => o,
-        Ok(Err(e)) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: format!("执行 {engine_name} compose ps 失败: {e}"),
-                port,
-            };
-        }
-        Err(_) => {
-            return ServiceHealth {
-                service_id: spec.id.clone(),
-                provider: provider.to_string(),
-                healthy: false,
-                detail: format!("{engine_name} compose ps 超时 (10s)"),
-                port,
-            };
-        }
-    };
+    cmd.kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| EnvError::Exec(format!("{engine_name} compose ps 超时 (10s)")))??;
 
     if !out.status.success() {
         let err_raw = format!(
@@ -2345,38 +3018,179 @@ async fn compose_service_health(
             String::from_utf8_lossy(&out.stderr)
         );
         let log = compress_build_log(&err_raw, None);
-        return ServiceHealth {
-            service_id: spec.id.clone(),
-            provider: provider.to_string(),
-            healthy: false,
-            detail: format!("{engine_name} compose ps 失败: {}", log.excerpt.trim()),
-            port,
-        };
+        if looks_like_container_unavailable(&err_raw, "") {
+            return Err(EnvError::Unavailable(format!(
+                "容器引擎不可用或状态未知（blocked）：{engine_name} compose ps 失败：{}",
+                log.excerpt.trim()
+            )));
+        }
+        return Err(EnvError::Exec(format!(
+            "{engine_name} compose ps 失败: {}", log.excerpt.trim()
+        )));
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut entries = match parse_compose_ps_json(&stdout) {
-        Ok(list) => list,
-        Err(msg) => {
+    let mut entries = parse_compose_ps_json(&stdout).map_err(EnvError::Exec)?;
+    for entry in &entries {
+        compose_entry_state(entry)?;
+    }
+
+    if let Some(ref svc_name) = target_svc {
+        if entries.iter().any(|entry| compose_entry_service(entry).is_empty()) {
+            return Err(EnvError::Exec("无法确认 compose ps 返回的服务归属".into()));
+        }
+        entries.retain(|entry| compose_entry_service(entry) == svc_name);
+    }
+    Ok(Some((engine_name, entries)))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ComposeState {
+    Ready,
+    Running,
+    Starting,
+    Paused,
+    Restarting,
+    Unhealthy,
+    Stopped,
+}
+
+fn compose_entry_service(entry: &serde_json::Value) -> &str {
+    let docker = json_field_ci(entry, "Service");
+    if !docker.is_empty() {
+        return docker;
+    }
+    json_value_ci(entry, "Labels")
+        .map(|labels| json_field_ci(labels, "com.docker.compose.service"))
+        .unwrap_or_default()
+}
+
+fn compose_entry_state(entry: &serde_json::Value) -> Result<ComposeState, EnvError> {
+    use ComposeState::*;
+    Ok(match json_field_ci(entry, "State").to_ascii_lowercase().as_str() {
+        "paused" => Paused,
+        "restarting" => Restarting,
+        "created" | "configured" | "exited" | "stopped" | "dead" | "removing" => Stopped,
+        "running" => {
+            let status = json_field_ci(entry, "Status").to_ascii_lowercase();
+            match json_field_ci(entry, "Health").to_ascii_lowercase().as_str() {
+                "unhealthy" => Unhealthy,
+                "starting" => Starting,
+                "healthy" => Ready,
+                "" if status.contains("(unhealthy)") => Unhealthy,
+                "" if status.contains("(health: starting)") || status.contains("(starting)") => Starting,
+                "" if status.contains("(healthy)") => Ready,
+                _ => Running,
+            }
+        }
+        _ => return Err(EnvError::Exec("compose ps 返回无法识别的容器状态".into())),
+    })
+}
+
+type ComposePsResult = Option<(&'static str, Vec<serde_json::Value>)>;
+
+fn observed_port_bindings(entry: &serde_json::Value) -> impl Iterator<Item = wpmmcc_protocol::PublishedPort> + '_ {
+    let podman = json_value_ci(entry, "Publishers").is_none();
+    let published = json_value_ci(entry, if podman { "Ports" } else { "Publishers" })
+        .and_then(serde_json::Value::as_array);
+    published.into_iter().flatten().flat_map(move |binding| {
+        let read_number = |key| json_value_ci(binding, key)
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p != 0);
+        let host_port = read_number(if podman { "host_port" } else { "PublishedPort" });
+        let container_port = read_number(if podman { "container_port" } else { "TargetPort" });
+        let host = match json_field_ci(binding, if podman { "host_ip" } else { "URL" }) {
+            "" if podman => "0.0.0.0",
+            value => value,
+        };
+        let span = if podman { read_number("range").unwrap_or(1) } else { 1 };
+        json_field_ci(binding, "Protocol").split(',').flat_map(move |protocol| {
+            let protocol = protocol.trim();
+            (0..span).filter_map(move |offset| {
+                if !matches!(protocol, "tcp" | "udp" | "sctp") || host.parse::<std::net::IpAddr>().is_err() {
+                    return None;
+                }
+                Some(wpmmcc_protocol::PublishedPort {
+                    host: host.to_string(),
+                    host_port: u32::from(host_port?.checked_add(offset)?),
+                    container_port: u32::from(container_port?.checked_add(offset)?),
+                    protocol: protocol.to_string(),
+                })
+            })
+        })
+    })
+}
+
+pub async fn observe_running_compose_service(
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+) -> Result<Option<wpmmcc_protocol::ComposeServiceObservation>, EnvError> {
+    use wpmmcc_protocol::{ComposeServiceObservation, ServiceRuntimeState};
+    let Some((engine, entries)) = compose_ps(ctx, spec, effective_service_port(ctx, spec)).await? else {
+        return Ok(None);
+    };
+    let mut bindings = BTreeSet::new();
+    let mut state = None;
+    let mut has_stopped = false;
+    for entry in &entries {
+        let observed = compose_entry_state(entry)?;
+        if observed == ComposeState::Stopped {
+            has_stopped = true;
+            continue;
+        }
+        state = Some(state.map_or(observed, |prior: ComposeState| prior.max(observed)));
+        bindings.extend(observed_port_bindings(entry));
+    }
+    Ok(state.map(|state| ComposeServiceObservation {
+        engine: engine.to_string(),
+        state: match state {
+            ComposeState::Unhealthy => ServiceRuntimeState::Unhealthy,
+            ComposeState::Restarting => ServiceRuntimeState::Restarting,
+            ComposeState::Paused => ServiceRuntimeState::Paused,
+            ComposeState::Starting => ServiceRuntimeState::Starting,
+            _ if has_stopped => ServiceRuntimeState::Degraded,
+            ComposeState::Ready => ServiceRuntimeState::Ready,
+            _ => ServiceRuntimeState::Running,
+        },
+        published_ports: bindings.into_iter().collect(),
+    }))
+}
+
+pub async fn compose_service_is_running(ctx: &EnvContext, spec: &ServiceSpec) -> Result<bool, EnvError> {
+    Ok(observe_running_compose_service(ctx, spec).await?.is_some())
+}
+
+async fn compose_service_health(
+    provider: &str,
+    ctx: &EnvContext,
+    spec: &ServiceSpec,
+) -> ServiceHealth {
+    let port = effective_service_port(ctx, spec);
+    let entries = match compose_ps(ctx, spec, port).await {
+        Ok(Some((_, entries))) => entries,
+        Ok(None) => return check_service_health(provider, ctx, spec).await,
+        Err(err) => {
+            let detail = match &err {
+                EnvError::Unavailable(msg) | EnvError::RuntimeMissing(msg) => {
+                    if is_engine_unavailable_message(msg) || msg.contains("blocked") || msg.contains("未知")
+                    {
+                        msg.clone()
+                    } else {
+                        format!("容器引擎不可用或状态未知（blocked）：{msg}")
+                    }
+                }
+                other => other.to_string(),
+            };
             return ServiceHealth {
                 service_id: spec.id.clone(),
                 provider: provider.to_string(),
                 healthy: false,
-                detail: msg,
+                detail,
                 port,
             };
         }
     };
-
-    if let Some(ref svc_name) = target_svc {
-        let has_service_field = entries
-            .iter()
-            .any(|e| !json_field_ci(e, "Service").is_empty());
-        if has_service_field {
-            entries.retain(|e| json_field_ci(e, "Service") == svc_name.as_str());
-        }
-    }
-
     if entries.is_empty() {
         return ServiceHealth {
             service_id: spec.id.clone(),
@@ -2394,7 +3208,7 @@ async fn compose_service_health(
 
     for entry in &entries {
         let name = {
-            let svc = json_field_ci(entry, "Service");
+            let svc = compose_entry_service(entry);
             if !svc.is_empty() {
                 svc
             } else {
@@ -2522,34 +3336,31 @@ async fn run_compose_subcommand(
     let workdir = resolve_workdir_in_project(&ctx.project_root, &spec.workdir)?;
     let compose_path = resolve_compose_file_path(&ctx.project_root, &workdir, compose_rel)?;
 
-    let Some((engine_name, bin_path)) = resolve_compose_engine(ctx) else {
+    let Some(backend) = resolve_compose_backend(ctx) else {
         if up {
             return Err(EnvError::RuntimeMissing(format!(
-                "OCI Compose `{}` 无法启动：本机尚未检测到 podman 或 docker CLI。请先安装 Podman Desktop (https://podman-desktop.io) 或 Docker Desktop (https://www.docker.com/products/docker-desktop) 后重试。",
+                "Docker Compose `{}` 无法启动：本机尚未检测到可用 docker CLI。请在本机环境面板一键安装开源 Docker 引擎（macOS Colima / Windows WSL2 Docker CE / Linux Docker CE），或先配置 Docker Desktop / OrbStack 后重试。",
                 spec.id
             )));
         }
         return Err(EnvError::RuntimeMissing(format!(
-            "OCI Compose `{}` 无法停止：本机尚未检测到 podman 或 docker CLI。",
+            "Docker Compose `{}` 无法停止：本机尚未检测到可用 docker CLI。",
             spec.id
         )));
     };
+    let engine_name = backend.engine_name();
+    let bin_path = backend.daemon_bin().to_path_buf();
 
     let target_svc = resolve_compose_target_service_for_lifecycle(ctx, spec, &compose_path, None);
     let project_slug = format!("wpmmcc-{}", ctx.project_id);
     let port = effective_service_port(ctx, spec);
+    let compose_files = try_resolve_effective_compose_files(ctx, &compose_path, target_svc.as_deref())?;
+    let compose_refs: Vec<&Path> = compose_files.iter().map(PathBuf::as_path).collect();
 
     if !up && let Some(ref svc_name) = target_svc {
         // Service-scoped down: stop + rm ONLY the target service so sibling containers stay alive!
-        let mut stop_cmd = tokio::process::Command::new(&bin_path);
-        stop_cmd
-            .arg("compose")
-            .arg("-f")
-            .arg(&compose_path)
-            .arg("-p")
-            .arg(&project_slug)
-            .args(["stop", svc_name])
-            .current_dir(&workdir);
+        let mut stop_cmd = backend.tokio_compose_for_files(&compose_refs, &project_slug, &workdir);
+        stop_cmd.args(["stop", svc_name]);
         apply_compose_env(
             &mut stop_cmd,
             ctx,
@@ -2574,15 +3385,8 @@ async fn run_compose_subcommand(
             )));
         }
 
-        let mut rm_cmd = tokio::process::Command::new(&bin_path);
-        rm_cmd
-            .arg("compose")
-            .arg("-f")
-            .arg(&compose_path)
-            .arg("-p")
-            .arg(&project_slug)
-            .args(["rm", "-f", "-s", svc_name])
-            .current_dir(&workdir);
+        let mut rm_cmd = backend.tokio_compose_for_files(&compose_refs, &project_slug, &workdir);
+        rm_cmd.args(["rm", "-f", "-s", svc_name]);
         apply_compose_env(
             &mut rm_cmd,
             ctx,
@@ -2615,14 +3419,49 @@ async fn run_compose_subcommand(
         )));
     }
 
-    let mut cmd = tokio::process::Command::new(&bin_path);
-    cmd.arg("compose")
-        .arg("-f")
-        .arg(&compose_path)
-        .arg("-p")
-        .arg(&project_slug);
+    let compose_command = |placeholder| {
+        let mut cmd = backend.tokio_compose_for_files(&compose_refs, &project_slug, &workdir);
+        apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, placeholder);
+        cmd
+    };
+
+    let budget = if up {
+        match compose_residency::Policy::load()? {
+            Some(policy) => Some(policy.enter(&bin_path).await?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let model = if up {
+        let mut config = compose_command(None);
+        config.args(["--profile", "*", "config", "--format", "json"]);
+        if let Some(admission) = &budget {
+            admission.pin(&mut config);
+        } else {
+            config.arg("--no-env-resolution");
+        }
+        Some(compose_isolation::check_docker_config(config, &ctx.project_root, &project_slug).await?)
+    } else {
+        None
+    };
+
+    // RUN-02: after validate_compose_security, `up` must feed the already-validated model via
+    // stdin (`-f -`) for both budget and non-budget paths — never re-open on-disk compose files.
+    let launch_input = compose_launch_input(up, model.is_some());
+    let mut cmd = if launch_input == ComposeLaunchInput::ValidatedModelStdin {
+        let compose_dir = compose_path.parent().unwrap_or(&workdir);
+        let mut cmd = backend.tokio_compose_for_stdin(compose_dir, &project_slug, &workdir);
+        apply_compose_env(&mut cmd, ctx, spec, port, &compose_path, None);
+        if let Some(admission) = &budget {
+            admission.pin(&mut cmd);
+        }
+        cmd
+    } else {
+        compose_command((!up).then_some("__wpmmcc_down__"))
+    };
     if up {
-        cmd.args(["up", "-d"]);
+        cmd.args(["up", "-d", "--no-build"]);
         if let Some(ref svc_name) = target_svc {
             cmd.arg(svc_name);
         }
@@ -2637,20 +3476,20 @@ async fn run_compose_subcommand(
             cmd.arg("-v");
         }
     }
-    cmd.current_dir(&workdir);
-    apply_compose_env(
-        &mut cmd,
-        ctx,
-        spec,
-        port,
-        &compose_path,
-        (!up).then_some("__wpmmcc_down__"),
-    );
-
     let timeout_secs = if up { 240 } else { 60 };
-    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .map_err(|_| EnvError::Exec(format!("Compose 命令超时 ({timeout_secs}s)")))??;
+    let out = if let Some(model) = model {
+        debug_assert_eq!(launch_input, ComposeLaunchInput::ValidatedModelStdin);
+        if let Some(admission) = &budget {
+            admission.check(&model, &project_slug).await?;
+            admission.launch(cmd, model).await?
+        } else {
+            compose_residency::launch_validated_model_stdin(cmd, model, timeout_secs).await?
+        }
+    } else {
+        tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+            .await
+            .map_err(|_| EnvError::Exec(format!("Compose 命令超时 ({timeout_secs}s)")))??
+    };
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -2664,6 +3503,11 @@ async fn run_compose_subcommand(
             if up { "up" } else { "down" },
             log.excerpt.trim()
         ))
+    } else if looks_like_container_unavailable(&combined, "") {
+        Err(EnvError::Unavailable(format!(
+            "容器引擎不可用或状态未知（blocked）：{engine_name} compose 执行失败：{}",
+            log.excerpt.trim()
+        )))
     } else {
         Err(EnvError::Exec(format!(
             "{engine_name} compose 执行失败: {}",
@@ -2953,13 +3797,11 @@ pub(crate) async fn run_shell_in_service_with_timeout_and_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{
-        Json, Router,
-        routing::{get, post},
-    };
-    use std::sync::Mutex as StdMutex;
+    use axum::{Router, routing::get};
 
     fn temp_dir(label: &str) -> PathBuf {
+        // MIR-05: local harnesses plant unsigned mirrors.json; production refuses them.
+        wpmmcc_runtime_mgr::allow_unsigned_mirrors_override_for_tests();
         let p = std::env::temp_dir().join(format!(
             "wpmmcc-env-{label}-{}",
             uuid::Uuid::new_v4().simple()
@@ -3013,50 +3855,6 @@ provider = "podman-compose"
         assert!(compressed.excerpt.contains("error[E0308]"));
         assert!(!compressed.excerpt.contains("sk-live1234567890abcdef"));
         assert!(compressed.excerpt.contains("***REDACTED***"));
-    }
-
-    #[tokio::test]
-    async fn ollama_provider_health_succeeds_against_mock_server() {
-        let app = Router::new().route("/api/tags", get(|| async { "{\"models\":[]}" }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let dir = temp_dir("ollama");
-        let provider = OllamaProvider {
-            base_url: format!("http://{addr}"),
-            pm: Arc::new(ProcessManager::new()),
-        };
-        let ctx = EnvContext {
-            project_id: "proj_1".into(),
-            project_root: dir.clone(),
-            scoped_env: BTreeMap::new(),
-            allocated_ports: BTreeMap::new(),
-            explicit_env_keys: BTreeSet::new(),
-        };
-        let spec = ServiceSpec {
-            id: "local-llm".into(),
-            label: "Ollama".into(),
-            provider: "ollama".into(),
-            workdir: ".".into(),
-            prepare_cmd: None,
-            start_cmd: None,
-            health_url: None,
-            compose_file: None,
-            models: vec![],
-            optional: true,
-            port: None,
-            runtimes: BTreeMap::new(),
-            exec_allowlist: Vec::new(),
-            compose_service: None,
-            extensions: BTreeMap::new(),
-            extra_unknown_fields: BTreeMap::new(),
-        };
-        let health = provider.health(&ctx, &spec).await;
-        assert!(health.healthy);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -3231,73 +4029,6 @@ provider = "podman-compose"
         let down_msg = prov.down(&ctx, &spec).await.unwrap();
         assert!(down_msg.contains("已停止"));
         assert!(read_pid_record(&dir, "edge").is_none());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn ollama_provider_pulls_missing_models_against_mock_server() {
-        let pulled_models: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
-        let pulled_ref = pulled_models.clone();
-
-        let app = Router::new()
-            .route(
-                "/api/tags",
-                get(|| async { r#"{"models":[{"name":"llama3.2:3b"}]}"# }),
-            )
-            .route(
-                "/api/pull",
-                post(move |Json(payload): Json<serde_json::Value>| {
-                    let target = pulled_ref.clone();
-                    async move {
-                        if let Some(name) = payload.get("name").and_then(|v| v.as_str()) {
-                            target.lock().unwrap().push(name.to_string());
-                        }
-                        Json(serde_json::json!({ "status": "success" }))
-                    }
-                }),
-            );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let dir = temp_dir("ollama-pull");
-        let pm = Arc::new(ProcessManager::new());
-        let provider = OllamaProvider {
-            base_url: format!("http://{addr}"),
-            pm,
-        };
-        let ctx = EnvContext {
-            project_id: "proj_ai".into(),
-            project_root: dir.clone(),
-            scoped_env: BTreeMap::new(),
-            allocated_ports: BTreeMap::new(),
-            explicit_env_keys: BTreeSet::new(),
-        };
-        let spec = ServiceSpec {
-            id: "llm".into(),
-            label: "Ollama".into(),
-            provider: "ollama".into(),
-            workdir: ".".into(),
-            prepare_cmd: None,
-            start_cmd: None,
-            health_url: None,
-            compose_file: None,
-            models: vec!["llama3.2:3b".into(), "qwen2.5-coder:7b".into()],
-            optional: false,
-            port: None,
-            runtimes: BTreeMap::new(),
-            exec_allowlist: Vec::new(),
-            compose_service: None,
-            extensions: BTreeMap::new(),
-            extra_unknown_fields: BTreeMap::new(),
-        };
-
-        let msg = provider.up(&ctx, &spec).await.unwrap();
-        assert!(msg.contains("qwen2.5-coder:7b"));
-        let pulled = pulled_models.lock().unwrap().clone();
-        assert_eq!(pulled, vec!["qwen2.5-coder:7b".to_string()]);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -3490,6 +4221,30 @@ services:
         .unwrap();
         assert_eq!(ndjson.len(), 2);
         assert_eq!(json_field_ci(&ndjson[1], "Health"), "starting");
+        assert!(parse_compose_ps_json("[{}, 42]").is_err());
+        assert!(parse_compose_ps_json("{\"State\":\"exited\"}\n{").is_err());
+        assert!(compose_entry_state(&serde_json::json!({"State": "unexpected"})).is_err());
+    }
+
+    #[test]
+    fn podman_ps_uses_service_labels_and_actual_port_bindings() {
+        let row = serde_json::json!({
+            "Labels": {"com.docker.compose.service": "api"},
+            "State": "running", "Status": "Up 4s (starting)",
+            "Ports": [
+                {"host_ip": "::1", "host_port": 30100, "container_port": 8000, "protocol": "tcp,udp", "range": 2},
+                {"host_port": 0, "container_port": 80, "protocol": "tcp"}
+            ],
+            "ExposedPorts": {"9000": ["tcp"]}
+        });
+        assert_eq!(compose_entry_service(&row), "api");
+        assert!(matches!(compose_entry_state(&row).unwrap(), ComposeState::Starting));
+        let bindings: Vec<_> = observed_port_bindings(&row).collect();
+        assert_eq!(bindings.len(), 4);
+        assert_eq!(bindings[0].host, "::1");
+        assert_eq!(bindings[0].host_port, 30100);
+        assert_eq!(bindings[3].container_port, 8001);
+        assert_eq!(bindings[3].protocol, "udp");
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -3517,7 +4272,7 @@ services:
         let state_file = dir.join("mock_ps_state.json");
         let env_capture = dir.join("mock_env.log");
 
-        let podman_script = format!(
+        let docker_script = format!(
             r#"#!/bin/sh
 echo "ARGS=$* PORT=$PORT APP_PORT=$APP_PORT PG_PASS=$PG_PASS" >> "{}"
 for arg in "$@"; do
@@ -3535,9 +4290,9 @@ echo "compose-ok"
             env_capture.display(),
             state_file.display()
         );
-        let podman_bin = fake_bin.join("podman");
-        fs::write(&podman_bin, podman_script).unwrap();
-        fs::set_permissions(&podman_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let docker_bin = fake_bin.join("docker");
+        fs::write(&docker_bin, docker_script).unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut path_entries = vec![fake_bin.clone()];
         if let Some(sys_path) = std::env::var_os("PATH") {
@@ -4107,6 +4862,17 @@ echo "compose-ok"
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn t02_engine_unavailable_message_classifier_covers_daemon_blocked_phrases() {
+        assert!(is_engine_unavailable_message(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+        ));
+        assert!(is_engine_unavailable_message(
+            "容器引擎不可用或状态未知（blocked）：compose ps 失败"
+        ));
+        assert!(!is_engine_unavailable_message("image pull rate limited"));
+    }
+
     #[tokio::test]
     async fn podman_compose_up_and_down_return_runtime_missing_when_cli_absent() {
         let dir = temp_dir("compose-missing-cli");
@@ -4147,7 +4913,7 @@ echo "compose-ok"
         let provider = PodmanComposeProvider;
         let up_err = provider.up(&ctx, &spec).await.unwrap_err();
         assert!(
-            matches!(up_err, EnvError::RuntimeMissing(ref msg) if msg.contains("podman") && msg.contains("docker")),
+            matches!(up_err, EnvError::RuntimeMissing(ref msg) if msg.contains("docker") && msg.contains("Docker")),
             "expected RuntimeMissing on up, got: {up_err:?}"
         );
 
@@ -4169,25 +4935,49 @@ echo "compose-ok"
             .get("unqualified-search-registries")
             .and_then(|v| v.as_array())
             .expect("unqualified-search-registries array");
-        assert_eq!(search.len(), 2);
+        assert!(search.len() >= 2);
+        assert!(search.iter().any(|v| v.as_str() == Some("docker.io")));
+        assert!(search.iter().any(|v| v.as_str() == Some("ghcr.io")));
         let registries = parsed
             .get("registry")
             .and_then(|v| v.as_array())
             .expect("[[registry]] entries");
-        assert_eq!(registries.len(), 2);
+        assert!(
+            registries
+                .iter()
+                .all(|r| r.get("prefix").and_then(|v| v.as_str()) != Some("public.ecr.aws")),
+            "public.ecr.aws must not be rewritten to CN Docker Hub mirrors: {registries:?}"
+        );
+        assert!(registries.len() >= 2, "expected docker.io + prefix mirrors, got {registries:?}");
         assert_eq!(registries[0]["prefix"].as_str(), Some("docker.io"));
-        assert_eq!(registries[1]["prefix"].as_str(), Some("ghcr.io"));
-        for reg in registries {
-            let mirrors = reg
-                .get("mirror")
-                .and_then(|v| v.as_array())
-                .expect("[[registry.mirror]] entries");
-            let locs: Vec<&str> = mirrors
+        let docker_locs: Vec<&str> = registries[0]["mirror"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.get("location").and_then(|v| v.as_str()))
+            .collect();
+        assert!(docker_locs.contains(&"docker.m.daocloud.io"));
+        assert!(docker_locs.contains(&"docker.1ms.run"));
+        assert!(docker_locs.contains(&"mirror.ccs.tencentyun.com"));
+
+        for (prefix, expected_proxy) in [
+            ("ghcr.io", "ghcr.m.daocloud.io"),
+            ("mcr.microsoft.com", "mcr.m.daocloud.io"),
+            ("lscr.io", "lscr.m.daocloud.io"),
+            ("quay.io", "quay.m.daocloud.io"),
+            ("registry.k8s.io", "k8s.m.daocloud.io"),
+        ] {
+            let entry = registries
+                .iter()
+                .find(|r| r.get("prefix").and_then(|v| v.as_str()) == Some(prefix))
+                .unwrap_or_else(|| panic!("missing [[registry]] prefix={prefix}"));
+            let locs: Vec<&str> = entry["mirror"]
+                .as_array()
+                .unwrap()
                 .iter()
                 .filter_map(|m| m.get("location").and_then(|v| v.as_str()))
                 .collect();
-            assert!(locs.contains(&"docker.m.daocloud.io"));
-            assert!(locs.contains(&"mirror.ccs.tencentyun.com"));
+            assert!(locs.contains(&expected_proxy), "{prefix} missing {expected_proxy}: {locs:?}");
         }
     }
 
@@ -4233,6 +5023,44 @@ echo "compose-ok"
         assert!(redacted.contains(r#""password":"***REDACTED***""#));
         assert!(redacted.contains(r#""access_token":"***REDACTED***""#));
         assert!(redacted.contains(r#""safe":"ok""#));
+    }
+
+    /// H07 first slice: common SCM / chat / package-registry token shapes.
+    #[test]
+    fn h07_redact_common_scm_and_chat_secret_patterns() {
+        let sample = concat!(
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWX ",
+            "github_pat_11AAAAAAA0123456789_abcdefghijklmnopqrstuv ",
+            "gho_ABCDEFGHIJKLMNOP q ghu_ABCDEFGHIJKLMNOP ghs_ABCDEFGHIJKLMNOP ",
+            "glpat-abcdefghijklmnop_12 ",
+            "npm_abcdefghijklmnopqrstuvwx ",
+            "xoxb-1234567890-abcdefghij ",
+            "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaaa.bbbb ",
+            "safe=ok"
+        );
+        let redacted = redact_secrets(sample);
+        for leaked in [
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWX",
+            "github_pat_11AAAAAAA0123456789_abcdefghijklmnopqrstuv",
+            "gho_ABCDEFGHIJKLMNOP",
+            "ghu_ABCDEFGHIJKLMNOP",
+            "ghs_ABCDEFGHIJKLMNOP",
+            "glpat-abcdefghijklmnop_12",
+            "npm_abcdefghijklmnopqrstuvwx",
+            "xoxb-1234567890-abcdefghij",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aaaa.bbbb",
+        ] {
+            assert!(
+                !redacted.contains(leaked),
+                "secret `{leaked}` leaked in: {redacted}"
+            );
+        }
+        assert!(redacted.contains("***REDACTED***"));
+        assert!(redacted.contains("safe=ok"));
+        // compress_build_log already redacts before excerpting (wired log path).
+        let compressed = compress_build_log(sample, None);
+        assert!(!compressed.excerpt.contains("ghp_ABCDEFGHIJKLMNOPQRSTUVWX"));
+        assert!(!compressed.excerpt.contains("xoxb-1234567890-abcdefghij"));
     }
 
     #[test]
@@ -4670,6 +5498,10 @@ for a in "$@"; do
     echo '[{{"Service":"api","State":"running","Health":"healthy"}},{{"Service":"db","State":"exited","Status":"Exited (1)"}}]'
     exit 0
   fi
+  if [ "$a" = "config" ]; then
+    echo '{{"name":"wpmmcc-proj_tl01","services":{{"api":{{}},"db":{{}}}}}}'
+    exit 0
+  fi
   if [ "$a" = "logs" ]; then
     echo "api-logs-only"
     exit 0
@@ -4736,12 +5568,17 @@ echo "ok"
 
         let recorded = fs::read_to_string(&args_log).unwrap();
         assert!(recorded.contains("exec -T api sh -lc echo hello"), "recorded={recorded}");
-        assert!(recorded.contains("up -d api"), "recorded={recorded}");
+        assert!(recorded.contains("--profile * config --format json --no-env-resolution"));
+        // RUN-02 stdin up path may insert `--no-build` between `-d` and the service name.
+        assert!(
+            recorded.contains("up -d api") || recorded.contains("up -d --no-build api"),
+            "recorded={recorded}"
+        );
         assert!(recorded.contains("stop api"), "recorded={recorded}");
         assert!(recorded.contains("rm -f -s api"), "recorded={recorded}");
         assert!(recorded.contains("stop db"), "recorded={recorded}");
         assert!(recorded.contains("rm -f -s db"), "recorded={recorded}");
-        assert!(recorded.contains("ps --format json api"), "recorded={recorded}");
+        assert!(recorded.contains("ps --all --format json api"), "recorded={recorded}");
         assert!(recorded.contains("logs --no-color --tail 80 api"), "recorded={recorded}");
         assert!(!recorded.contains(" down"), "must NEVER run global compose down for shared compose_file: {recorded}");
 
@@ -5642,6 +6479,8 @@ prepare_cmd = "exit 1"
             "safe_url=https://example.com/home/docs ",
             "cred_url=https://deploy:TopSecretPw@git.example.com/org/repo.git ",
             "q_url=https://api.example.com/cb?code=oauth_code_123&access_token=at_secret_99&api_key=ak_44&sig=sig_55&safe=ok#token=frag_tok_77\n",
+            r#"msg="download failed: Get \"https://registry.example.com/blob?X-Amz-Credential=fixture_credential%2Fscope&X-Amz-Signature=fixture_sigv4&X-Amz-Security-Token=fixture_security_token&part=1\": blocked""#,
+            "\n",
             "Cookie: session_id=cookie_secret_abc; theme=dark\n",
             "Set-Cookie: sid=set_cookie_secret_xyz; HttpOnly; Secure\n",
             r#"{"nested":"{\"Authorization\":\"Bearer nested_bearer_secret_12345\",\"password\":\"nested_pw_88\",\"url\":\"https://u:nested_url_pw@host/p?signature=nested_sig_99\",\"safe\":\"visible\"}"}"#
@@ -5665,6 +6504,9 @@ prepare_cmd = "exit 1"
             "nested_pw_88",
             "nested_url_pw",
             "nested_sig_99",
+            "fixture_credential",
+            "fixture_sigv4",
+            "fixture_security_token",
         ] {
             assert!(
                 !redacted.contains(leaked),
@@ -5690,6 +6532,450 @@ prepare_cmd = "exit 1"
         );
         assert!(redacted.contains("Cookie: ***REDACTED***"), "redacted={redacted}");
         assert!(redacted.contains("Set-Cookie: ***REDACTED***"), "redacted={redacted}");
+        assert!(redacted.contains("X-Amz-Signature=***REDACTED***"));
+        assert!(redacted.contains("&part=1"));
         assert!(redacted.contains(r#"\"safe\":\"visible\""#), "redacted={redacted}");
+    }
+
+    #[test]
+    fn no_proxy_merge_preserves_custom_entries_and_adds_loopback_hosts() {
+        let merged = merge_loopback_no_proxy(Some("corp.internal,10.0.0.0/8,localhost"));
+        for req in REQUIRED_NO_PROXY_ENTRIES {
+            assert!(
+                merged.split(',').any(|p| p.trim() == *req),
+                "missing required NO_PROXY entry `{req}` in `{merged}`"
+            );
+        }
+        assert!(merged.contains("corp.internal"));
+        assert!(merged.contains("10.0.0.0/8"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn resolve_compose_backend_prefers_docker_even_when_podman_first_in_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("backend-prio");
+        let pod_dir = dir.join("pod_first");
+        let dock_dir = dir.join("dock_second");
+        fs::create_dir_all(&pod_dir).unwrap();
+        fs::create_dir_all(&dock_dir).unwrap();
+
+        let pod_bin = pod_dir.join("podman");
+        fs::write(&pod_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&pod_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dock_bin = dock_dir.join("docker");
+        fs::write(&dock_bin, "#!/bin/sh\nif [ \"$1\" = \"compose\" ]; then exit 0; fi\nexit 0\n").unwrap();
+        fs::set_permissions(&dock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert(
+            "PATH".to_string(),
+            format!("{}:{}", pod_dir.display(), dock_dir.display()),
+        );
+        let ctx = EnvContext {
+            project_id: "proj_prio".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+
+        let backend = resolve_compose_backend(&ctx).expect("must resolve docker");
+        assert_eq!(backend.engine_name(), "docker");
+        assert_eq!(backend.docker_bin, dock_bin);
+        assert!(backend.compose_bin.is_none());
+
+        // Standalone docker-compose fallback when `docker compose version` fails
+        fs::write(&dock_bin, "#!/bin/sh\nif [ \"$1\" = \"compose\" ]; then exit 1; fi\nexit 0\n").unwrap();
+        let standalone = dock_dir.join("docker-compose");
+        fs::write(&standalone, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&standalone, fs::Permissions::from_mode(0o755)).unwrap();
+        let backend_standalone = resolve_compose_backend(&ctx).expect("must resolve standalone");
+        assert_eq!(backend_standalone.compose_bin, Some(standalone));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn prepare_compose_service_skips_when_cached_and_pulls_when_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("compose-prepare");
+        fs::create_dir_all(dir.join("deploy")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            "services:\n  db:\n    image: docker.io/library/postgres:16-alpine\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("workspace.toml"),
+            "schema_version = \"1.0\"\nprofile = \"monorepo\"\n\n[[services]]\nid = \"db\"\nlabel = \"DB\"\nprovider = \"compose\"\nworkdir = \".\"\ncompose_file = \"deploy/docker-compose.yml\"\n",
+        )
+        .unwrap();
+
+        let fake_bin = dir.join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let log_file = dir.join("docker_calls.log");
+        let missing_flag = dir.join("missing.flag");
+
+        let docker_bin = fake_bin.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                r#"#!/bin/sh
+echo "$* NO_PROXY=$NO_PROXY" >> "{}"
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  if [ -f "{}" ]; then
+    echo "No such image" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  echo "29.9.3"
+  exit 0
+fi
+echo "pulled ok"
+exit 0
+"#,
+                log_file.display(),
+                missing_flag.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert("PATH".to_string(), fake_bin.to_string_lossy().to_string());
+        let ctx = EnvContext {
+            project_id: "proj_prep".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let recipe = load_workspace_recipe(&dir).unwrap();
+        let orch = EnvOrchestrator::default();
+
+        // 1. Cached image skips pull cleanly
+        let cached = orch.prepare_service(&ctx, &recipe, Some("db")).await.unwrap();
+        assert_eq!(cached["results"][0]["reason"], "cached_local");
+        assert_eq!(cached["results"][0]["skipped"], true);
+
+        // 2. Missing image triggers bounded compose pull with NO_PROXY injected
+        let _ = fs::remove_file(&log_file);
+        fs::write(&missing_flag, "1").unwrap();
+        let pulled = orch.prepare_service(&ctx, &recipe, Some("db")).await.unwrap();
+        assert_eq!(pulled["results"][0]["prepared"], true);
+        assert_eq!(pulled["results"][0]["skipped"], false);
+        assert_eq!(pulled["results"][0]["command"], "docker compose pull --ignore-buildable");
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("pull --ignore-buildable"));
+        assert!(logged.contains("host.docker.internal"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn run02_compose_up_uses_validated_stdin_not_disk_reread() {
+        // Full `docker compose up` is heavy; this unit locks the TOCTOU contract:
+        // after security validation produced a model, up must use stdin.
+        assert_eq!(
+            compose_launch_input(true, true),
+            ComposeLaunchInput::ValidatedModelStdin
+        );
+        assert_eq!(
+            compose_launch_input(false, true),
+            ComposeLaunchInput::OnDiskComposeFiles
+        );
+        assert_eq!(
+            compose_launch_input(true, false),
+            ComposeLaunchInput::OnDiskComposeFiles
+        );
+    }
+
+    #[test]
+    fn mir01_cn_deny_unpinned_fails_closed_without_falling_back_to_original() {
+        let dir = temp_dir("mir01-deny-unpinned-cn");
+        let compose_path = dir.join("deploy/docker-compose.yml");
+        fs::create_dir_all(compose_path.parent().unwrap()).unwrap();
+        fs::write(
+            &compose_path,
+            "services:\n  app:\n    image: ghcr.io/example/app:1.0\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join(".wpmmcc-dev")).unwrap();
+        fs::write(
+            dir.join(".wpmmcc-dev/image-digests.json"),
+            serde_json::json!({
+                "policy": "deny_unpinned",
+                "images": {}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let override_manifest = dir.join("hot-mirrors.json");
+        fs::write(
+            &override_manifest,
+            serde_json::json!({
+                "schema_version": "2.0",
+                "layers": {
+                    "binaries": {},
+                    "containers": {
+                        "registries_cn": ["docker.m.daocloud.io"],
+                        "registries_official": ["docker.io"],
+                        "prefix_mirrors_cn": {
+                            "ghcr.io": "ghcr.custom.mirror.example"
+                        }
+                    },
+                    "package_managers": {}
+                },
+                "catalog": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut scoped = BTreeMap::new();
+        scoped.insert("WPMMCC_MIRROR_PRESET".into(), "china_mainland".into());
+        scoped.insert(
+            "WPMMCC_MIRRORS_MANIFEST_PATH".into(),
+            override_manifest.to_string_lossy().into_owned(),
+        );
+        let ctx = EnvContext {
+            project_id: "proj_mir01".into(),
+            project_root: dir.clone(),
+            scoped_env: scoped,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let err = resolve_effective_compose_files_with_exclusions(&ctx, &compose_path, None, &[])
+            .expect_err("DenyUnpinned must fail-closed in CN rewrite path");
+        assert!(
+            err.to_string().contains("DenyUnpinned") || err.to_string().contains("未钉扎"),
+            "{err}"
+        );
+        let override_file = dir
+            .join(".wpmmcc-dev")
+            .join("runtime")
+            .join("compose.mirrors.override.yml");
+        assert!(!override_file.exists(), "must not emit CN override on deny");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cn_prefix_mirror_compose_override_generates_and_cleans_up_without_mutating_source() {
+        let dir = temp_dir("cn-compose-override");
+        let compose_path = dir.join("deploy/docker-compose.yml");
+        fs::create_dir_all(compose_path.parent().unwrap()).unwrap();
+        let original_yml = r#"services:
+  app:
+    image: ghcr.io/muchobien/pocketbase:0.22.27
+  db:
+    image: docker.io/library/postgres:16-alpine
+"#;
+        fs::write(&compose_path, original_yml).unwrap();
+
+        let override_manifest = dir.join("hot-mirrors.json");
+        fs::write(
+            &override_manifest,
+            serde_json::json!({
+                "schema_version": "2.0",
+                "layers": {
+                    "binaries": {},
+                    "containers": {
+                        "registries_cn": ["docker.m.daocloud.io"],
+                        "registries_official": ["docker.io"],
+                        "prefix_mirrors_cn": {
+                            "ghcr.io": "ghcr.custom.mirror.example"
+                        }
+                    },
+                    "package_managers": {}
+                },
+                "catalog": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut scoped_cn = BTreeMap::new();
+        scoped_cn.insert("WPMMCC_MIRROR_PRESET".into(), "china_mainland".into());
+        scoped_cn.insert(
+            "WPMMCC_MIRRORS_MANIFEST_PATH".into(),
+            override_manifest.to_string_lossy().into_owned(),
+        );
+        let ctx_cn = EnvContext {
+            project_id: "proj_cn".into(),
+            project_root: dir.clone(),
+            scoped_env: scoped_cn,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let files_cn = resolve_effective_compose_files(&ctx_cn, &compose_path, None);
+        assert_eq!(files_cn.len(), 2);
+        let override_yml = fs::read_to_string(&files_cn[1]).unwrap();
+        assert!(override_yml.contains("ghcr.custom.mirror.example/muchobien/pocketbase:0.22.27"));
+        assert!(!override_yml.contains("postgres"));
+        assert_eq!(fs::read_to_string(&compose_path).unwrap(), original_yml);
+
+        let eff_imgs = effective_declared_compose_images(&ctx_cn, original_yml, None);
+        assert!(eff_imgs.contains(&"ghcr.custom.mirror.example/muchobien/pocketbase:0.22.27".to_string()));
+        assert!(eff_imgs.contains(&"docker.io/library/postgres:16-alpine".to_string()));
+
+        // Switching to global cleans up override file
+        let mut scoped_global = BTreeMap::new();
+        scoped_global.insert("WPMMCC_MIRROR_PRESET".into(), "global".into());
+        let ctx_global = EnvContext {
+            project_id: "proj_cn".into(),
+            project_root: dir.clone(),
+            scoped_env: scoped_global,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let files_global = resolve_effective_compose_files(&ctx_global, &compose_path, None);
+        assert_eq!(files_global.len(), 1);
+        assert!(!files_cn[1].exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn compose_pull_records_failure_and_fails_over_to_next_healthy_proxy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("compose-pull-failover");
+        fs::create_dir_all(dir.join("deploy")).unwrap();
+        fs::write(
+            dir.join("deploy/docker-compose.yml"),
+            "services:\n  app:\n    image: ghcr.io/muchobien/pocketbase:0.22.27\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("workspace.toml"),
+            "schema_version = \"1.0\"\nprofile = \"monorepo\"\n\n[[services]]\nid = \"app\"\nlabel = \"App\"\nprovider = \"compose\"\nworkdir = \".\"\ncompose_file = \"deploy/docker-compose.yml\"\n",
+        )
+        .unwrap();
+
+        let manifest_path = dir.join("mirrors.json");
+        let health_path = dir.join("mirror-health.json");
+        fs::write(
+            &manifest_path,
+            serde_json::json!({
+                "schema_version": "2.1",
+                "layers": {
+                    "binaries": {},
+                    "containers": {
+                        "registries_cn": ["docker.m.daocloud.io"],
+                        "registries_official": ["docker.io"],
+                        "prefix_mirrors_cn": {
+                            "ghcr.io": "ghcr.m.daocloud.io"
+                        },
+                        "prefix_mirror_candidates_cn": {
+                            "ghcr.io": [
+                                "ghcr.m.daocloud.io",
+                                "ghcr.1ms.run"
+                            ]
+                        }
+                    },
+                    "package_managers": {}
+                },
+                "catalog": []
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let fake_bin = dir.join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let override_yml_path = dir.join(".wpmmcc-dev/runtime/compose.mirrors.override.yml");
+        let log_file = dir.join("pull_attempts.log");
+        let docker_bin = fake_bin.join("docker");
+        fs::write(
+            &docker_bin,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "compose" ] && [ "$2" = "version" ]; then
+  exit 0
+fi
+if [ "$1" = "info" ]; then
+  echo "29.9.3"
+  exit 0
+fi
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  exit 1
+fi
+if [ "$1" = "compose" ]; then
+  OVR=$(cat "{}" 2>/dev/null || true)
+  echo "ARGS=$* OVR=$OVR" >> "{}"
+  if echo "$OVR" | grep -q "ghcr.m.daocloud.io"; then
+    echo "Error response from daemon: proxy ghcr.m.daocloud.io unavailable" >&2
+    exit 1
+  fi
+  echo "pulled from healthy fallback"
+  exit 0
+fi
+exit 0
+"#,
+                override_yml_path.display(),
+                log_file.display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&docker_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut scoped_env = BTreeMap::new();
+        scoped_env.insert(
+            "PATH".to_string(),
+            format!("{}:/usr/bin:/bin", fake_bin.to_string_lossy()),
+        );
+        scoped_env.insert("WPMMCC_MIRROR_PRESET".to_string(), "china_mainland".to_string());
+        scoped_env.insert(
+            "WPMMCC_MIRRORS_MANIFEST_PATH".to_string(),
+            manifest_path.to_string_lossy().to_string(),
+        );
+        scoped_env.insert(
+            "WPMMCC_MIRROR_HEALTH_PATH".to_string(),
+            health_path.to_string_lossy().to_string(),
+        );
+        let ctx = EnvContext {
+            project_id: "proj_failover".into(),
+            project_root: dir.clone(),
+            scoped_env,
+            allocated_ports: BTreeMap::new(),
+            explicit_env_keys: BTreeSet::new(),
+        };
+        let recipe = load_workspace_recipe(&dir).unwrap();
+        let orch = EnvOrchestrator::default();
+
+        let res = orch.prepare_service(&ctx, &recipe, Some("app")).await.unwrap();
+        assert_eq!(res["results"][0]["prepared"], true);
+        assert_eq!(res["results"][0]["failover_attempts"], 1);
+        let attempts = fs::read_to_string(&log_file).unwrap();
+        assert!(attempts.contains("ghcr.m.daocloud.io"), "first try uses primary proxy");
+        assert!(attempts.contains("ghcr.1ms.run"), "retry must failover to ghcr.1ms.run");
+
+        let health = wpmmcc_runtime_mgr::load_mirror_health(Some(&health_path));
+        assert_eq!(
+            health.endpoints["https://ghcr.m.daocloud.io"].consecutive_failures,
+            1
+        );
+        assert!(health.endpoints["https://ghcr.1ms.run"].ewma_latency_ms.is_some());
+
+        // Subsequent pull resolution skips the degraded primary proxy and routes directly to healthy fallback!
+        let files_next = resolve_effective_compose_files(&ctx, &dir.join("deploy/docker-compose.yml"), Some("app"));
+        assert_eq!(files_next.len(), 2);
+        let next_yml = fs::read_to_string(&files_next[1]).unwrap();
+        assert!(next_yml.contains("ghcr.1ms.run/muchobien/pocketbase:0.22.27"));
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

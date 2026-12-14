@@ -1,0 +1,88 @@
+name: Registry, Mirrors & Catalog Sync Check
+
+on:
+  schedule:
+    - cron: "15 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      inspect_images:
+        description: "Inspect upstream OCI multi-arch manifests & digests"
+        type: boolean
+        required: false
+        default: true
+      run_batch2_live_containers:
+        description: "Run serial live Docker Compose L-C startup smoke across all 30 Batch-2 templates"
+        type: boolean
+        required: false
+        default: false
+      run_six_profile_containers:
+        description: "Run live container smoke across all 6 ProjectProfiles"
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  registry-ssot-and-mirrors:
+    name: Registry SSOT, Mirror Probe & Track-B Sign Check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Static SSOT, Mirror Probes & OCI Manifest Inspection
+        run: |
+          flags="--probe-mirrors --emit-report registry-sync-report.json"
+          if [ "${{ github.event_name == 'schedule' || inputs.inspect_images }}" = "true" ]; then
+            flags="$flags --inspect-images"
+          fi
+          python3 scripts/check-registry-and-images.py $flags
+
+      - name: Build wpmmcc-dev CLI & Verify Track-B Signed Bundle Round-Trip
+        run: |
+          cargo build -p wpmmcc-app-cli --bin wpmmcc-dev
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tempfile
+          tmp = pathlib.Path(tempfile.mkdtemp(prefix="wpmmcc-reg-ci-"))
+          # Generate ephemeral PKCS#8 Ed25519 key test via existing runtime-mgr unit or Cloud API
+          subprocess.run(["cargo", "test", "-p", "wpmmcc-runtime-mgr", "signed_registry::tests"], check=True)
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registry-sync-report
+          path: registry-sync-report.json
+
+  live-profile-containers:
+    name: Six-Profile Live Container Check (Ubuntu)
+    if: github.event_name == 'schedule' || inputs.run_six_profile_containers
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CLI & Verify 6 Profile Live Containers
+        run: |
+          cargo build -p wpmmcc-app-cli --bin wpmmcc-dev
+          python3 scripts/verify-all-profile-containers.py --bin-dir target/debug
+
+  live-batch2-containers:
+    name: Batch-2 30 Official Templates Serial L-C Smoke
+    if: github.event_name == 'schedule' || inputs.run_batch2_live_containers
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CLI & Desktop Headless Bridge for Batch-2 Serial Check
+        run: |
+          cargo build -p wpmmcc-app-cli --bin wpmmcc-dev -p wpmmcc-desktop --bin wpmmcc-desktop
+          python3 scripts/test-official-templates-batch2-create-only.py
+          python3 scripts/test-official-templates-batch2-env-serial.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch2-env-serial-results
+          path: ~/wpmmcc-projects-batch2-create-only/env-serial-results.json

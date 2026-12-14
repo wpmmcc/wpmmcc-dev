@@ -21,9 +21,10 @@ use crate::{
         DEFAULT_RELAY_ID, DEFAULT_RELAY_RESERVATION_BYTES, DEFAULT_RELAY_TICKET_TTL_SECS,
         MAX_INVITATIONS_PER_INVITER_PER_HOUR, MAX_MEMBERS_PER_SHARED_PROJECT,
         MAX_PENDING_INVITATIONS_PER_INVITEE, MAX_PENDING_INVITATIONS_PER_PROJECT,
-        MAX_RELAY_BPS, MAX_RELAY_RESERVATION_BYTES, MAX_SHARED_PROJECTS_PER_USER,
-        count_user_shared_projects, is_user_active_paid_member,
+        MAX_RELAY_BPS, MAX_RELAY_RESERVATION_BYTES, MAX_SHARED_PROJECTS_PER_ORG,
+        MAX_SHARED_PROJECTS_PER_USER, count_user_shared_projects, is_user_active_paid_member,
     },
+    orgs::{assert_org_member_sqlite, org_project_quota_ok},
     security::check_and_record_window_sqlite,
     storage::sha256_hex,
     verify_hmac_b64,
@@ -32,6 +33,9 @@ use crate::{
 #[derive(Debug, Deserialize)]
 pub struct CreateSharedProjectReq {
     pub name: String,
+    /// When set, project belongs to the organization (preferred commercial path).
+    #[serde(default)]
+    pub org_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,43 +187,75 @@ pub async fn create_shared_project(
     }
     let proj_id = format!("shr_{}", &Uuid::new_v4().simple().to_string()[..12]);
     let now = Utc::now().to_rfc3339();
+    let org_id = req
+        .org_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     if let Some(pg) = &state.pg_store {
-        pg.create_shared_project(&authed.user_id, &proj_id, name, &now)
-            .await?;
+        if let Some(ref oid) = org_id {
+            pg.create_shared_project_in_org(&authed.user_id, &proj_id, name, oid, &now)
+                .await?;
+        } else {
+            pg.create_shared_project(&authed.user_id, &proj_id, name, &now)
+                .await?;
+        }
     } else {
         let mut conn = state.db.conn.lock().expect("db lock");
         if !is_user_active_paid_member(&conn, &authed.user_id)? {
             return Err(CloudError::ForbiddenQuota(
-                "共享项目协同为 $15/年 付费会员权益".to_string(),
+                "共享项目协同为付费席位权益（$15/年/人）".to_string(),
             ));
         }
-        let count = count_user_shared_projects(&conn, &authed.user_id)?;
-        if count >= MAX_SHARED_PROJECTS_PER_USER {
-            return Err(CloudError::ForbiddenQuota(format!(
-                "已达到每个账号创建+加入最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
-            )));
+        if let Some(ref oid) = org_id {
+            assert_org_member_sqlite(&conn, oid, &authed.user_id)?;
+            org_project_quota_ok(&conn, oid)?;
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO shared_projects (id, owner_user_id, name, org_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![proj_id, authed.user_id, name, oid, now],
+            )?;
+            tx.execute(
+                "INSERT INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+                 VALUES (?1, ?2, 'owner', '', '[]', NULL)",
+                params![proj_id, authed.user_id],
+            )?;
+            tx.commit()?;
+        } else {
+            let count = count_user_shared_projects(&conn, &authed.user_id)?;
+            if count >= MAX_SHARED_PROJECTS_PER_USER {
+                return Err(CloudError::ForbiddenQuota(format!(
+                    "已达到每个账号创建+加入最多 {MAX_SHARED_PROJECTS_PER_USER} 个共享项目上限"
+                )));
+            }
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO shared_projects (id, owner_user_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+                params![proj_id, authed.user_id, name, now],
+            )?;
+            tx.execute(
+                "INSERT INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
+                 VALUES (?1, ?2, 'owner', '', '[]', NULL)",
+                params![proj_id, authed.user_id],
+            )?;
+            tx.commit()?;
         }
-
-        let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO shared_projects (id, owner_user_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![proj_id, authed.user_id, name, now],
-        )?;
-        tx.execute(
-            "INSERT INTO shared_project_members (shared_project_id, user_id, role, node_id, direct_addrs_json, last_seen_at)
-             VALUES (?1, ?2, 'owner', '', '[]', NULL)",
-            params![proj_id, authed.user_id],
-        )?;
-        tx.commit()?;
     }
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "shared_project_id": proj_id,
         "name": name,
+        "org_id": org_id,
         "key_epoch": 1,
-        "max_members": MAX_MEMBERS_PER_SHARED_PROJECT
+        "max_members": if org_id.is_some() {
+            MAX_SHARED_PROJECTS_PER_ORG
+        } else {
+            MAX_MEMBERS_PER_SHARED_PROJECT
+        }
     })))
 }
 
@@ -234,7 +270,7 @@ pub async fn list_shared_projects(
     } else {
         let conn = state.db.conn.lock().expect("db lock");
         let mut stmt = conn.prepare(
-            "SELECT sp.id, sp.owner_user_id, sp.name, sp.created_at, spm.role, sp.key_epoch
+            "SELECT sp.id, sp.owner_user_id, sp.name, sp.created_at, spm.role, sp.key_epoch, sp.org_id
              FROM shared_projects sp
              JOIN shared_project_members spm ON spm.shared_project_id = sp.id
              WHERE spm.user_id = ?1
@@ -247,7 +283,8 @@ pub async fn list_shared_projects(
                 "name": r.get::<_, String>(2)?,
                 "created_at": r.get::<_, String>(3)?,
                 "my_role": r.get::<_, String>(4)?,
-                "key_epoch": r.get::<_, i64>(5)?
+                "key_epoch": r.get::<_, i64>(5)?,
+                "org_id": r.get::<_, Option<String>>(6)?
             }))
         })?;
         let mut projects = Vec::new();

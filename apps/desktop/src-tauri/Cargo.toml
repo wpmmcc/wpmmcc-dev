@@ -45,6 +45,7 @@ wpmmcc-env-providers = { workspace = true }
 wpmmcc-preview-proxy = { workspace = true }
 wpmmcc-pm-engine = { workspace = true }
 wpmmcc-core-bus = { workspace = true }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 tauri = { workspace = true, features = ["test"] }

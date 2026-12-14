@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -14,27 +14,39 @@ import {
 import {
   apiRequest,
   DEFAULT_CLOUD_API,
+  fetchRegistryBundle,
   logoutSession,
   normalizeApiBase,
   parseDesktopConnectParams,
   type AuthResponse,
   type DesktopConnectRequest,
   type PortalMe,
+  type PortalRegistryBundleResp,
   type PortalSharedProject,
   type PortalTemplateItem,
 } from "./api";
 import AccountPanel from "./components/AccountPanel";
 import AdminConsolePanel from "./components/AdminConsolePanel";
 import BillingPanel from "./components/BillingPanel";
+import DesktopDownloadPanel from "./components/DesktopDownloadPanel";
+import EcosystemCatalogPanel from "./components/EcosystemCatalogPanel";
 import LegalComplianceModal, {
   LEGAL_TABS,
   type LegalTabId,
 } from "./components/LegalComplianceModal";
+import OrganizationsPanel from "./components/OrganizationsPanel";
 import SharedProjectsPanel from "./components/SharedProjectsPanel";
 import TemplateMarketPanel from "./components/TemplateMarketPanel";
 
 type TopView = "portal" | "admin";
-type PortalSection = "all" | "account" | "billing" | "templates" | "shared";
+type PortalSection =
+  | "all"
+  | "account"
+  | "billing"
+  | "organizations"
+  | "templates"
+  | "shared"
+  | "ecosystem";
 type NoticeTone = "success" | "error" | "info";
 
 interface NoticeState {
@@ -109,8 +121,11 @@ export default function App() {
   );
   const [me, setMe] = useState<PortalMe | null>(null);
   const [templates, setTemplates] = useState<PortalTemplateItem[]>([]);
+  const [registryBundle, setRegistryBundle] = useState<PortalRegistryBundleResp | null>(null);
   const [sharedProjects, setSharedProjects] = useState<PortalSharedProject[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+  const session = useRef({ token, apiBase, controller: new AbortController() });
+  const pendingRefresh = useRef<AbortController | null>(null);
 
   const [notice, setNotice] = useState<NoticeState | null>(null);
   const [legalOpen, setLegalOpen] = useState(false);
@@ -120,26 +135,53 @@ export default function App() {
     setNotice({ message, tone });
   }, []);
 
+  const getSessionSignal = useCallback((requestToken: string, requestBase: string) => {
+    const active = session.current;
+    return active.token === requestToken && active.apiBase === requestBase
+      ? active.controller.signal
+      : AbortSignal.abort();
+  }, []);
+
   const refreshPortal = useCallback(
-    async (activeTok: string | null = token, base: string = apiBase) => {
+    async (
+      activeTok: string | null = token,
+      base: string = apiBase
+    ): Promise<boolean> => {
+      if (activeTok !== session.current.token || base !== session.current.apiBase) {
+        return false;
+      }
+      pendingRefresh.current?.abort();
+      const refresh = new AbortController();
+      pendingRefresh.current = refresh;
+      const { signal } = refresh;
       setRefreshing(true);
       try {
-        const tplResp = await apiRequest<{ templates: PortalTemplateItem[] }>(
-          base,
-          "/v1/templates",
-          activeTok
-        );
+        const [tplResp, regBundleResp] = await Promise.all([
+          apiRequest<{ templates: PortalTemplateItem[] }>(
+            base,
+            "/v1/templates",
+            activeTok,
+            { signal }
+          ),
+          fetchRegistryBundle(base, signal).catch(() => null),
+        ]);
+        if (signal.aborted) return false;
         setTemplates(Array.isArray(tplResp.templates) ? tplResp.templates : []);
+        if (regBundleResp) {
+          setRegistryBundle(regBundleResp);
+        }
 
         if (activeTok) {
           const [meData, spData] = await Promise.all([
-            apiRequest<PortalMe>(base, "/v1/me", activeTok),
+            apiRequest<PortalMe>(base, "/v1/me", activeTok, { signal }),
             apiRequest<{ shared_projects: PortalSharedProject[] }>(
               base,
               "/v1/shared-projects",
-              activeTok
+              activeTok,
+              { signal }
             ),
           ]);
+          if (signal.aborted) return false;
           setMe(meData);
           setSharedProjects(
             Array.isArray(spData.shared_projects) ? spData.shared_projects : []
@@ -148,13 +190,19 @@ export default function App() {
           setMe(null);
           setSharedProjects([]);
         }
+        return true;
       } catch (err) {
+        if (signal.aborted) return false;
         notify(
           err instanceof Error ? err.message : "加载云端控制面状态失败",
           "error"
         );
+        return false;
       } finally {
-        setRefreshing(false);
+        if (pendingRefresh.current === refresh) {
+          pendingRefresh.current = null;
+          setRefreshing(false);
+        }
       }
     },
     [apiBase, notify, token]
@@ -180,6 +228,8 @@ export default function App() {
       return;
     }
     // Strictly bind Bearer tokens to their issuing apiBase: clear old token BEFORE switching host!
+    session.current.controller.abort();
+    session.current = { token: null, apiBase: nextBase, controller: new AbortController() };
     setToken(null);
     writeSessionStorage(STORAGE_TOKEN_KEY, null);
     writeSessionStorage(STORAGE_TOKEN_API_KEY, null);
@@ -200,6 +250,11 @@ export default function App() {
     mode: "login" | "register"
   ) => {
     const normalizedBase = normalizeApiBase(apiBase);
+    if (session.current.apiBase !== normalizedBase) return;
+    session.current.controller.abort();
+    session.current = {
+      token: resp.access_token, apiBase: normalizedBase, controller: new AbortController(),
+    };
     setToken(resp.access_token);
     writeSessionStorage(STORAGE_TOKEN_KEY, resp.access_token);
     writeSessionStorage(STORAGE_TOKEN_API_KEY, normalizedBase);
@@ -213,21 +268,34 @@ export default function App() {
   };
 
   const handleLogout = async (options?: { skipServerRevoke?: boolean }) => {
-    const activeTok = token;
-    if (activeTok && !options?.skipServerRevoke) {
-      try {
-        await logoutSession(apiBase, activeTok);
-      } catch {
-        // Still clear local session even if server is offline or token already expired
-      }
-    }
+    const previous = session.current;
+    const activeTok = previous.token;
+    const loggedOut = { token: null, apiBase: previous.apiBase, controller: new AbortController() };
+    previous.controller.abort();
+    session.current = loggedOut;
+    pendingRefresh.current?.abort();
     setToken(null);
     writeSessionStorage(STORAGE_TOKEN_KEY, null);
     writeSessionStorage(STORAGE_TOKEN_API_KEY, null);
     setMe(null);
     setSharedProjects([]);
-    notify("已吊销当前官网会话并退出登录，当前为免登录公开访客视角。", "info");
-    void refreshPortal(null, apiBase);
+    let serverRevoked = options?.skipServerRevoke === true;
+    if (activeTok && !options?.skipServerRevoke) {
+      try {
+        await logoutSession(previous.apiBase, activeTok);
+        serverRevoked = true;
+      } catch {
+        serverRevoked = false;
+      }
+    }
+    if (session.current !== loggedOut) return;
+    notify(
+      serverRevoked
+        ? "已吊销当前官网会话并退出登录，当前为免登录公开访客视角。"
+        : "本机已退出登录；服务器注销未确认（离线/超时/会话已失效时远端会话可能仍有效）。请联网后在「账号与设备会话」复查。",
+      serverRevoked ? "info" : "error"
+    );
+    void refreshPortal(null, loggedOut.apiBase);
   };
 
   const handleSwitchTopView = (view: TopView) => {
@@ -399,10 +467,13 @@ export default function App() {
           <AdminConsolePanel
             apiBase={apiBase}
             onNotify={notify}
-            onRefreshTemplates={() => refreshPortal(token, apiBase)}
+            onRefreshTemplates={async (): Promise<void> => {
+              await refreshPortal(token, apiBase);
+            }}
           />
         ) : (
           <>
+            <DesktopDownloadPanel />
             {/* Portal Section Switcher */}
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-xs shadow-sm">
               <div className="flex flex-wrap gap-1.5">
@@ -410,9 +481,11 @@ export default function App() {
                   [
                     { id: "all", label: "全部工作台" },
                     { id: "account", label: "账号与设备会话" },
-                    { id: "billing", label: "会员订阅与电子收据" },
+                    { id: "billing", label: "席位订阅与电子收据" },
+                    { id: "organizations", label: "组织容器" },
                     { id: "templates", label: "模板市场与万级 ACL" },
-                    { id: "shared", label: "共享项目 100×5" },
+                    { id: "ecosystem", label: "镜像源与能力目录" },
+                    { id: "shared", label: "组织共享项目" },
                   ] as const
                 ).map((sec) => (
                   <button
@@ -443,7 +516,9 @@ export default function App() {
                 onClearDesktopConnect={() => setDesktopConnect(null)}
                 onAuthSuccess={handleAuthSuccess}
                 onLogout={handleLogout}
-                onRefreshMe={() => refreshPortal(token, apiBase)}
+                onRefreshMe={async (): Promise<void> => {
+                  await refreshPortal(token, apiBase);
+                }}
                 onNotify={notify}
               />
             )}
@@ -452,7 +527,17 @@ export default function App() {
               <BillingPanel
                 apiBase={apiBase}
                 token={token}
-                onRefreshPortal={() => refreshPortal(token, apiBase)}
+                onRefreshPortal={async (): Promise<boolean | void> =>
+                  refreshPortal(token, apiBase)
+                }
+                onNotify={notify}
+              />
+            )}
+
+            {(portalSection === "all" || portalSection === "organizations") && (
+              <OrganizationsPanel
+                apiBase={apiBase}
+                token={token}
                 onNotify={notify}
               />
             )}
@@ -463,8 +548,21 @@ export default function App() {
                 token={token}
                 currentUserId={me?.user_id}
                 templates={templates}
-                onRefreshTemplates={() => refreshPortal(token, apiBase)}
+                onRefreshTemplates={async (): Promise<void> => {
+                  await refreshPortal(token, apiBase);
+                }}
                 onNotify={notify}
+              />
+            )}
+
+            {(portalSection === "all" || portalSection === "ecosystem") && (
+              <EcosystemCatalogPanel
+                bundle={registryBundle}
+                loading={refreshing}
+                officialTemplates={templates.filter((t) => Boolean(t.is_official))}
+                onRefresh={async (): Promise<void> => {
+                  await refreshPortal(token, apiBase);
+                }}
               />
             )}
 
@@ -472,9 +570,12 @@ export default function App() {
               <SharedProjectsPanel
                 apiBase={apiBase}
                 token={token}
+                getSessionSignal={getSessionSignal}
                 me={me}
                 sharedProjects={sharedProjects}
-                onRefreshProjects={() => refreshPortal(token, apiBase)}
+                onRefreshProjects={async (): Promise<void> => {
+                  await refreshPortal(token, apiBase);
+                }}
                 onNotify={notify}
               />
             )}
